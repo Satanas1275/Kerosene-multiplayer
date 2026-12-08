@@ -23,9 +23,11 @@ what makes it work behind NAT without anyone hosting anything.
 
 Prerequisites: ViceHook.dll already installed in that mods folder (it comes
 with Kerosene), a Rust toolchain with the `x86_64-pc-windows-msvc` target, and
-an MSVC SDK for `lld-link` — taken from `$KM_MSVC_SYSROOT`, or from
-`../VIctory-xmem-kerosene/deps/msvc` when the emulator checkout sits beside
-this one. The prefix is `$WINEPREFIX` or `--prefix DIR`.
+an MSVC SDK for `lld-link` — taken from `$KM_MSVC_SYSROOT`, or from the
+emulator's `deps/msvc`, two directories up when this checkout sits in its
+`apps/` (or beside it, standalone). The prefix is `$WINEPREFIX` or
+`--prefix DIR`: for the emulator in `VIctory-xmem-kerosene/`, that is
+`--prefix local/prefix`.
 
 No account is needed. A player without one is placed in the node's `crack`
 lobby — the protocol's anonymous class — and that is what the mod joins. The

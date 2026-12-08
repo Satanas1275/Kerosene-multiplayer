@@ -92,7 +92,9 @@ built=$root/target/x86_64-pc-windows-msvc/release/kerosene_multi.dll
 if [ "$action" != "--no-build" ]; then
   sdk=${KM_MSVC_SYSROOT:-}
   if [ -z "$sdk" ]; then
-    for candidate in "$root/../VIctory-xmem-kerosene/deps/msvc" "$root/deps/msvc"; do
+    # This checkout lives in the emulator's apps/ when it is the one beside it,
+    # and standalone otherwise: look in both places.
+    for candidate in "$root/../../deps/msvc" "$root/../VIctory-xmem-kerosene/deps/msvc" "$root/deps/msvc"; do
       if [ -d "$candidate" ]; then
         sdk=$(readlink -f "$candidate")
         break
@@ -143,7 +145,8 @@ fi
 echo "installed: $mods/Multi.asi"
 
 if [ "$action" = "--run" ]; then
-  launcher=${KM_RUNNER:-$root/../VIctory-xmem-kerosene/run.sh}
+  launcher=${KM_RUNNER:-$root/../../run.sh}
+  [ -x "$launcher" ] || launcher=$root/../VIctory-xmem-kerosene/run.sh
   if [ ! -x "$launcher" ]; then
     echo "no launcher: set KM_RUNNER to the emulator's run.sh, or start the game yourself"
     exit 1

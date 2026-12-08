@@ -99,9 +99,26 @@ impl Write for Stream {
 /// with no read timeout; callers set the one they want.
 pub fn connect(url: &Url) -> Result<Stream, String> {
     let addr = format!("{}:{}", url.host, url.port);
-    let mut addrs = addr.to_socket_addrs().map_err(|e| format!("{addr}: {e}"))?;
-    let sock = addrs.next().ok_or_else(|| format!("{addr}: no address"))?;
-    let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(10)).map_err(|e| format!("{addr}: {e}"))?;
+    let mut addrs: Vec<_> = addr.to_socket_addrs().map_err(|e| format!("{addr}: {e}"))?.collect();
+    if addrs.is_empty() {
+        return Err(format!("{addr}: no address"));
+    }
+    // Every address gets a turn, IPv4 first: a name with an AAAA record would
+    // otherwise hand us IPv6, which Wine has no stack for, and the first
+    // address failing (WSAEADDRNOTAVAIL, os error 10049) would be the answer.
+    addrs.sort_by_key(|a| a.is_ipv6());
+    let mut tcp = None;
+    let mut last = String::from("no address answered");
+    for sock in &addrs {
+        match TcpStream::connect_timeout(sock, Duration::from_secs(10)) {
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
+            Err(e) => last = format!("{sock}: {e}"),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| format!("{addr}: {last}"))?;
     let _ = tcp.set_nodelay(true);
     if !url.secure() {
         return Ok(Stream::Plain(tcp));
