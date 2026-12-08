@@ -1,0 +1,171 @@
+//! `Multi/settings.ini`, next to the `.asi` (ViceHook's mods folder).
+//!
+//! A plain `key=value` file; `#` and `;` start a comment, `[sections]` are
+//! accepted and ignored so the file reads like the other mods' settings.
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// Run at all: the switch Kerosene's Multiplayer tab turns.
+    pub enabled: bool,
+    /// Where the node list comes from.
+    pub nodes_url: String,
+    /// The product the nodes must accept.
+    pub game_id: String,
+    /// The private lobby's 6-character code; empty creates a lobby and shows
+    /// the code instead.
+    pub lobby_code: String,
+    /// A name to show the other players; empty lets the node invent one.
+    pub name: String,
+    /// Room size asked for when we create the lobby.
+    pub max_players: u32,
+    /// A node id to use instead of picking the quietest one that names the
+    /// game.
+    pub node_id: String,
+    /// State packets per second (1..=30).
+    pub sync_hz: u32,
+    /// The ped remote players are drawn with: a name or `0x…` key.
+    pub ped_model: String,
+    /// Draw the status line and the player list.
+    pub hud: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            enabled: true,
+            // The service the game's own node list is published at.
+            nodes_url: "https://online-services.rocknite-studio.com/nodes.json".into(),
+            game_id: "gta-vi".into(),
+            lobby_code: String::new(),
+            name: String::new(),
+            max_players: 8,
+            node_id: String::new(),
+            sync_hz: 10,
+            ped_model: "player_story000_00".into(),
+            hud: true,
+        }
+    }
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Config {
+        let mut cfg = Config::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim().trim_matches('"').trim();
+            match key.as_str() {
+                "enabled" | "on" => {
+                    cfg.enabled = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "nodes_url" if !value.is_empty() => cfg.nodes_url = value.into(),
+                "game_id" if !value.is_empty() => cfg.game_id = value.into(),
+                "lobby_code" | "lobby" => cfg.lobby_code = value.to_ascii_uppercase(),
+                "name" | "username" => cfg.name = value.chars().take(20).collect(),
+                "max_players" => {
+                    if let Ok(n) = value.parse::<u32>() {
+                        cfg.max_players = n.clamp(1, 64);
+                    }
+                }
+                "node" | "node_id" => cfg.node_id = value.into(),
+                "sync_hz" => {
+                    if let Ok(n) = value.parse::<u32>() {
+                        cfg.sync_hz = n.clamp(1, 30);
+                    }
+                }
+                "ped_model" if !value.is_empty() => cfg.ped_model = value.into(),
+                "hud" => cfg.hud = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no"),
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    /// The file written on first run, with every setting and what it does.
+    pub fn default_text() -> String {
+        let c = Config::default();
+        format!(
+            "# Kerosene Multi - settings.  Kerosene's Multiplayer tab edits the first\n\
+             # three of them live; the rest are read when the game starts.\n\
+             \n\
+             # The Multiplayer tab's switch.  0: nothing is sent and no ped is drawn.\n\
+             enabled={}\n\
+             # Where the node list comes from (no account needed: players without\n\
+             # one are placed in the `crack` lobby, which is what this mod uses).\n\
+             nodes_url={}\n\
+             # The product the nodes must accept.\n\
+             game_id={}\n\
+             # A private lobby's 6-character code.  Leave it empty to create one:\n\
+             # the code is then shown on screen and in ViceHook.log.\n\
+             lobby_code=\n\
+             # Shown to the other players (2-20 characters, A-Z a-z 0-9 _ . -).\n\
+             # Empty: the node picks a name.\n\
+             name=\n\
+             # Room size asked for when creating a lobby (1-64).\n\
+             max_players={}\n\
+             # Use this node id instead of the quietest node that lists the\n\
+             # game by name.\n\
+             node_id=\n\
+             # Position updates per second (1-30).\n\
+             sync_hz={}\n\
+             # The ped remote players are drawn with (a model name or a 0x key).\n\
+             # The default is the protagonist, so a remote player looks like Jason\n\
+             # or Lucia; any name from Kerosene's ped list works too.\n\
+             ped_model={}\n\
+             # The status line and player list in the corner (F8 hides/shows it).\n\
+             hud={}\n",
+            if c.enabled { 1 } else { 0 },
+            c.nodes_url,
+            c.game_id,
+            c.max_players,
+            c.sync_hz,
+            c.ped_model,
+            if c.hud { 1 } else { 0 },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_defaults_are_the_game_and_the_service() {
+        let c = Config::default();
+        assert_eq!(c.game_id, "gta-vi");
+        assert_eq!(c.nodes_url, "https://online-services.rocknite-studio.com/nodes.json");
+        assert_eq!(c.sync_hz, 10);
+    }
+
+    #[test]
+    fn values_are_read_and_clamped() {
+        let c = Config::parse(
+            "[multi]\nnodes_url=https://example.test/nodes.json\ngame_id=gta-vi\nlobby_code=abc234\n\
+             max_players=999\nsync_hz=0\nped_model=0x6B13B6B43F959856\nhud=off\nname=VeryLongName0123456789\n",
+        );
+        assert_eq!(c.nodes_url, "https://example.test/nodes.json");
+        assert_eq!(c.lobby_code, "ABC234");
+        assert_eq!(c.max_players, 64);
+        assert_eq!(c.sync_hz, 1);
+        assert_eq!(c.ped_model, "0x6B13B6B43F959856");
+        assert!(!c.hud);
+        assert!(c.enabled); // no line for it: on
+        assert_eq!(c.name.chars().count(), 20);
+    }
+
+    #[test]
+    fn the_multiplayer_tab_can_turn_the_mod_off() {
+        assert!(!Config::parse("enabled=0\n").enabled);
+        assert!(!Config::parse("enabled=off\n").enabled);
+        assert!(Config::parse("enabled=1\n").enabled);
+    }
+
+    #[test]
+    fn the_written_file_reads_back_as_the_defaults() {
+        assert_eq!(Config::parse(&Config::default_text()), Config::default());
+    }
+}

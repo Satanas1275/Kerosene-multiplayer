@@ -1,0 +1,181 @@
+//! The mod's network half without the game: connect, create or join a lobby,
+//! relay a fake ped, and print what arrives.
+//!
+//! ```text
+//! multiprobe --create --seconds 30
+//! multiprobe --join ABC123 --seconds 30
+//! multiprobe --join ABC123 --bot     # a virtual player walking round you
+//! ```
+//!
+//! `--bot` is the one that spares a second game: it joins the lobby the game
+//! created, watches where the game's player is in the relay, and walks a ped in
+//! a circle around them. One game, one tiny command, a moving remote player.
+//!
+//! It is what the integration test drives, and it runs both natively (OpenSSL)
+//! and under Wine (the SChannel path the game will use).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kerosene_multi::config::Config;
+use kerosene_multi::live::Live;
+use kerosene_multi::net;
+use kerosene_multi::share::{Local, Shared};
+
+/// Where the virtual player walks: a slow circle round `centre`, always facing
+/// it, so the ped is in plain sight from wherever the game's player looks.
+fn orbit(centre: [f32; 3], t: f32) -> ([f32; 3], f32) {
+    const RADIUS: f32 = 3.0;
+    const TURN: f32 = 0.6; // rad/s: one lap in about ten seconds.
+    let angle = t * TURN;
+    let (cos, sin) = (angle.cos(), angle.sin());
+    (
+        [centre[0] + cos * RADIUS, centre[1] + sin * RADIUS, centre[2]],
+        // Headings are radians from +Y towards +X: `atan2(dx, dy)`.
+        (-cos).atan2(-sin),
+    )
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cfg = Config::default();
+    let mut seconds = 25u64;
+    let mut code: Option<String> = None;
+    let mut name = String::new();
+    let mut bot = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut value = || {
+            i += 1;
+            args.get(i).cloned().unwrap_or_default()
+        };
+        match arg {
+            "--create" => code = None,
+            "--join" => {
+                let c = value();
+                cfg.lobby_code = c.to_ascii_uppercase();
+                code = Some(cfg.lobby_code.clone());
+            }
+            "--bot" | "--dummy" => bot = true,
+            "--name" => name = value(),
+            "--seconds" => seconds = value().parse().unwrap_or(seconds),
+            "--nodes" => cfg.nodes_url = value(),
+            "--node" => cfg.node_id = value(),
+            "--hz" => cfg.sync_hz = value().parse().unwrap_or(cfg.sync_hz).clamp(1, 30),
+            other => {
+                eprintln!("unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    if bot && name.is_empty() {
+        name = "bot".into();
+    }
+    cfg.name = name;
+
+    println!(
+        "probe: starting game={} nodes={} lobby_code={} sync_hz={} bot={}",
+        cfg.game_id,
+        cfg.nodes_url,
+        if code.is_some() { cfg.lobby_code.as_str() } else { "(create)" },
+        cfg.sync_hz,
+        if bot { 1 } else { 0 }
+    );
+    if bot {
+        println!("probe: bot mode: walking around the game's player; ctrl-c to stop");
+    }
+
+    let shared = Arc::new(Shared::new());
+    let started = Instant::now();
+
+    // A stand-in for the script fiber.  In bot mode the ped circles the first
+    // other player the relay reports, which in the one-game setup is the game's
+    // own player; while none has spoken it sends nothing at all, so the ped
+    // appears beside you instead of flying there from an invented position.
+    let fiber = Arc::clone(&shared);
+    std::thread::spawn(move || loop {
+        let t = started.elapsed().as_secs_f32();
+        let pose = match (bot, fiber.peers().first().map(|(_, peer)| peer.p)) {
+            (true, Some(centre)) => Some(orbit(centre, t)),
+            (true, None) => None,
+            (false, _) => Some((
+                [100.0 + 5.0 * t.cos(), 200.0 + 5.0 * t.sin(), 30.0],
+                t % std::f32::consts::TAU,
+            )),
+        };
+        fiber.set_local(pose.map(|(p, h)| Local { p, h, hp: 200, alive: true, at: Instant::now() }));
+        std::thread::sleep(Duration::from_millis(50));
+    });
+
+    let log: net::Log = Arc::new(|line: &str| println!("{line}"));
+    let netted = Arc::clone(&shared);
+    // No files: the probe keeps the settings it was started with (the mod's own
+    // ones belong to the game, not to this process).
+    let live = Arc::new(Live::new(std::path::PathBuf::new(), std::path::PathBuf::new(), cfg.clone()));
+    std::thread::spawn(move || net::run(netted, live, log));
+
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut last = String::new();
+    let mut seen_peer = false;
+    while Instant::now() < deadline {
+        let status = shared.status();
+        let peers = shared.peers();
+        let line = format!(
+            "probe: connected={} node={} code={} ping={} peers={} players={}",
+            status.connected,
+            status.node,
+            if status.code.is_empty() { "-" } else { status.code.as_str() },
+            status.ping_ms,
+            peers.len(),
+            status.players.join(",")
+        );
+        if line != last || !peers.is_empty() {
+            println!("{line}");
+            last = line.clone();
+        }
+        for (uid, peer) in &peers {
+            seen_peer = true;
+            println!(
+                "probe: peer uid={uid} name={} p=({:.1},{:.1},{:.1}) h={:.2} hp={} alive={}",
+                peer.name, peer.p[0], peer.p[1], peer.p[2], peer.h, peer.hp, peer.alive
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let status = shared.status();
+    println!(
+        "probe: done connected={} code={} peers={} seen_peer={}",
+        status.connected,
+        status.code,
+        shared.peers().len(),
+        seen_peer
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bot_keeps_its_distance_and_faces_the_player() {
+        let centre = [10.0, -20.0, 30.0];
+        for t in [0.0, 1.0, 2.5, 7.75] {
+            let (p, h) = orbit(centre, t);
+            let (dx, dy) = (centre[0] - p[0], centre[1] - p[1]);
+            assert!(((dx * dx + dy * dy).sqrt() - 3.0).abs() < 1e-4);
+            assert!((p[2] - centre[2]).abs() < f32::EPSILON);
+            // A heading of `h` looks along (sin h, cos h).
+            let len = (dx * dx + dy * dy).sqrt();
+            assert!((h.sin() - dx / len).abs() < 1e-4);
+            assert!((h.cos() - dy / len).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn the_bot_is_never_in_the_same_place_twice_in_a_lap() {
+        assert_ne!(orbit([0.0; 3], 0.0).0, orbit([0.0; 3], 1.0).0);
+    }
+}
