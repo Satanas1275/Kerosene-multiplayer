@@ -14,9 +14,11 @@
 //! [`netio`] and [`ws`] are the network plumbing (`native-tls` plus a small
 //! WebSocket client), [`proto`] is the ROCKNITE protocol, [`config`] the
 //! `Multi/settings.ini` file, [`live`] the two files Kerosene's Multiplayer tab
-//! shares with the mod, and [`model`] the game's model keys.
+//! shares with the mod, [`entities`] the neighbourhood the host replicates,
+//! and [`model`] the game's model keys.
 
 pub mod config;
+pub mod entities;
 pub mod live;
 pub mod model;
 pub mod net;

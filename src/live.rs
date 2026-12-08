@@ -89,11 +89,13 @@ impl Live {
             "# Kerosene Multi: what the mod is doing.  Rewritten once a second; Kerosene's\n\
              # Multiplayer tab reads it and the mod itself never does.\n\
              state={state}\n\
+             role={}\n\
              node={}\n\
              code={}\n\
              players={players}\n\
              ping={}\n\
              note={}\n",
+            one_line(&status.role),
             one_line(&status.node),
             one_line(&status.code),
             status.ping_ms,
@@ -157,6 +159,7 @@ mod tests {
             connected: true,
             node: "ROCKNITE EU-FR 1".into(),
             code: "ABC234".into(),
+            role: "host".into(),
             ping_ms: 48,
             note: "Multi: lobby ABC234\nsecond line".into(),
             ..Status::default()
@@ -164,6 +167,7 @@ mod tests {
         live.publish(&connected, 2);
         let text = std::fs::read_to_string(&status).unwrap();
         assert!(text.contains("state=connected\n"));
+        assert!(text.contains("role=host\n"));
         assert!(text.contains("node=ROCKNITE EU-FR 1\n"));
         assert!(text.contains("code=ABC234\n"));
         assert!(text.contains("players=2\n"));

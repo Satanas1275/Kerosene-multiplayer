@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::config::Config;
+use crate::entities::Seen;
 use crate::live::Live;
 use crate::netio::{self, Url};
 use crate::proto::{self, Message, Node, NodesResponse, State};
@@ -22,6 +23,9 @@ pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 /// What a session returns when the settings file changed under it: not a
 /// failure, and no line to log as one.
 const CHANGED: &str = "settings changed";
+
+/// The role of the player whose lobby it is.
+const HOST: &str = "host";
 
 /// Connects, relays, and reconnects, for the life of the process.  The settings
 /// are read again every round, so Kerosene's Multiplayer tab can switch the mod
@@ -36,9 +40,12 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 s.connected = false;
                 s.error.clear();
                 s.players.clear();
-                s.note = "Multi: off (Kerosene > Multiplayer)".into();
+                s.role.clear();
+                s.note = "Multi: off (press 1)".into();
             });
             shared.clear_peers();
+            shared.set_world(None);
+            shared.clear_remotes();
             backoff = 2;
             std::thread::sleep(Duration::from_millis(500));
             continue;
@@ -55,9 +62,12 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                     s.connected = false;
                     s.error = why.clone();
                     s.players.clear();
+                    s.role.clear();
                     s.note = format!("Multi: {why}");
                 });
                 shared.clear_peers();
+                shared.set_world(None);
+                shared.clear_remotes();
             }
         }
         // A session that lasted is not a failure loop: start the wait over.
@@ -159,6 +169,9 @@ struct Joined {
     code: String,
     players: Vec<String>,
     me: String,
+    /// `"host"` when we created the lobby, `"client"` when we joined one:
+    /// the host's game owns the world the others copy.
+    role: String,
 }
 
 /// Dials one node, says who we are, and enters (or creates) the lobby.
@@ -187,13 +200,14 @@ fn attach(shared: &Shared, cfg: &Config, log: &Log, node: &Node) -> Result<Joine
         return Err(format!("the node answered as {answered}, not {}", node.id));
     }
 
-    let (lobby, code, players, me) = enter_lobby(&mut ws, cfg)?;
+    let (lobby, code, players, me, created) = enter_lobby(&mut ws, cfg)?;
+    let role = if created { "host" } else { "client" };
     if !code.is_empty() {
-        (log)(&format!("multi: lobby {code} ({} players)", players.len().max(1)));
+        (log)(&format!("multi: {role} of lobby {code} ({} players)", players.len().max(1)));
     } else {
-        (log)(&format!("multi: joined {lobby} ({} players)", players.len()));
+        (log)(&format!("multi: {role} of {lobby} ({} players)", players.len()));
     }
-    Ok(Joined { ws, lobby, code, players, me })
+    Ok(Joined { ws, lobby, code, players, me, role: role.into() })
 }
 
 /// Our state out, theirs in, until the socket dies or the settings change.
@@ -205,13 +219,14 @@ fn relay(
     joined: &mut Joined,
     version: u64,
 ) -> Result<(), String> {
-    let Joined { ws, lobby, code, players, me } = joined;
-    let (lobby_id, code, me) = (lobby.as_str(), code.as_str(), me.as_str());
+    let Joined { ws, lobby, code, players, me, role } = joined;
+    let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
     shared.update(|s| {
         s.connected = true;
         s.lobby = lobby_id.to_string();
         s.code = code.to_string();
         s.players = players.clone();
+        s.role = role.to_string();
         s.error.clear();
         s.note = if code.is_empty() {
             "Multi: connected".to_string()
@@ -222,7 +237,9 @@ fn relay(
     });
 
     let period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
+    let ent_period = Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
     let mut next_state = Instant::now();
+    let mut next_entities = Instant::now();
     let mut next_ping = Instant::now();
     let mut ping_ms = 0u32;
     loop {
@@ -233,10 +250,34 @@ fn relay(
         if now >= next_state {
             next_state = now + period;
             if let Some(local) = shared.local() {
-                let packet = State::alive(me, local.p, local.h, local.hp, local.alive);
+                let mut packet =
+                    State::alive(me, local.p, local.h, local.hp, local.alive).owned_by(role);
+                // The host's game owns the clock, the weather and the police;
+                // the other clients copy them (see `game::follow`).
+                if role == HOST
+                    && let Some(world) = shared.local_world()
+                {
+                    packet = packet.with_world(world);
+                }
                 ws.send_text(&proto::envelope(
                     "relay",
                     json!({ "lobby_id": lobby_id, "data": packet.value() }),
+                ))?;
+            }
+        }
+        // The host's neighbourhood: the peds and the vehicles around it, on
+        // their own packet, so a client can rebuild what it would not see.
+        if cfg.entities && now >= next_entities {
+            next_entities = now + ent_period;
+            if role == HOST
+                && let Some(list) = shared.local_remotes()
+            {
+                ws.send_text(&proto::envelope(
+                    "relay",
+                    json!({
+                        "lobby_id": lobby_id,
+                        "data": { "t": "e", "r": HOST, "e": list },
+                    }),
                 ))?;
             }
         }
@@ -265,8 +306,9 @@ fn relay(
     }
 }
 
-/// Joins the lobby named by `lobby_code`, or creates one and returns its code.
-fn enter_lobby(ws: &mut Ws, cfg: &Config) -> Result<(String, String, Vec<String>, String), String> {
+/// Joins the lobby named by `lobby_code`, or creates one and returns its code
+/// and whether it was ours to create (the host).
+fn enter_lobby(ws: &mut Ws, cfg: &Config) -> Result<(String, String, Vec<String>, String, bool), String> {
     let mut payload = json!({
         "game_id": cfg.game_id,
         "max_players": cfg.max_players,
@@ -284,7 +326,7 @@ fn enter_lobby(ws: &mut Ws, cfg: &Config) -> Result<(String, String, Vec<String>
         if lobby_id.is_empty() {
             return Err("the node created no lobby".into());
         }
-        return Ok((lobby_id, code, players, me));
+        return Ok((lobby_id, code, players, me, true));
     }
 
     let mut join = payload;
@@ -296,7 +338,7 @@ fn enter_lobby(ws: &mut Ws, cfg: &Config) -> Result<(String, String, Vec<String>
     if lobby_id.is_empty() {
         return Err("the node joined us to no lobby".into());
     }
-    Ok((lobby_id, cfg.lobby_code.clone(), players, me))
+    Ok((lobby_id, cfg.lobby_code.clone(), players, me, false))
 }
 
 /// The players a lobby payload lists, and which of them is us.
@@ -338,12 +380,29 @@ fn handle(
         "data_relay" => {
             let from = message.text("from");
             let data = message.payload.get("data").cloned().unwrap_or(Value::Null);
+            // The host's neighbourhood is its own packet kind (`t` = "e").
+            if data.get("t").and_then(Value::as_str) == Some("e") {
+                let host = data.get("r").and_then(Value::as_str) == Some(HOST);
+                if host
+                    && let Some(list) = data.get("e")
+                    && let Ok(list) = serde_json::from_value::<Vec<Seen>>(list.clone())
+                {
+                    shared.set_remotes(list);
+                }
+                return Ok(false);
+            }
             let Ok(state) = serde_json::from_value::<State>(data) else { return Ok(false) };
             if !state.is_state() {
                 if state.t == "bye" {
                     shared.drop_peer(&from);
                 }
                 return Ok(false);
+            }
+            // A host says what its game has; the others follow it.
+            if state.from_host()
+                && let Some(world) = state.world()
+            {
+                shared.set_world(Some(world));
             }
             let name = if state.n.is_empty() { short(&from) } else { state.n.clone() };
             shared.upsert_peer(
@@ -523,5 +582,61 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].1.name, "bob");
         assert_eq!(peers[0].1.p, [1.0, 2.0, 3.0]);
+    }
+
+    fn relay_of(from: &str, data: &str) -> String {
+        format!(r#"{{"v":1,"op":"data_relay","payload":{{"from":"{from}","data":{data}}}}}"#)
+    }
+
+    #[test]
+    fn the_hosts_world_is_taken_and_a_clients_is_not() {
+        let shared = Shared::new();
+        let mut players = Vec::new();
+        let mut ping = 0;
+        let log: Log = Arc::new(|_| {});
+        let host = relay_of(
+            "anon_host",
+            r#"{"t":"s","n":"bob","p":[1.0,2.0,3.0],"h":0.5,"hp":200,"a":true,
+                "r":"host","w":{"tm":[21,40],"wt":305419896,"wl":3}}"#,
+        );
+        handle(&shared, &host, &mut players, &mut ping, &log).unwrap();
+        let world = shared.world().expect("the host's world is kept");
+        assert_eq!(world.tm, [21, 40]);
+        assert_eq!(world.wt, 305_419_896);
+        assert_eq!(world.wl, 3);
+
+        let client = relay_of(
+            "anon_client",
+            r#"{"t":"s","n":"eve","p":[4.0,5.0,6.0],"h":0.0,"hp":200,"a":true,
+                "r":"client","w":{"tm":[1,1],"wt":7,"wl":0}}"#,
+        );
+        handle(&shared, &client, &mut players, &mut ping, &log).unwrap();
+        assert_eq!(shared.world().unwrap().tm, [21, 40]); // unchanged
+        assert_eq!(shared.peers().len(), 2);
+    }
+
+    #[test]
+    fn the_hosts_neighbourhood_is_taken_and_a_clients_is_not() {
+        let shared = Shared::new();
+        let mut players = Vec::new();
+        let mut ping = 0;
+        let log: Log = Arc::new(|_| {});
+        let host = relay_of(
+            "anon_host",
+            r#"{"t":"e","r":"host","e":[{"m":100,"p":[1,2,3],"h":0.5,"k":1}]}"#,
+        );
+        handle(&shared, &host, &mut players, &mut ping, &log).unwrap();
+        let list = shared.remotes().expect("the host's neighbourhood is kept");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].m, 100);
+        assert_eq!(list[0].k, 1);
+
+        shared.clear_remotes();
+        let client = relay_of(
+            "anon_client",
+            r#"{"t":"e","r":"client","e":[{"m":9,"p":[0,0,0],"h":0.0,"k":0}]}"#,
+        );
+        handle(&shared, &client, &mut players, &mut ping, &log).unwrap();
+        assert!(shared.remotes().is_none());
     }
 }

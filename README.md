@@ -7,19 +7,32 @@ This repository is **the mod only**. Kerosene, the menu that loads ViceHook and
 draws the Multiplayer page, is a separate project: nothing here needs its
 sources, and nothing here is part of the emulator.
 
-There is no host and no server of ours. Every client is the only authority on
-its own ped; the [ROCKNITE](https://online-services.rocknite-studio.com/nodes.json)
+There is no server of ours. The [ROCKNITE](https://online-services.rocknite-studio.com/nodes.json)
 nodes relay each player's packets to the other members of the lobby, which is
 what makes it work behind NAT without anyone hosting anything.
+
+Inside a lobby one player is the **host**: the one who created it. Its game also
+owns the world the others copy — the clock, the sky and the wanted level — so the
+police and the time of day are the same on every screen. Each client stays the
+only authority on its own ped; nobody is authoritative on the pedestrians, the
+traffic or the story, which each game simulates from its own save.
 
 ## Playing
 
 1. `./install.sh` builds and installs `Multi.asi` + `Multi/settings.ini` in the
    prefix's mods folder (`%LOCALAPPDATA%\victory\mods`).
-2. The first player leaves `lobby_code=` empty: the mod creates a **private
-   lobby** and shows its 6-character code (corner of the screen, and
-   `ViceHook.log`).
-3. The others set `lobby_code=ABC234` in `Multi/settings.ini` and start.
+2. In game, press **1**: the Multiplayer page opens. The mod ships **off**
+   (`enabled=0`), so nothing is dialed out until that switch is on.
+3. The first player leaves `lobby_code=` empty and switches the mod on: it
+   creates a **private lobby** and shows its 6-character code (corner of the
+   screen, and `ViceHook.log`).
+4. The others set `lobby_code=ABC234` (the page takes it while playing) and
+   start.
+
+The player who created the lobby is the **host** and says so on the status line;
+the others are `client`s and copy its world. A lobby made by two players who both
+left the code empty is two lobbies: the code is what puts everyone in the same
+one.
 
 Prerequisites: ViceHook.dll already installed in that mods folder (it comes
 with Kerosene), a Rust toolchain with the `x86_64-pc-windows-msvc` target, and
@@ -33,15 +46,41 @@ No account is needed. A player without one is placed in the node's `crack`
 lobby — the protocol's anonymous class — and that is what the mod joins. The
 node list already carries `gta-vi`, so the product id is the plain string.
 
+The game itself has to reach the network. The VIctory launcher starts it in a
+network namespace with no interface — nothing it loads can dial out — so a mod
+that does fails on every address, IPv4 included. Set `VICTORY_NET=1` in the
+emulator's `run.conf` (or run `VICTORY_NET=1 ./run.sh play` once).
+
 `F8` shows and hides the status line: the node, the lobby code, the ping and
 who is there.
+
+## Giving it to someone else
+
+The mod is **one file**: `Multi.asi` — the release build
+(`target/x86_64-pc-windows-msvc/release/kerosene_multi.dll`), copied under that
+name — plus `Multi/settings.ini` beside it. There is no separate `.dll` to hand
+over: the `.dll` and the `.asi` are the same file, and ViceHook loads plugins by
+extension.
+
+What they need besides that:
+
+- `ViceHook.dll` in the same `%LOCALAPPDATA%\victory\mods` (it comes with
+  Kerosene, and the mod does nothing without it), with the game running through
+  the VIctory launcher;
+- a game that can dial out: `VICTORY_NET=1` in the emulator's `run.conf` (see
+  above; the sandbox has no network interface otherwise);
+- your 6-character code in `lobby_code=`.
+
+Nothing to build on their side, and no account.
 
 ## The Multiplayer page in Kerosene's menu
 
 Kerosene's menu carries a **Multiplayer** page with the same information and
 the two things you actually change while playing: a switch that takes the mod
 off the network (and removes the other players' peds) and puts it back, and the
-lobby code and your name. It lives in Kerosene's own sources, not here.
+lobby code and your name. **Key `1` opens that page directly**, from anywhere in
+the game; the menu's usual hotkey and its Player > Multiplayer link reach it
+too. It lives in Kerosene's own sources, not here.
 
 The two mods share no memory. The page edits `Multi/settings.ini`, which is
 re-read here once a second (a change drops the session and redials with it),
@@ -54,12 +93,77 @@ the page is inside `Kerosene.asi`, it needs a Kerosene built from source.
 |---|---|
 | Position, heading | 10 times a second (`sync_hz`), eased between packets |
 | Health, alive/dead | each packet |
-| Remote player | a ped of `ped_model` (the protagonist by default), invincible, no control |
-| Not (yet) | vehicles, weapons, damage, animations, peds' tasks |
+| Remote player | a ped of `ped_model` (the protagonist by default), invincible, walking where its packets say |
+| Clock, weather, wanted level | read in the host's game, in every packet, applied by the clients |
+| Host / client | the player who created the lobby owns the world; the status line says which one it is |
+| Pedestrians and vehicles near the host | its own nearby list, 24 nearest within `ent_radius`, `ent_hz` times a second, rebuilt as puppets |
+| Their gait and their drivers | every replicated ped walks its own way with `TASK_GO_STRAIGHT_TO_COORD`, every replicated car holds a driver who drives it with `TASK_VEHICLE_DRIVE_TO_COORD` (`peds_walk`, `drivers`) |
+| Not (yet) | weapons, damage, what the peds and the drivers decide on their own, the mission and the story |
+
+The **host's game is the clock, the sky and the police for everybody**: it reads
+`GET_CLOCK_HOURS` / `GET_CLOCK_MINUTES`, `GET_NEXT_WEATHER_TYPE_HASH_NAME` and
+`GET_PLAYER_WANTED_LEVEL` and puts them in its packets; a client applies them with
+`SET_CLOCK_TIME` (when the two drifted more than five game minutes apart),
+`SET_WEATHER_TYPE` (when the weather changed) and
+`CLEAR_PLAYER_WANTED_LEVEL` + `VI_RAISE_PLAYER_WANTED_LEVEL` (that one only
+raises, hence the clear first). The game then sends its own patrols after every
+player from the same wanted level, so a chase in one place is a chase on both
+screens. The other side of that: a client's own crimes do not raise its stars —
+the host's level is the one that counts.
+
+## The host's street
+
+The pedestrians and the vehicles are replicated the same way the clock is: the
+host reads the list its own game keeps of what is around it
+(`GET_PED_NEARBY_PEDS` / `GET_PED_NEARBY_VEHICLES` — those do not fill the buffer
+they are given, they write a pointer to the game's managed array in its first
+cell, the layout Kerosene read in game on 2026-12-02), keeps the 24 nearest
+within `ent_radius`, and sends them `ent_hz` times a second. A client
+`REQUEST_MODEL`s each model, creates a puppet through the game's own async
+create — peds and vehicles both, the vehicle cells being Kerosene's — and
+deletes it when the host has not had it for three packets.
+
+What moves them is the game, not this mod. A puppet that is only placed every
+packet slides: the model has no gait. So a replicated pedestrian is given
+`TASK_GO_STRAIGHT_TO_COORD` towards the packet's position, with a move-blend
+ratio derived from how fast the host's ped is going (under 1.4 m/s it walks,
+above it jogs, above ~4 m/s it runs), and it is re-tasked only when the packet
+has moved more than `WALK_STEP` — re-tasking every frame would restart the gait
+every frame. A replicated car gets a driver: an ambient ped is spawned, seated
+with `SET_PED_INTO_VEHICLE` in the driver's seat, its engine is turned over with
+`SET_VEHICLE_ENGINE_ON`, and it is told `TASK_VEHICLE_DRIVE_TO_COORD` to the
+packet's next position in the game's own normal driving style. The wheels turn,
+the suspension works, the engine sounds, and the seat is not empty.
+
+Both fall back to `SET_ENTITY_COORDS_NO_OFFSET` when the game cannot walk or
+drive the error away: a teleport (more than 6 m for a ped, 15 m for a car), a
+ped that has made no progress for 1.6 s — behind a wall — or a car stuck for
+2.5 s. That placement is also what a lobby with `peds_walk=0` or `drivers=0`
+uses for everything, which is the old, carried behaviour.
+
+There are no ids on the wire and none are needed: an entity reference means
+nothing in another game, and the pool hands a freed slot to whatever is created
+next. So a snapshot entry is matched to the nearest puppet of the same model,
+within `MATCH_RANGE` ([`src/entities.rs`](src/entities.rs)): a car that drives
+keeps its puppet, one that has moved further than that between two packets is
+simply a new one.
+
+`local_population=0` (the default) then holds the client's own pedestrians and
+traffic at zero while the host's world is actually coming in — the density
+natives are per-frame, so the client's city comes back by itself the moment the
+host goes quiet, and a player alone in a lobby keeps their own world. Set it to
+1 to keep both cities, at the price of seeing the host's cars and peds twice.
+
+What is still each player's own: weapons and damage, what a replicated ped or
+driver decides on its own (the walk and the drive are ours, not their AI), and
+the missions, the jobs and the story progress, which are the save's. A guest
+script cannot carry the story machine from one game to another.
 
 The local ped is read with `PLAYER_PED_ID` / `GET_ENTITY_COORDS` /
 `GET_ENTITY_HEADING` / `GET_ENTITY_HEALTH`; remote ones are moved with
-`SET_ENTITY_COORDS`. Model names become keys with the game's own hash
+`SET_ENTITY_COORDS_NO_OFFSET`, and their velocity is zeroed each frame:
+`SET_ENTITY_COORDS` places a ped's *centre*, so the puppets hovered their own
+height above the ground, gravity pulling them down between two packets. Model names become keys with the game's own hash
 (MurmurHash3_x64_128, low 64 bits), checked in [`src/model.rs`](src/model.rs)
 against the player key Kerosene verified in game. The model is requested and
 waited for before the first spawn — a script that spawns a ped whose model is
@@ -77,7 +181,8 @@ that path is unavailable, so a build where it works needs none of it.
 | [`src/netio.rs`](src/netio.rs) | URLs, `native-tls` streams (SChannel on Windows), one HTTP GET |
 | [`src/ws.rs`](src/ws.rs) | WebSocket client that buffers partial frames: the mod polls, it never blocks |
 | [`src/net.rs`](src/net.rs) | node list, `hello`, `create_lobby`/`join`, `relay`, ping, reconnect with backoff |
-| [`src/proto.rs`](src/proto.rs) | the envelopes and our packet (`{"t":"s","n":…,"p":[…],"h":…,"hp":…,"a":…}`) |
+| [`src/proto.rs`](src/proto.rs) | the envelopes and our packet (`{"t":"s","n":…,"p":[…],"h":…,"hp":…,"a":…,"r":"host","w":{"tm":[21,40],"wt":…,"wl":3}}`) |
+| [`src/entities.rs`](src/entities.rs) | the host's peds and vehicles on the wire, and matching them to the puppets a client draws |
 | [`src/share.rs`](src/share.rs) | what the net thread and the script fiber exchange |
 | [`src/live.rs`](src/live.rs) | the two files Kerosene's Multiplayer page shares with the mod |
 | [`src/game.rs`](src/game.rs) | ViceHook's exports (resolved with `GetProcAddress`), the fiber, the puppets, the HUD |

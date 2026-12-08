@@ -2,7 +2,7 @@
 # A test lobby, without needing a second game.
 #
 #   ./test-lobby.sh             create a lobby and print its code: type that
-#                               code in the game (Kerosene > Multiplayer >
+#                               code in the game (press 1: the Multiplayer page, then
 #                               Lobby code) and a player called `bot` joins you
 #   ./test-lobby.sh ABC234      the other way round: join the lobby the game
 #                               made, as that same `bot`
@@ -49,7 +49,7 @@ if [ "$mode" = create ]; then
   echo "if you prefer: lobby_code=CODE in Multi/settings.ini, then start." >&2
 else
   echo "Joining lobby $code as a bot, for a day.  The game must be in that lobby:" >&2
-  echo "start it with the code in Kerosene > Multiplayer > Lobby code first." >&2
+  echo "start it with the code in the Multiplayer page (press 1) first." >&2
 fi
 echo >&2
 

@@ -5,7 +5,8 @@
 //! trusts the machine's root certificates.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// A parsed `ws://`, `wss://`, `http://` or `https://` URL.
@@ -95,30 +96,54 @@ impl Write for Stream {
     }
 }
 
-/// Connects to `url`, TLS when the scheme says so. The stream is left blocking
-/// with no read timeout; callers set the one they want.
-pub fn connect(url: &Url) -> Result<Stream, String> {
-    let addr = format!("{}:{}", url.host, url.port);
-    let mut addrs: Vec<_> = addr.to_socket_addrs().map_err(|e| format!("{addr}: {e}"))?.collect();
+/// How long one address gets. A node that is up answers in tens of
+/// milliseconds, so this is only a ceiling for the ones that never answer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Dials the first address of `addr` that answers: IPv4 first, and the
+/// addresses of one family raced against each other.
+///
+/// The order is deliberate. Wine's stack has no IPv6, so an IPv6 address only
+/// ever answers EADDRNOTAVAIL (os error 10049) and must not delay a working
+/// IPv4 one; racing keeps one blackholed address from costing the whole
+/// timeout before the next is tried.
+fn dial(addr: &str) -> Result<TcpStream, String> {
+    let addrs: Vec<SocketAddr> =
+        addr.to_socket_addrs().map_err(|e| format!("{addr}: {e}"))?.collect();
     if addrs.is_empty() {
         return Err(format!("{addr}: no address"));
     }
-    // Every address gets a turn, IPv4 first: a name with an AAAA record would
-    // otherwise hand us IPv6, which Wine has no stack for, and the first
-    // address failing (WSAEADDRNOTAVAIL, os error 10049) would be the answer.
-    addrs.sort_by_key(|a| a.is_ipv6());
-    let mut tcp = None;
     let mut last = String::from("no address answered");
-    for sock in &addrs {
-        match TcpStream::connect_timeout(sock, Duration::from_secs(10)) {
-            Ok(stream) => {
-                tcp = Some(stream);
-                break;
+    for ipv4 in [true, false] {
+        let group: Vec<SocketAddr> =
+            addrs.iter().copied().filter(|a| a.is_ipv4() == ipv4).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let (answers, heard) = mpsc::channel();
+        for sock in group {
+            let answers = answers.clone();
+            std::thread::spawn(move || {
+                let _ = answers.send((sock, TcpStream::connect_timeout(&sock, CONNECT_TIMEOUT)));
+            });
+        }
+        drop(answers);
+        // The first success ends the round; the sockets still dialling are
+        // dropped with their threads, and every failure is kept for the error.
+        for (sock, answer) in heard {
+            match answer {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = format!("{sock}: {e}"),
             }
-            Err(e) => last = format!("{sock}: {e}"),
         }
     }
-    let tcp = tcp.ok_or_else(|| format!("{addr}: {last}"))?;
+    Err(format!("{addr}: {last}"))
+}
+
+/// Connects to `url`, TLS when the scheme says so. The stream is left blocking
+/// with no read timeout; callers set the one they want.
+pub fn connect(url: &Url) -> Result<Stream, String> {
+    let tcp = dial(&format!("{}:{}", url.host, url.port))?;
     let _ = tcp.set_nodelay(true);
     if !url.secure() {
         return Ok(Stream::Plain(tcp));
@@ -240,6 +265,15 @@ mod tests {
     #[test]
     fn a_url_without_a_path_asks_for_the_root() {
         assert_eq!(Url::parse("https://example.test").unwrap().path, "/");
+    }
+
+    #[test]
+    fn an_ipv4_listener_is_reached_though_ipv6_is_tried_first_by_the_system() {
+        // `localhost` resolves to ::1 as well; only the 127.0.0.1 address is
+        // listening, so this goes through the family fallback.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(connect(&Url::parse(&format!("http://localhost:{port}/")).unwrap()).is_ok());
     }
 
     #[test]

@@ -6,6 +6,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::entities::Seen;
+use crate::proto::World;
+
+/// How long the host's neighbourhood stays usable without a new packet.
+const REMOTES_ALIVE: Duration = Duration::from_secs(2);
+
 /// The local player, as the fiber last saw it.
 #[derive(Debug, Clone, Copy)]
 pub struct Local {
@@ -38,6 +44,8 @@ pub struct Status {
     pub lobby: String,
     pub players: Vec<String>,
     pub ping_ms: u32,
+    /// `"host"` on the player whose lobby it is, `"client"` on the others.
+    pub role: String,
     pub error: String,
     pub since: Option<Instant>,
     /// Last line worth logging, so the fiber logs a change once.
@@ -46,6 +54,17 @@ pub struct Status {
 
 pub struct Shared {
     local: Mutex<Option<Local>>,
+    /// What this player's own game says: the fiber writes it, the net thread
+    /// sends it when this player is the host.
+    local_world: Mutex<Option<World>>,
+    /// What the host's game says: the net thread writes it, the fiber applies
+    /// it when this player is a client.
+    world: Mutex<Option<World>>,
+    /// The peds and vehicles around this player, for the net thread to send
+    /// when this player is the host.
+    local_remotes: Mutex<Option<Vec<Seen>>>,
+    /// The peds and vehicles around the host, and when the packet arrived.
+    remotes: Mutex<Option<(Vec<Seen>, Instant)>>,
     peers: Mutex<HashMap<String, Peer>>,
     status: Mutex<Status>,
 }
@@ -58,7 +77,15 @@ impl Default for Shared {
 
 impl Shared {
     pub fn new() -> Shared {
-        Shared { local: Mutex::new(None), peers: Mutex::new(HashMap::new()), status: Mutex::new(Status::default()) }
+        Shared {
+            local: Mutex::new(None),
+            local_world: Mutex::new(None),
+            world: Mutex::new(None),
+            local_remotes: Mutex::new(None),
+            remotes: Mutex::new(None),
+            peers: Mutex::new(HashMap::new()),
+            status: Mutex::new(Status::default()),
+        }
     }
 
     pub fn set_local(&self, local: Option<Local>) {
@@ -69,6 +96,62 @@ impl Shared {
 
     pub fn local(&self) -> Option<Local> {
         self.local.lock().ok().and_then(|l| *l)
+    }
+
+    /// The world this player's own game has, as the fiber last read it.
+    pub fn set_local_world(&self, world: Option<World>) {
+        if let Ok(mut slot) = self.local_world.lock() {
+            *slot = world;
+        }
+    }
+
+    pub fn local_world(&self) -> Option<World> {
+        self.local_world.lock().ok().and_then(|w| *w)
+    }
+
+    /// The world the host's game has, as the net thread last heard it.
+    pub fn set_world(&self, world: Option<World>) {
+        if let Ok(mut slot) = self.world.lock() {
+            *slot = world;
+        }
+    }
+
+    pub fn world(&self) -> Option<World> {
+        self.world.lock().ok().and_then(|w| *w)
+    }
+
+    /// The neighbourhood this player's own game has, as the fiber last read it.
+    pub fn set_local_remotes(&self, list: Option<Vec<Seen>>) {
+        if let Ok(mut slot) = self.local_remotes.lock() {
+            *slot = list;
+        }
+    }
+
+    pub fn local_remotes(&self) -> Option<Vec<Seen>> {
+        self.local_remotes.lock().ok().and_then(|l| l.clone())
+    }
+
+    /// The neighbourhood the host last sent.
+    pub fn set_remotes(&self, list: Vec<Seen>) {
+        if let Ok(mut slot) = self.remotes.lock() {
+            *slot = Some((list, Instant::now()));
+        }
+    }
+
+    /// The host's neighbourhood, while it is fresh.
+    pub fn remotes(&self) -> Option<Vec<Seen>> {
+        let slot = self.remotes.lock().ok()?;
+        let (list, at) = slot.as_ref()?;
+        if at.elapsed() > REMOTES_ALIVE {
+            return None;
+        }
+        Some(list.clone())
+    }
+
+    pub fn clear_remotes(&self) {
+        if let Ok(mut slot) = self.remotes.lock() {
+            *slot = None;
+        }
     }
 
     pub fn upsert_peer(&self, uid: &str, peer: Peer) {
@@ -135,6 +218,32 @@ mod tests {
         old.seen = Instant::now() - Duration::from_secs(60);
         s.upsert_peer("x", old);
         assert!(s.peers().is_empty());
+    }
+
+    #[test]
+    fn the_hosts_world_and_our_own_are_kept_apart() {
+        let s = Shared::new();
+        let mine = World::at(9, 15, 1, 0);
+        let theirs = World::at(21, 40, 2, 3);
+        s.set_local_world(Some(mine));
+        assert!(s.world().is_none());
+        s.set_world(Some(theirs));
+        assert_eq!(s.local_world(), Some(mine));
+        assert_eq!(s.world(), Some(theirs));
+        s.set_world(None);
+        assert!(s.world().is_none());
+    }
+
+    #[test]
+    fn a_neighbourhood_is_dropped_when_the_host_goes_quiet() {
+        let s = Shared::new();
+        assert!(s.remotes().is_none());
+        s.set_remotes(vec![Seen::ped(1, [0.0; 3], 0.0)]);
+        assert_eq!(s.remotes().unwrap().len(), 1);
+        s.set_local_remotes(Some(vec![Seen::vehicle(2, [1.0; 3], 0.5)]));
+        assert_eq!(s.local_remotes().unwrap()[0].m, 2);
+        s.clear_remotes();
+        assert!(s.remotes().is_none());
     }
 
     #[test]

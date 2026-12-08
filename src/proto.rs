@@ -125,6 +125,30 @@ impl Node {
 //   h  heading, radians
 //   hp health
 //   a  alive
+//   r  the player's role: "host" on the one whose lobby it is, else "client"
+//   w  the host's world (clock, weather, wanted level): the host's packets only
+
+/// The parts of the world one player owns and the others copy.  The host reads
+/// them from its own game and sends them; every client applies them, so the
+/// time of day, the sky and the police are the same on both sides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct World {
+    /// Hour and minute of the host's clock.
+    #[serde(default)]
+    pub tm: [i32; 2],
+    /// The weather the host has, as the game's hash of its own name (`0`: none).
+    #[serde(default)]
+    pub wt: u32,
+    /// The host's wanted level.
+    #[serde(default)]
+    pub wl: i32,
+}
+
+impl World {
+    pub fn at(hour: i32, minute: i32, weather: u32, wanted: i32) -> World {
+        World { tm: [hour.rem_euclid(24), minute.rem_euclid(60)], wt: weather, wl: wanted.max(0) }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
@@ -139,11 +163,38 @@ pub struct State {
     pub hp: i32,
     #[serde(default)]
     pub a: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub r: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<World>,
 }
 
 impl State {
     pub fn alive(name: &str, p: [f32; 3], h: f32, hp: i32, alive: bool) -> State {
-        State { t: "s".into(), n: name.into(), p, h, hp, a: alive }
+        State { t: "s".into(), n: name.into(), p, h, hp, a: alive, ..State::default() }
+    }
+
+    /// Says whose packet this is: `"host"` or `"client"`.
+    pub fn owned_by(mut self, role: &str) -> State {
+        self.r = role.to_string();
+        self
+    }
+
+    /// Attaches the world this player owns; only a host has one.
+    pub fn with_world(mut self, world: World) -> State {
+        self.w = Some(world);
+        self
+    }
+
+    /// The world this packet carries, if it carries one.  A world of nothing
+    /// (midnight, no weather, no stars) is still the host's clock.
+    pub fn world(&self) -> Option<World> {
+        self.w
+    }
+
+    /// Whether the sender is the host of the lobby.
+    pub fn from_host(&self) -> bool {
+        self.r == "host"
     }
 
     pub fn bye(name: &str) -> State {
@@ -225,5 +276,37 @@ mod tests {
         assert_eq!(back.h, 0.5);
         assert_eq!(back.hp, 100);
         assert!(back.a);
+        assert!(!back.from_host()); // no role: an old client
+        assert!(back.world().is_none());
+    }
+
+    #[test]
+    fn the_hosts_world_survives_the_round_trip() {
+        let world = World::at(21, 40, 0x1234_5678, 3);
+        let s = State::alive("hote", [0.0; 3], 0.0, 200, true)
+            .owned_by("host")
+            .with_world(world);
+        let back: State = serde_json::from_value(s.value()).unwrap();
+        assert!(back.from_host());
+        assert_eq!(back.world(), Some(world));
+        assert_eq!(back.world().unwrap().tm, [21, 40]);
+    }
+
+    #[test]
+    fn a_packet_without_a_world_says_so() {
+        let s = State::alive("a", [0.0; 3], 0.0, 200, true).owned_by("client");
+        assert!(s.world().is_none());
+        // Midnight with a clear sky is still the host's clock: it is sent.
+        let midnight = State::alive("h", [0.0; 3], 0.0, 200, true)
+            .owned_by("host")
+            .with_world(World::default());
+        assert_eq!(midnight.world(), Some(World::default()));
+        assert!(midnight.from_host());
+    }
+
+    #[test]
+    fn the_clock_stays_inside_a_day() {
+        assert_eq!(World::at(25, 70, 0, 0).tm, [1, 10]);
+        assert_eq!(World::at(-1, -1, 0, -3), World::at(23, 59, 0, 0));
     }
 }

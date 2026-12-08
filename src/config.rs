@@ -5,7 +5,9 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// Run at all: the switch Kerosene's Multiplayer tab turns.
+    /// Run at all: the switch Kerosene's Multiplayer page turns (key `1`,
+    /// then Multiplayer).  Off until the player turns it on: a mod that
+    /// dials out on its own the first time it is installed does not.
     pub enabled: bool,
     /// Where the node list comes from.
     pub nodes_url: String,
@@ -27,12 +29,30 @@ pub struct Config {
     pub ped_model: String,
     /// Draw the status line and the player list.
     pub hud: bool,
+    /// Replicate the host's pedestrians and vehicles: the host reads what is
+    /// around it and the clients spawn puppets for it.
+    pub entities: bool,
+    /// How far around the host the replicated entities are, in metres.
+    pub ent_radius: f32,
+    /// Neighbourhood packets per second (1..=10).
+    pub ent_hz: u32,
+    /// Whether a client keeps its own pedestrians and traffic.  Off: while the
+    /// host's world is being received, the game's own population is held at
+    /// zero, so what the client draws is the host's street and not a second
+    /// copy of its own.  It comes back the moment the host goes quiet.
+    pub local_population: bool,
+    /// Whether a replicated pedestrian walks on its own legs: the packet then
+    /// sets where it is going and the game plays the gait.
+    pub peds_walk: bool,
+    /// Seat a driver in every replicated car and let it drive the packet's
+    /// route, so the wheels and the engine are the game's.
+    pub drivers: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
-            enabled: true,
+            enabled: false,
             // The service the game's own node list is published at.
             nodes_url: "https://online-services.rocknite-studio.com/nodes.json".into(),
             game_id: "gta-vi".into(),
@@ -43,6 +63,12 @@ impl Default for Config {
             sync_hz: 10,
             ped_model: "player_story000_00".into(),
             hud: true,
+            entities: true,
+            ent_radius: 80.0,
+            ent_hz: 4,
+            local_population: false,
+            peds_walk: true,
+            drivers: true,
         }
     }
 }
@@ -79,6 +105,29 @@ impl Config {
                 }
                 "ped_model" if !value.is_empty() => cfg.ped_model = value.into(),
                 "hud" => cfg.hud = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no"),
+                "entities" | "sync_entities" => {
+                    cfg.entities = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "ent_radius" => {
+                    if let Ok(n) = value.parse::<f32>() {
+                        cfg.ent_radius = n.clamp(20.0, 300.0);
+                    }
+                }
+                "ent_hz" => {
+                    if let Ok(n) = value.parse::<u32>() {
+                        cfg.ent_hz = n.clamp(1, 10);
+                    }
+                }
+                "local_population" | "own_city" => {
+                    cfg.local_population =
+                        !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "peds_walk" | "walk" => {
+                    cfg.peds_walk = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "drivers" | "driver" => {
+                    cfg.drivers = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
                 _ => {}
             }
         }
@@ -92,7 +141,8 @@ impl Config {
             "# Kerosene Multi - settings.  Kerosene's Multiplayer tab edits the first\n\
              # three of them live; the rest are read when the game starts.\n\
              \n\
-             # The Multiplayer tab's switch.  0: nothing is sent and no ped is drawn.\n\
+             # Off until you turn it on: press 1 in game, then Multiplayer.  0:\n\
+             # nothing is sent and no ped is drawn.\n\
              enabled={}\n\
              # Where the node list comes from (no account needed: players without\n\
              # one are placed in the `crack` lobby, which is what this mod uses).\n\
@@ -117,7 +167,24 @@ impl Config {
              # or Lucia; any name from Kerosene's ped list works too.\n\
              ped_model={}\n\
              # The status line and player list in the corner (F8 hides/shows it).\n\
-             hud={}\n",
+             hud={}\n\
+             # Replicate the host's pedestrians and vehicles: the host reads what\n\
+             # is around it and the clients spawn puppets for them.  0: only the\n\
+             # players and the world state cross over.\n\
+             entities={}\n\
+             # How far around the host that neighbourhood is, in metres (20-300).\n\
+             ent_radius={}\n\
+             # Neighbourhood packets per second (1-10).\n\
+             ent_hz={}\n\
+             # A client's own pedestrians and traffic: 1 keeps its own city (so\n\
+             # the host's entities can be seen twice), 0 empties it while the\n\
+             # host's world is coming in, so the street is the host's.\n\
+             local_population={}\n\
+             # Replicated pedestrians walk on their own legs and every\n\
+             # replicated car gets a driver who drives it, instead of both being\n\
+             # carried from packet to packet.  0: carried, no tasks.\n\
+             peds_walk={}\n\
+             drivers={}\n",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
             c.game_id,
@@ -125,6 +192,12 @@ impl Config {
             c.sync_hz,
             c.ped_model,
             if c.hud { 1 } else { 0 },
+            if c.entities { 1 } else { 0 },
+            c.ent_radius,
+            c.ent_hz,
+            if c.local_population { 1 } else { 0 },
+            if c.peds_walk { 1 } else { 0 },
+            if c.drivers { 1 } else { 0 },
         )
     }
 }
@@ -153,7 +226,7 @@ mod tests {
         assert_eq!(c.sync_hz, 1);
         assert_eq!(c.ped_model, "0x6B13B6B43F959856");
         assert!(!c.hud);
-        assert!(c.enabled); // no line for it: on
+        assert!(!c.enabled); // no line for it: off
         assert_eq!(c.name.chars().count(), 20);
     }
 
@@ -162,6 +235,32 @@ mod tests {
         assert!(!Config::parse("enabled=0\n").enabled);
         assert!(!Config::parse("enabled=off\n").enabled);
         assert!(Config::parse("enabled=1\n").enabled);
+    }
+
+    #[test]
+    fn the_neighbourhood_is_read_and_clamped() {
+        let c = Config::parse("entities=0\nent_radius=9999\nent_hz=0\n");
+        assert!(!c.entities);
+        assert_eq!(c.ent_radius, 300.0);
+        assert_eq!(c.ent_hz, 1);
+        let c = Config::parse("ent_radius=5\nent_hz=99\n");
+        assert_eq!(c.ent_radius, 20.0);
+        assert_eq!(c.ent_hz, 10);
+        assert!(Config::default().entities);
+        assert!(!Config::default().local_population); // the host's city, not two
+        assert!(Config::parse("local_population=1\n").local_population);
+        assert!(!Config::parse("local_population=off\n").local_population);
+    }
+
+    #[test]
+    fn the_puppets_move_themselves_unless_told_otherwise() {
+        let c = Config::default();
+        assert!(c.peds_walk);
+        assert!(c.drivers);
+        let c = Config::parse("peds_walk=0\ndrivers=off\n");
+        assert!(!c.peds_walk);
+        assert!(!c.drivers);
+        assert!(Config::parse("walk=1\ndriver=1\n").peds_walk);
     }
 
     #[test]
