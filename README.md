@@ -92,7 +92,15 @@ cargo test                        # protocol, framing, hashing, settings
 cargo run --bin multiprobe -- --create --seconds 30
 cargo run --bin multiprobe -- --join ABC234 --seconds 30
 cargo run --bin multiprobe -- --join ABC234 --bot
+
+./test-lobby.sh                   # a lobby of its own: it prints the code
+./test-lobby.sh ABC234            # or joins the game's lobby as a bot
 ```
+
+`test-lobby.sh` is the one-game test without a command to remember: it builds
+`multiprobe` and leaves a lobby up for a day, printing the code to type in
+Kerosene's Multiplayer page.  A `bot` ped then circles your player once you are
+in, and the script prints every packet it receives.
 
 `multiprobe` is the real network code with a fake ped turning in place; it
 prints the lobby code, the ping and every peer packet it receives. Two of them
