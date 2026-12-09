@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kerosene_multi::config::Config;
+use kerosene_multi::entities;
 use kerosene_multi::live::Live;
 use kerosene_multi::model;
 use kerosene_multi::net;
@@ -198,6 +199,7 @@ fn main() {
 
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut last = String::new();
+    let mut world_line = String::new();
     let mut seen_peer = false;
     while Instant::now() < deadline {
         let status = shared.status();
@@ -219,9 +221,35 @@ fn main() {
         for (uid, peer) in &peers {
             seen_peer = true;
             println!(
-                "probe: peer uid={uid} name={} p=({:.1},{:.1},{:.1}) h={:.2} hp={} alive={}",
-                peer.name, peer.p[0], peer.p[1], peer.p[2], peer.h, peer.hp, peer.alive
+                "probe: peer uid={uid} name={} p=({:.1},{:.1},{:.1}) h={:.2} hp={} alive={} ride={}",
+                peer.name,
+                peer.p[0],
+                peer.p[1],
+                peer.p[2],
+                peer.h,
+                peer.hp,
+                peer.alive,
+                peer.vehicle
+                    .map(|ride| format!(
+                        "0x{:016X}@({:.1},{:.1},{:.1})",
+                        ride.m, ride.p[0], ride.p[1], ride.p[2]
+                    ))
+                    .unwrap_or_else(|| "-".into())
             );
+        }
+        // The host's own street, as its packets describe it: the model keys it
+        // reads with GET_ENTITY_MODEL, which are the ones this client is asked
+        // to stream in.
+        if let Some(list) = shared.remotes() {
+            let mut line = String::new();
+            for seen in &list {
+                let kind = if seen.k == entities::VEHICLE { "car" } else { "ped" };
+                line.push_str(&format!(" {kind}:0x{:016X}", seen.m));
+            }
+            if line != world_line {
+                world_line = line.clone();
+                println!("probe: the host's world ({}):{line}", list.len());
+            }
         }
         std::thread::sleep(Duration::from_millis(500));
     }

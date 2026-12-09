@@ -8,6 +8,62 @@ use serde_json::{Value, json};
 
 pub const PROTOCOL: i64 = 1;
 
+/// A 64-bit model key on the wire.
+///
+/// A model key is a 64-bit hash, and a JSON number does not survive the lobby
+/// relay: the node re-serialises the payload through a double, and doubles keep
+/// 53 bits, so `0x4892BE1F9E76DE37` left one side and `0x4892BE1F9E76E1F0`
+/// arrived at the other (measured with two probes and no game: the sender is
+/// told the key by name, the receiver prints what it got).  A key that has
+/// been rounded like that is not a model the game has, so `HAS_MODEL_LOADED`
+/// never says yes and no car is ever made.  Written as hex text it crosses the
+/// relay unchanged; a number is still read, so an older build is understood.
+pub mod u64hex {
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(key: &u64, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_str(&format!("{key:016X}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
+        struct Key;
+
+        impl Visitor<'_> for Key {
+            type Value = u64;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a 16-digit hex model key, or a number")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<u64, E> {
+                let text = text.trim();
+                let digits = text
+                    .strip_prefix("0x")
+                    .or_else(|| text.strip_prefix("0X"))
+                    .unwrap_or(text);
+                u64::from_str_radix(digits, 16)
+                    .map_err(|_| E::custom(format!("{text:?} is not a model key")))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<u64, E> {
+                Ok(value)
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<u64, E> {
+                Ok(value as u64)
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<u64, E> {
+                Ok(value as u64)
+            }
+        }
+
+        input.deserialize_any(Key)
+    }
+}
+
 /// `{"v":1,"op":…,"payload":…}`.
 pub fn envelope(op: &str, payload: Value) -> String {
     json!({ "v": PROTOCOL, "op": op, "payload": payload }).to_string()
@@ -258,7 +314,7 @@ impl Shot {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ride {
     /// The game's model key of the vehicle (`GET_ENTITY_MODEL`).
-    #[serde(default)]
+    #[serde(default, with = "u64hex")]
     pub m: u64,
     /// The vehicle's own origin, on the ground.
     #[serde(default)]
@@ -408,6 +464,24 @@ mod tests {
         assert_eq!(nodes.nodes.len(), 1);
         assert!(nodes.nodes[0].accepts("gta-vi"));
         assert!(nodes.nodes[0].takes_anonymous());
+    }
+
+    #[test]
+    fn a_model_key_crosses_the_relay_as_text() {
+        // The relay rounds a big JSON number through a double; a hex string is
+        // the same key on both sides.
+        let car = Ride { m: 0x4892_BE1F_9E76_DE37, p: [1.0, 2.0, 3.0], h: 0.5 };
+        let text = serde_json::to_string(&car).unwrap();
+        assert!(text.contains("\"m\":\"4892BE1F9E76DE37\""), "{text}");
+        let back: Ride = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.m, 0x4892_BE1F_9E76_DE37);
+        // An older peer's number, and a 0x-prefixed one, are both understood.
+        let old: Ride = serde_json::from_str(r#"{"m":4892,"p":[0.0,0.0,0.0],"h":0.0}"#).unwrap();
+        assert_eq!(old.m, 4892);
+        let hex: Ride =
+            serde_json::from_str(r#"{"m":"0x4892BE1F9E76DE37","p":[0.0,0.0,0.0],"h":0.0}"#)
+                .unwrap();
+        assert_eq!(hex.m, 0x4892_BE1F_9E76_DE37);
     }
 
     #[test]

@@ -17,7 +17,9 @@ pub const VEHICLE: u8 = 1;
 /// One entity of the host's world, as it goes on the wire.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Seen {
-    /// The model key, as `GET_ENTITY_MODEL` returns it.
+    /// The model key, as `GET_ENTITY_MODEL` returns it.  Hex text on the wire:
+    /// see [`crate::proto::u64hex`] for why a number would not do.
+    #[serde(with = "crate::proto::u64hex")]
     pub m: u64,
     /// Its own origin: a ped's feet, a vehicle's ground contact.
     pub p: [f32; 3],
@@ -190,6 +192,15 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_world_model_key_crosses_the_relay_as_text() {
+        let car = Seen::vehicle(0xAB82_B7E1_69E2_2800, [1.0, 2.0, 3.0], 0.5);
+        let text = serde_json::to_string(&car).unwrap();
+        assert!(text.contains("\"m\":\"AB82B7E169E22800\""), "{text}");
+        let back: Seen = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, car);
+    }
 
     const CAR: u64 = 0xCA_0001;
     const OTHER_CAR: u64 = 0xCA_0002;
