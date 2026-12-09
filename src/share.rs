@@ -71,7 +71,7 @@ pub struct Status {
     pub note: String,
 }
 
-/// A public lobby the service lists, as the menu shows it.
+/// A public lobby the service lists, as the Addons page shows it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Room {
     pub id: String,
@@ -84,7 +84,7 @@ pub struct Room {
     pub region: String,
 }
 
-/// What the menu (key `1`) asks the net thread to do.  The thread owns the
+/// What the Addons page asks the net thread to do.  The thread owns the
 /// socket; the fiber only ever queues these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -126,7 +126,7 @@ pub struct Shared {
     epoch: AtomicU64,
     /// The public lobby list the net thread last fetched.
     rooms: Mutex<Rooms>,
-    /// Until when the menu wants the list kept fresh.
+    /// Until when the page wants the list kept fresh.
     ask: Mutex<Option<Instant>>,
     /// Rounds this game fired, waiting for the net thread to send them.
     fired: Mutex<Vec<Shot>>,
@@ -176,7 +176,7 @@ impl Shared {
     pub fn ask(&self, command: Command) {
         let refresh = command == Command::Refresh;
         let queued = if let Ok(mut queue) = self.commands.lock() {
-            // One refresh is enough, however many times the menu asks.
+            // One refresh is enough, however many times the page asks.
             if refresh && queue.iter().any(|c| *c == Command::Refresh) {
                 return;
             }
@@ -190,7 +190,7 @@ impl Shared {
         }
     }
 
-    /// Everything the menu asked since the last call, oldest first.
+    /// Everything the page asked since the last call, oldest first.
     pub fn take_commands(&self) -> Vec<Command> {
         self.commands.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
     }
@@ -204,7 +204,7 @@ impl Shared {
         self.epoch.load(Ordering::Relaxed)
     }
 
-    /// The list is wanted for the next few seconds: the menu is open on it.
+    /// The list is wanted for the next few seconds: the page is open on it.
     pub fn ask_lobbies(&self) {
         if let Ok(mut until) = self.ask.lock() {
             *until = Some(Instant::now() + Duration::from_secs(10));

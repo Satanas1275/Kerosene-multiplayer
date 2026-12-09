@@ -1,7 +1,7 @@
 //! `Multi/settings.ini` and `Multi/status.ini`, next to the `.asi`.
 //!
-//! The settings are the mod's own: the menu on key `1` and Kerosene's Addons
-//! page change them while the game runs, and the file can be edited by hand, so
+//! The settings are the mod's own: Kerosene's Addons page changes them while
+//! the game runs, and the file can be edited by hand, so
 //! it is re-read here rather than trusted once at startup, and a change bumps
 //! [`Live::version`] so a live session can drop and redial with it.
 //!
@@ -72,7 +72,7 @@ impl Live {
         true
     }
 
-    /// Writes the settings back: the menu's own edits (the switch, a name)
+    /// Writes the settings back: the page's own edits (the switch, a name)
     /// and anything else it changed.  This copy is kept in step and the version
     /// is left alone, so our own write is not mistaken for someone else's and
     /// does not drop the session by itself.

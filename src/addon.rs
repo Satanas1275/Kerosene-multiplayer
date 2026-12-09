@@ -1,10 +1,9 @@
 //! Kerosene's Addons page (Kerosene 0.10 and later, addon API 1.1).
 //!
-//! Kerosene draws the page, keeps its rows and hands the keys to its own menu,
-//! so this is the lobby the overlay on key `1` shows, in the menu Kerosene
-//! already draws -- and it survives a Kerosene update, unlike the page that
-//! used to be patched into Kerosene's own source (`src/multi.cpp`, gone in
-//! 0.10).
+//! Kerosene draws the pages, keeps their rows and hands the keys to its own
+//! menu: this is the mod's whole menu, with the public lobby list as a page of
+//! its own, and it survives a Kerosene update, unlike the page that used to be
+//! patched into Kerosene's own source (`src/multi.cpp`, gone in 0.10).
 //!
 //! Nothing here does the work: every row turns into a [`Command`] on
 //! [`crate::share::Shared`], which the network thread applies (and writes back
@@ -24,7 +23,9 @@ use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::share::Command;
+use std::sync::Mutex;
+
+use crate::share::{Command, Room};
 
 /// A page and a row, as Kerosene numbers them.
 type Menu = u32;
@@ -187,12 +188,25 @@ const _: [(); 8 * 4 + 36 * 8] = [(); size_of::<ApiV1>()];
 static API: AtomicPtr<ApiV1> = AtomicPtr::new(core::ptr::null_mut());
 static ON: AtomicI32 = AtomicI32::new(0);
 static HUD_ROW: AtomicI32 = AtomicI32::new(0);
-/// The values seen last, so a change made elsewhere (the overlay on key `1`,
-/// or a hand-edited `settings.ini`) moves the rows here too.
+/// The values seen last, so a change made elsewhere (a hand-edited
+/// `settings.ini`) moves the rows here too.
 static SEEN_ON: AtomicI32 = AtomicI32::new(-1);
 static SEEN_HUD: AtomicI32 = AtomicI32::new(-1);
 static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// `KEROSENE_STATE_MENU_OPEN`: Kerosene is drawing its menu.
+const MENU_OPEN: u32 = 1;
+
+/// How many listed lobbies the list page has a row for.
+const LOBBY_ROWS: usize = 10;
+
+/// Those rows, as `kerosene_addon_init` made them; 0 is one that failed.
+static ROWS: Mutex<[u32; LOBBY_ROWS]> = Mutex::new([0; LOBBY_ROWS]);
+
+/// The list the rows show, and the labels they were given, so a tick only
+/// touches a row that changed.
+static LISTED: Mutex<(Vec<Room>, Vec<String>)> = Mutex::new((Vec::new(), Vec::new()));
 
 /// The table once Kerosene has called `kerosene_addon_init`.
 fn api() -> Option<&'static ApiV1> {
@@ -265,6 +279,34 @@ unsafe extern "C" fn leave(_user: *mut c_void) {
     }
 }
 
+/// Joins the lobby a list row was labelled with: `user` is its index plus one,
+/// so no row is handed a null pointer.
+unsafe extern "C" fn join_listed(user: *mut c_void) {
+    let index = (user as usize).wrapping_sub(1);
+    let room = LISTED
+        .lock()
+        .ok()
+        .and_then(|listed| listed.0.get(index).cloned());
+    let Some(room) = room else {
+        unsafe { notify("That lobby is gone; refresh the list") };
+        return;
+    };
+    if room.full {
+        unsafe { notify("That lobby is full") };
+        return;
+    }
+    if let Some(shared) = crate::game::shared() {
+        shared.ask(Command::JoinRoom { id: room.id.clone(), node: room.node.clone() });
+    }
+}
+
+/// Asks the nodes for the list again, now.
+unsafe extern "C" fn refresh_list(_user: *mut c_void) {
+    if let Some(shared) = crate::game::shared() {
+        shared.ask_lobbies();
+    }
+}
+
 /// The status line, which the overlay's F8 hides and shows.
 unsafe extern "C" fn on_hud(_user: *mut c_void, value: i32) {
     if let Some(shared) = crate::game::shared() {
@@ -281,11 +323,30 @@ unsafe extern "C" fn state_text(_user: *mut c_void, out: *mut c_char, capacity: 
 /// Who is in the lobby, next to it.
 unsafe extern "C" fn players_text(_user: *mut c_void, out: *mut c_char, capacity: u32) {
     let line = players_line();
-    unsafe { put(out, capacity, &line) };
+    unsafe { put(out, capacity, &line) }
+}
+
+/// What the nodes answered, next to the list page's Refresh row.
+unsafe extern "C" fn list_text(_user: *mut c_void, out: *mut c_char, capacity: u32) {
+    let line = match crate::game::shared() {
+        None => "starting...".to_string(),
+        Some(shared) => {
+            let rooms = shared.rooms();
+            if !rooms.error.is_empty() {
+                clip(&format!("error: {}", rooms.error), 72)
+            } else if rooms.list.is_empty() {
+                "looking for one...".to_string()
+            } else {
+                let open = rooms.list.iter().filter(|room| !room.full).count();
+                format!("{} listed, {} open", rooms.list.len(), open)
+            }
+        }
+    };
+    unsafe { put(out, capacity, &line) }
 }
 
 /// Moves the switch and the status-line row when something else changed them
-/// (`settings.ini` edited by hand, the overlay on key `1`).
+/// (`settings.ini` edited by hand), and keeps the public lobby list current.
 unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
     let started = START.get_or_init(Instant::now);
     let now = started.elapsed().as_millis() as u64;
@@ -301,6 +362,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
     }
     let hud = if crate::game::hud_shown() { 1 } else { 0 };
     set_row(api, context, &SEEN_HUD, &HUD_ROW, hud);
+    refresh_rows(api, context);
 }
 
 /// Points a toggle at `value` when it changed since the last look.  Our own
@@ -458,6 +520,62 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
         )
     };
 
+    // The public list is a page of its own behind a link: the lobby actions
+    // stay one press from the top, and the list can be as long as the nodes
+    // make it without pushing them down.
+    let lobbies = unsafe { (api.menu_create)(context, c"Public lobbies".as_ptr()) };
+    if lobbies != 0 {
+        let _ = unsafe {
+            (api.add_link)(
+                context,
+                page,
+                c"Public lobbies".as_ptr(),
+                c"Join a lobby someone listed.".as_ptr(),
+                lobbies,
+            )
+        };
+        let _ = unsafe {
+            (api.add_action)(
+                context,
+                lobbies,
+                c"Refresh".as_ptr(),
+                c"Ask the nodes for the list again.".as_ptr(),
+                refresh_list,
+                core::ptr::null_mut(),
+            )
+        };
+        let _ = unsafe {
+            (api.add_info)(
+                context,
+                lobbies,
+                c"List".as_ptr(),
+                c"What the nodes answered.".as_ptr(),
+                list_text,
+                core::ptr::null_mut(),
+            )
+        };
+        let mut rows = [0u32; LOBBY_ROWS];
+        for (index, slot) in rows.iter_mut().enumerate() {
+            // `user` is the row's index plus one, so `join_listed` reads it back.
+            *slot = unsafe {
+                (api.add_action)(
+                    context,
+                    lobbies,
+                    c"looking for one...".as_ptr(),
+                    c"Join this public lobby.".as_ptr(),
+                    join_listed,
+                    (index + 1) as *mut c_void,
+                )
+            };
+            if *slot != 0 && api.size as usize >= field_end(offset_of!(ApiV1, item_set_visible)) {
+                let _ = unsafe { (api.item_set_visible)(context, *slot, 0) };
+            }
+        }
+        if let Ok(mut slots) = ROWS.lock() {
+            *slots = rows;
+        }
+    }
+
     let _ = unsafe { (api.add_header)(context, page, c"Display".as_ptr()) };
     let hud = unsafe {
         (api.add_toggle)(
@@ -516,6 +634,89 @@ fn players_line() -> String {
     }
     let names: Vec<&str> = peers.iter().map(|(_, p)| p.name.as_str()).collect();
     clip(&names.join(", "), 72)
+}
+
+/// Points the list's rows at what the nodes answered, and asks for the list
+/// while Kerosene's menu is open.
+fn refresh_rows(api: &ApiV1, context: *mut c_void) {
+    let Some(shared) = crate::game::shared() else { return };
+    // The service keeps a list for 30 s; ask while the menu is up, and not
+    // while the player is in the game.
+    if api.size as usize >= field_end(offset_of!(ApiV1, get_state))
+        && unsafe { (api.get_state)(context) } & MENU_OPEN != 0
+    {
+        shared.ask_lobbies();
+    }
+    let shown: Vec<Room> = shared.rooms().list.into_iter().take(LOBBY_ROWS).collect();
+    let labels: Vec<String> = shown.iter().map(room_label).collect();
+    let rows = ROWS.lock().map(|rows| *rows).unwrap_or([0; LOBBY_ROWS]);
+    let Ok(mut listed) = LISTED.lock() else { return };
+    let relabel = listed.1 != labels;
+    for (index, item) in rows.iter().enumerate() {
+        let item = *item;
+        if item == 0 {
+            continue;
+        }
+        if api.size as usize >= field_end(offset_of!(ApiV1, item_set_visible)) {
+            let _ = unsafe { (api.item_set_visible)(context, item, i32::from(index < shown.len())) };
+        }
+        if let Some(room) = shown.get(index) {
+            if api.size as usize >= field_end(offset_of!(ApiV1, item_set_description)) {
+                let _ = unsafe {
+                    (api.item_set_description)(context, item, cstring(&room_desc(room)).as_ptr())
+                };
+            }
+        }
+        if relabel {
+            if let Some(label) = labels.get(index) {
+                let _ = unsafe { (api.item_set_label)(context, item, cstring(label).as_ptr()) };
+            }
+        }
+    }
+    listed.0 = shown;
+    listed.1 = labels;
+}
+
+/// A listed lobby on one row: its id, how full it is, and what it plays.
+fn room_label(room: &Room) -> String {
+    let id = room.id.strip_prefix("public::").unwrap_or(&room.id);
+    let id: String = id.chars().take(8).collect();
+    let space = if room.max == 0 {
+        room.players.to_string()
+    } else {
+        format!("{}/{}", room.players, room.max)
+    };
+    let mut label = format!("{id}   {space}   {}", if room.full { "full" } else { "open" });
+    if !room.class.is_empty() {
+        label.push_str("   ");
+        label.push_str(&clip(&room.class, 16));
+    }
+    label
+}
+
+/// What the row says once it is picked: who is in it, where, and that picking
+/// it leaves whatever lobby the player is in.
+fn room_desc(room: &Room) -> String {
+    let mut parts = vec![if room.max == 0 {
+        format!("{} player(s)", room.players)
+    } else {
+        format!("{}/{} players", room.players, room.max)
+    }];
+    if !room.status.is_empty() {
+        parts.push(clip(&room.status, 24));
+    }
+    if !room.region.is_empty() {
+        parts.push(clip(&room.region, 12));
+    }
+    if !room.node.is_empty() {
+        parts.push(clip(&room.node, 24));
+    }
+    let how = if room.full {
+        "It is full: no room to join."
+    } else {
+        "Join it, leaving whatever lobby you are in."
+    };
+    clip(&format!("{} - {how}", parts.join(" - ")), 160)
 }
 
 fn clip(text: &str, chars: usize) -> String {

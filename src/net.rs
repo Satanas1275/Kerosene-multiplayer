@@ -27,7 +27,7 @@ const CHANGED: &str = "settings changed";
 /// The role of the player whose lobby it is.
 const HOST: &str = "host";
 
-/// What the menu chose, on top of the settings file.
+/// What the Addons page chose, on top of the settings file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum Target {
     /// Whatever `settings.ini` says: a code to join, a room, or create one.
@@ -53,12 +53,12 @@ struct Want {
     /// The target is a rejoin after a rename: a lobby that is gone stops it
     /// instead of (re)creating one.
     rejoin: bool,
-    /// Stop dialling until the menu says otherwise.
+    /// Stop dialling until the page says otherwise.
     idle: bool,
 }
 
 impl Want {
-    /// The settings, with what the menu changed on top.
+    /// The settings, with what the page changed on top.
     fn effective(&self, cfg: &Config) -> Config {
         let mut cfg = cfg.clone();
         if let Some(on) = self.enabled {
@@ -141,8 +141,8 @@ impl Want {
 
 /// Connects, relays, and reconnects, for the life of the process.  The settings
 /// are read again every round, so Kerosene's Multiplayer tab can switch the mod
-/// off (nothing dialled, nothing drawn) or change the lobby under it; the menu
-/// (key `1`) queues its wishes in [`Shared`] and they win over the file.
+/// off (nothing dialled, nothing drawn) or change the lobby under it; the
+/// Addons page queues its wishes in [`Shared`] and they win over the file.
 pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     let listed = Arc::clone(&shared);
     let listing_live = Arc::clone(&live);
@@ -171,9 +171,9 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 s.lobby.clear();
                 s.error.clear();
                 s.note = if cfg.enabled {
-                    "Multi: out of the lobby (press 1)".into()
+                    "Multi: out of the lobby (Addons > Kerosene Multi)".into()
                 } else {
-                    "Multi: off (press 1)".into()
+                    "Multi: off (Addons > Kerosene Multi)".into()
                 };
             });
             shared.clear_peers();
@@ -213,7 +213,7 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                     want.rejoin = false;
                     want.idle = true;
                     shared.update(|s| {
-                        s.error = "the lobby is gone; pick one from the menu (press 1)".into();
+                        s.error = "the lobby is gone; pick one from the lobby list".into();
                         s.note = "Multi: the lobby is gone".into();
                     });
                 }
@@ -670,7 +670,7 @@ fn as_room(lobby: Lobby) -> Room {
     }
 }
 
-/// Keeps the list warm while the menu shows it, and only then: MAIN publishes
+/// Keeps the list warm while the page shows it, and only then: MAIN publishes
 /// it with a 30 s ttl, so a fetch every few seconds is enough.
 fn listing(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     loop {
