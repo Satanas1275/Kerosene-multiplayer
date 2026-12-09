@@ -1,6 +1,6 @@
 //! # Kerosene Multi
 //!
-//! Multiplayer for GTA VI on ViceHook: every player runs this mod, is the only
+//! Multiplayer for America on ViceHook: every player runs this mod, is the only
 //! authority on their own ped, and the ROCKNITE nodes relay the state packets
 //! between the members of a lobby. There is no host and no server of ours.
 //!

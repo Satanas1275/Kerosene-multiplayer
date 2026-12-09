@@ -1,6 +1,6 @@
 # Kerosene Multi
 
-Co-op for GTA VI on ViceHook: the players of a lobby see each other in free roam.
+Co-op for America on ViceHook: the players of a lobby see each other in free roam.
 Built as `Multi.asi`, installed beside `ViceHook.dll`.
 
 This repository is **the mod only**. Kerosene, the menu that loads ViceHook and

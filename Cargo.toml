@@ -1,6 +1,6 @@
 [package]
 name = "kerosene-multi"
-description = "Multiplayer for GTA VI on ViceHook, relayed by the ROCKNITE nodes"
+description = "Multiplayer for America on ViceHook, relayed by the ROCKNITE nodes"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
