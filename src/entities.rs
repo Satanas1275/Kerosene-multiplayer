@@ -60,7 +60,7 @@ impl Seen {
 
 /// How far a snapshot entry may be from the puppet it claims, in metres: no
 /// entity travels further than this between two packets.
-pub const MATCH_RANGE: f32 = 8.0;
+pub const MATCH_RANGE: f32 = 14.0;
 
 /// How many packets an entity may be missing before its puppet is deleted.
 pub const MISSES: u8 = 3;

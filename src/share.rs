@@ -319,6 +319,17 @@ impl Shared {
         Some(list.clone())
     }
 
+    /// The same list with the instant its packet arrived, so a caller can tell
+    /// a new packet from the one it already applied.
+    pub fn remotes_stamped(&self) -> Option<(Vec<Seen>, Instant)> {
+        let slot = self.remotes.lock().ok()?;
+        let (list, at) = slot.as_ref()?;
+        if at.elapsed() > REMOTES_ALIVE {
+            return None;
+        }
+        Some((list.clone(), *at))
+    }
+
     pub fn clear_remotes(&self) {
         if let Ok(mut slot) = self.remotes.lock() {
             *slot = None;

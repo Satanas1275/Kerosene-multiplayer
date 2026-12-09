@@ -1616,8 +1616,9 @@ unsafe fn walk_to(
     }
     if apart(walk.to, to) > WALK_STEP && now.duration_since(walk.at) > WALK_COMMAND {
         unsafe { task_walk(hook, ped, to, speed) };
-        walk.to = to;
-        walk.at = now;
+        // A moving target never makes the gap shrink: without this the "no
+        // progress" check teleported a running player every WALK_STUCK.
+        walk.commanded(to, gap, now);
     }
 }
 
@@ -1701,8 +1702,8 @@ unsafe fn drive_to(hook: &Hook, remote: &mut Remote, dt: f32, now: Instant, fres
         && now.duration_since(remote.walk.at) > DRIVE_COMMAND
     {
         unsafe { task_drive(hook, driver, car, remote.seen.p, remote.speed) };
-        remote.walk.to = remote.seen.p;
-        remote.walk.at = now;
+        // Same as for a walker: a moving car's gap does not shrink either.
+        remote.walk.commanded(remote.seen.p, gap, now);
     }
 }
 
@@ -1916,6 +1917,8 @@ struct Neighbourhood {
     stream: Stream,
     /// When the host last said what it has.
     heard: Option<Instant>,
+    /// Arrival time of the last host packet already applied to the tracker.
+    last_packet: Option<Instant>,
     /// When we last read our own neighbourhood.
     next_read: Instant,
 }
@@ -1927,6 +1930,7 @@ impl Neighbourhood {
             puppets: HashMap::new(),
             stream: Stream::default(),
             heard: None,
+            last_packet: None,
             next_read: Instant::now(),
         }
     }
@@ -1976,9 +1980,20 @@ impl Neighbourhood {
         if !cfg.local_population && hearing {
             unsafe { quiet_city(hook) };
         }
-        match shared.remotes() {
-            Some(list) => {
+        match shared.remotes_stamped() {
+            Some((list, stamp)) => {
                 self.heard = Some(now);
+                // `remotes()` returns the same list every frame: stepping the
+                // tracker on it each frame marked every entity "fresh" each
+                // frame, read every speed as 0 and counted misses in frames.
+                // Step once per host packet.
+                let fresh_packet = self.last_packet != Some(stamp);
+                let packet_gap = self
+                    .last_packet
+                    .map(|at| stamp.saturating_duration_since(at).as_secs_f32())
+                    .unwrap_or(0.0)
+                    .clamp(0.05, 1.0);
+                self.last_packet = Some(stamp);
                 let drawing = self.puppets.values().filter(|r| r.entity.valid()).count();
                 ent_line(
                     hook,
@@ -1988,7 +2003,8 @@ impl Neighbourhood {
                         drawing
                     ),
                 );
-                for change in self.tracker.step(&list) {
+                let changes = if fresh_packet { self.tracker.step(&list) } else { Vec::new() };
+                for change in changes {
                     match change {
                         entities::Change::Born(at) => {
                             let Some(slot) = self.tracker.slot(at) else { continue };
@@ -2018,8 +2034,7 @@ impl Neighbourhood {
                                 // How fast the host's world has it going, from
                                 // the distance between two packets.
                                 let gone = apart(remote.seen.p, slot.seen.p);
-                                remote.speed =
-                                    (gone * cfg.ent_hz.clamp(1, 10) as f32).clamp(1.0, 14.0);
+                                remote.speed = (gone / packet_gap).clamp(1.0, 30.0);
                                 remote.seen = slot.seen;
                                 remote.fresh = true;
                             }
