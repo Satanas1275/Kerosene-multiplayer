@@ -2185,30 +2185,32 @@ impl Neighbourhood {
 /// keeps the look it was given, then the game's protagonist (Jason or Lucia)
 /// and an ambient ped, so a name the game never loads still leaves something on
 /// screen.
-fn model_candidates(configured: &str) -> Vec<u64> {
-    let mut keys: Vec<u64> = Vec::new();
-    for name in [configured, "player_story000_00", "a_m_y_beach_01"] {
-        if let Ok(key) = model::key_of(name)
-            && !keys.contains(&key)
-        {
-            keys.push(key);
-        }
-    }
-    keys
-}
-
-/// The names behind [`model_candidates`], in the same order, so the log says
-/// which model a create is actually using instead of only its key.
-fn model_names(configured: &str) -> Vec<String> {
+/// The models a puppet may be made of, in the order they are tried: the
+/// configured one, then ambient pedestrians taken from Kerosene's own code (so
+/// the build has them), then the protagonist -- unless the caller is testing a
+/// walk task, which a player ped can only invalidate: falling back to one would
+/// show a model that never takes tasks and pass for a refused task.
+fn model_names(configured: &str, allow_protagonist: bool) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for name in [configured, "player_story000_00", "a_m_y_beach_01"] {
-        if model::key_of(name).is_ok()
-            && !names.iter().any(|n: &String| n == name)
-        {
+    let push = |name: &str, names: &mut Vec<String>| {
+        if model::key_of(name).is_ok() && !names.iter().any(|n: &String| n == name) {
             names.push(name.to_string());
         }
+    };
+    for name in [configured, "g_m_m_guardia_00", "a_m_y_beach_01"] {
+        push(name, &mut names);
+    }
+    if allow_protagonist {
+        push("player_story000_00", &mut names);
     }
     names
+}
+
+fn model_candidates(configured: &str, allow_protagonist: bool) -> Vec<u64> {
+    model_names(configured, allow_protagonist)
+        .iter()
+        .filter_map(|name| model::key_of(name).ok())
+        .collect()
 }
 
 /// The ped model, asked for once a second until the game reports it streamed
@@ -2429,8 +2431,8 @@ unsafe extern "system" fn script_main() {
     let Some(shared) = SHARED.get() else { return };
     let cfg = CONFIG.get().cloned().unwrap_or_default();
     let mut models = Models::new(
-        model_candidates(&cfg.ped_model),
-        model_names(&cfg.ped_model),
+        model_candidates(&cfg.ped_model, !cfg.puppet_task),
+        model_names(&cfg.ped_model, !cfg.puppet_task),
         Instant::now(),
     );
     let mut spawner = create::Spawner::new();
@@ -3188,25 +3190,28 @@ mod tests {
 
     #[test]
     fn the_configured_model_is_tried_first() {
-        let rising = model_candidates("player_story000_00");
+        let rising = model_candidates("player_story000_00", true);
         assert_eq!(rising.first().copied(), Some(model::key("player_story000_00")));
-        assert_eq!(rising.len(), 2); // the protagonist, then an ambient ped
-        let ambient = model_candidates("a_m_y_beach_01");
-        assert_eq!(
-            ambient,
-            vec![model::key("a_m_y_beach_01"), model::key("player_story000_00")]
-        );
-        assert_eq!(model_candidates("").len(), 2); // an empty name still shows someone
+        assert!(rising.len() > 2); // the protagonist first, then ambient peds
+        let ambient = model_candidates("a_m_y_beach_01", false);
+        assert_eq!(ambient.first().copied(), Some(model::key("a_m_y_beach_01")));
+        // A walk-task test must never be handed the player model: it would show
+        // a figure that takes no tasks and read as a refused task.
+        assert!(!ambient.contains(&model::key("player_story000_00")));
+        assert!(!model_candidates("", false).is_empty());
         // The log names the model it is on, so a test in game can tell which
         // one the game actually streamed.
-        assert_eq!(model_names("a_m_y_beach_01").first().map(String::as_str), Some("a_m_y_beach_01"));
+        assert_eq!(
+            model_names("a_m_y_beach_01", false).first().map(String::as_str),
+            Some("a_m_y_beach_01")
+        );
     }
 
     #[test]
     fn a_late_model_is_not_reported_ready() {
         let models = Models::new(
-            model_candidates("player_story000_00"),
-            model_names("player_story000_00"),
+            model_candidates("player_story000_00", true),
+            model_names("player_story000_00", true),
             Instant::now(),
         );
         assert!(!models.ready());
