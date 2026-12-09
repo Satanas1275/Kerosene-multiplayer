@@ -8,11 +8,17 @@
 //! multiprobe --room public::... --seconds 30   # a lobby from the list
 //! multiprobe --join ABC123 --bot     # a virtual player walking round you
 //! multiprobe --create --bot --drive  # a fake host that is in a car
+//! multiprobe --room public::... --bot --drive --car infernus   # in that car
 //! ```
 //!
 //! `--bot` is the one that spares a second game: it joins the lobby the game
 //! created, watches where the game's player is in the relay, and walks a ped in
 //! a circle around them. One game, one tiny command, a moving remote player.
+//!
+//! With `--drive` the ped is reported sitting in a car.  Without `--car` the
+//! car's model is the one the game's own player was last seen in, so the model
+//! is one this build certainly has -- a name invented here may not exist and
+//! the game would then have no car to draw.
 //!
 //! It is what the integration test drives, and it runs both natively (OpenSSL)
 //! and under Wine (the SChannel path the game will use).
@@ -49,6 +55,7 @@ fn main() {
     let mut name = String::new();
     let mut bot = false;
     let mut drive = false;
+    let mut car: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -74,7 +81,13 @@ fn main() {
             "--bot" | "--dummy" => bot = true,
             // Report a car around the ped, so the sync check sees a player in
             // one without a game driving anything.
-            "--drive" | "--car" => drive = true,
+            "--drive" => drive = true,
+            // Which car the bot is in, by model name (or 0x.. key): the car's
+            // model must be one the game has, so the default mirrors the game.
+            "--car" => {
+                drive = true;
+                car = Some(value());
+            }
             "--name" => name = value(),
             "--seconds" => seconds = value().parse().unwrap_or(seconds),
             "--nodes" => cfg.nodes_url = value(),
@@ -112,7 +125,10 @@ fn main() {
         if bot { 1 } else { 0 }
     );
     if drive {
-        println!("probe: in a car ({})", model::hex(model::key("banshee")));
+        match &car {
+            Some(name) => println!("probe: in a car ({})", model::hex(model::key(name))),
+            None => println!("probe: in the game player's own car, once one is seen"),
+        }
     }
     if bot {
         println!("probe: bot mode: walking around the game's player; ctrl-c to stop");
@@ -125,9 +141,23 @@ fn main() {
     // other player the relay reports, which in the one-game setup is the game's
     // own player; while none has spoken it sends nothing at all, so the ped
     // appears beside you instead of flying there from an invented position.
+    // The car model to report: the one given, else the last one the game's own
+    // player was seen in (`--drive` without `--car`).
+    let fixed = car.as_deref().map(model::key).filter(|key| *key != 0);
+    let mirrored = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let fiber = Arc::clone(&shared);
+    let seen_car = Arc::clone(&mirrored);
     std::thread::spawn(move || loop {
         let t = started.elapsed().as_secs_f32();
+        if drive
+            && fixed.is_none()
+            && let Some((_, peer)) = fiber.peers().first()
+            && let Some(ride) = peer.vehicle
+            && ride.m != 0
+            && seen_car.swap(ride.m, std::sync::atomic::Ordering::Relaxed) != ride.m
+        {
+            println!("probe: the game's player is in 0x{:016X}, driving one", ride.m);
+        }
         let pose = match (bot, fiber.peers().first().map(|(_, peer)| peer.p)) {
             (true, Some(centre)) => Some(orbit(centre, t)),
             (true, None) => None,
@@ -136,8 +166,13 @@ fn main() {
                 t % std::f32::consts::TAU,
             )),
         };
+        let mirrored_car = mirrored.load(std::sync::atomic::Ordering::Relaxed);
         let vehicle = pose.filter(|_| drive).map(|(p, h)| Ride {
-            m: model::key("banshee"),
+            m: fixed.unwrap_or(if mirrored_car != 0 {
+                mirrored_car
+            } else {
+                model::key("banshee")
+            }),
             // Four metres ahead of the ped, pointing the way it faces.
             p: [p[0] + 4.0 * h.sin(), p[1] + 4.0 * h.cos(), p[2]],
             h,

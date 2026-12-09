@@ -1698,7 +1698,10 @@ unsafe fn ride_along(
     ride: Ride,
     dt: f32,
     now: Instant,
-) {
+) -> bool {
+    // FALSE while the car's model is not in memory: the caller then draws the
+    // player on foot, because a double left frozen beside a car that never
+    // streamed is worse than one walking where the packets put them.
     if puppet.ride_model != 0 && puppet.ride_model != ride.m {
         // Another car: the old one is not this player's any more.
         if let Some(car) = puppet.ride.take() {
@@ -1714,7 +1717,14 @@ unsafe fn ride_along(
     }
     if puppet.ride.is_none() {
         if !unsafe { stream.ready(hook, ride.m, now) } {
-            return;
+            spawn_note(
+                hook,
+                &format!(
+                    "peer's car 0x{:016X} is not streamed: drawing the player on foot",
+                    ride.m
+                ),
+            );
+            return false;
         }
         match spawner.vehicle(hook, ride.m, ride.p, ride.h) {
             Ok(car) => {
@@ -1733,11 +1743,14 @@ unsafe fn ride_along(
                 puppet.vel = [0.0; 3];
                 log_line(hook, &format!("peer's car 0x{:016X}", ride.m));
             }
-            Err(why) => spawn_note(hook, &format!("peer's car 0x{:016X}: {why}", ride.m)),
+            Err(why) => {
+                spawn_note(hook, &format!("peer's car 0x{:016X}: {why}", ride.m));
+                return false;
+            }
         }
-        return;
+        return puppet.ride.is_some();
     }
-    let Some(car) = puppet.ride else { return };
+    let Some(car) = puppet.ride else { return false };
     if ride.p != puppet.to || ride.h != puppet.to_h {
         // A new packet: where it went, over how long, is how fast it goes.
         let took = now.duration_since(puppet.seen_at).as_secs_f32().max(1.0e-3);
@@ -1774,6 +1787,7 @@ unsafe fn ride_along(
             }
         }
     }
+    true
 }
 
 /// A remote player drawn in this world.
@@ -2581,10 +2595,19 @@ unsafe fn tick(
                     &format!("{} is in a car 0x{:016X}", peer.name, ride.m),
                 );
             }
-            unsafe {
+            let along = unsafe {
                 ride_along(hook, &mut neighbourhood.stream, spawner, puppet, ride, dt, now)
             };
-            continue;
+            if along {
+                continue;
+            }
+            // The car's model never streamed (a peer's game may name one this
+            // build does not have): fall through and draw them on foot.
+            if let Some(car) = puppet.ride.take() {
+                unsafe { delete(hook, car) };
+            }
+            puppet.ride_model = 0;
+            puppet.glide = Glide::new(peer.p, peer.h, now);
         }
         if let Some(car) = puppet.ride.take() {
             // Out of the car: it is not ours any more, and the ped is back on
