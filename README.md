@@ -122,7 +122,7 @@ the page is inside `Kerosene.asi`, it needs a Kerosene built from source.
 
 | | |
 |---|---|
-| Position, heading | 10 times a second (`sync_hz`), eased between packets |
+| Position, heading | 20 times a second (`sync_hz`), eased between packets |
 | Health, alive/dead | each packet |
 | Remote player | a ped of `ped_model` (the protagonist by default), invincible, walking where its packets say |
 | A player in a car | the car crosses over with them: model, position and heading in the packet, rebuilt and driven on the other side |

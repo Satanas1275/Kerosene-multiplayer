@@ -73,13 +73,13 @@ impl Default for Config {
             name: String::new(),
             max_players: 8,
             node_id: String::new(),
-            sync_hz: 10,
+            sync_hz: 20,
             ped_model: "player_story000_00".into(),
             hud: true,
             players_key: "alt".into(),
             entities: true,
             ent_radius: 80.0,
-            ent_hz: 4,
+            ent_hz: 6,
             local_population: false,
             peds_walk: true,
             drivers: true,
@@ -314,7 +314,7 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.game_id, "america");
         assert_eq!(c.nodes_url, "https://online-services.rocknite-studio.com/nodes.json");
-        assert_eq!(c.sync_hz, 10);
+        assert_eq!(c.sync_hz, 20);
     }
 
     #[test]
