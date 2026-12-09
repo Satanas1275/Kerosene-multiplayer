@@ -63,6 +63,9 @@ pub struct Config {
     /// to find out whether this build takes tasks on a ped of `ped_model` -- a
     /// ped that ignores them stands still and is put back by the resync.
     pub puppet_task: bool,
+    /// Tell the engine how fast a carried double is moving, so its animation
+    /// blends a walk cycle instead of playing the idle clip while it slides.
+    pub puppet_anim: bool,
 }
 
 impl Default for Config {
@@ -90,6 +93,7 @@ impl Default for Config {
             peds_walk: true,
             drivers: true,
             puppet_task: false,
+            puppet_anim: true,
         }
     }
 }
@@ -160,6 +164,10 @@ impl Config {
                 }
                 "puppet_task" | "double_task" => {
                     cfg.puppet_task =
+                        !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "puppet_anim" | "double_anim" => {
+                    cfg.puppet_anim =
                         !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
                 }
                 _ => {}
@@ -241,7 +249,10 @@ impl Config {
              # An experiment: 1 asks the engine to move it on its own legs (and a\n\
              # ped that ignores the task stands while the packets walk away), 0\n\
              # carries it on the segment, which is smooth but slides.\n\
-             puppet_task={}\n",
+             puppet_task={}\n\
+             # Tell the engine how fast a carried double is moving, so it blends\n\
+             # a walk cycle instead of the idle clip while it slides.\n\
+             puppet_anim={}\n",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
             c.game_id,
@@ -262,6 +273,7 @@ impl Config {
             if c.peds_walk { 1 } else { 0 },
             if c.drivers { 1 } else { 0 },
             if c.puppet_task { 1 } else { 0 },
+            if c.puppet_anim { 1 } else { 0 },
         )
     }
 }

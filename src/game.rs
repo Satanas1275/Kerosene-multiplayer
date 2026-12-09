@@ -197,6 +197,8 @@ mod id {
     // itself, so a replicated ped is tasked to walk and a car is driven.
     pub const TASK_GO_STRAIGHT_TO_COORD: u64 = 0xB0E1_9074_2894_A84B;
     pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
+    pub const SET_PED_DESIRED_MOVE_BLEND_RATIO: u64 = 0x8E96_ED3A_E167_D537;
+    pub const FORCE_PED_AI_AND_ANIMATION_UPDATE: u64 = 0xEDB7_D5E5_DDF7_BC7F;
     pub const TASK_VEHICLE_DRIVE_TO_COORD: u64 = 0x9A62_8858_1D5D_55D0;
     pub const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
     pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
@@ -345,6 +347,24 @@ unsafe fn carry(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
     unsafe {
         call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 0, 0, 0]);
         call(hook, id::SET_ENTITY_VELOCITY, &[a, b, vxy, v[2].to_bits() as u64]);
+    }
+}
+
+/// Tells the engine that a carried ped is moving at a given speed without
+/// moving it, so its animation system blends a walk cycle instead of the idle
+/// clip; `FORCE_PED_AI_AND_ANIMATION_UPDATE` then makes it re-evaluate the anim
+/// that same frame.  The only animation lever this build has: the anim task
+/// (`TASK_PLAY_ANIM`) is missing and the clip-playing native takes no clip.
+unsafe fn gait_blend(hook: &Hook, ped: Entity, speed: f32) {
+    let [a, b] = ped.cells();
+    let ratio = (speed / 1.4).clamp(0.0, 3.0);
+    unsafe {
+        call(
+            hook,
+            id::SET_PED_DESIRED_MOVE_BLEND_RATIO,
+            &[a, b, u64::from(ratio.to_bits())],
+        );
+        call(hook, id::FORCE_PED_AI_AND_ANIMATION_UPDATE, &[a, b, 0, 0]);
     }
 }
 
@@ -2632,6 +2652,14 @@ unsafe fn tick(
                 unsafe {
                     carry(hook, puppet.entity, puppet.p, puppet.glide.velocity());
                     set_heading(hook, puppet.entity, puppet.h);
+                }
+                // A ped whose position is written every frame is a ped the
+                // engine reads as standing, so it plays its idle clip.  Tell it
+                // how fast it is "walking" instead: the blend ratio is what
+                // picks walk from run, and forcing the anim update makes it
+                // move to that cycle the same frame.
+                if cfg.puppet_anim {
+                    unsafe { gait_blend(hook, puppet.entity, speed) };
                 }
             }
         }
