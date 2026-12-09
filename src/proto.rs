@@ -176,6 +176,10 @@ pub struct Lobby {
 //   r  the player's role: "host" on the one whose lobby it is, else "client"
 //   w  the host's world (clock, weather, wanted level): the host's packets only
 //   v  the car the sender is sitting in, when it is in one
+//   g  the gun in the sender's hands, and whether they are firing
+//
+// A shot does not ride along with the state: it is an event of its own (see
+// [`Shot`]), sent the moment it happens.
 
 /// The parts of the world one player owns and the others copy.  The host reads
 /// them from its own game and sends them; every client applies them, so the
@@ -196,6 +200,55 @@ pub struct World {
 impl World {
     pub fn at(hour: i32, minute: i32, weather: u32, wanted: i32) -> World {
         World { tm: [hour.rem_euclid(24), minute.rem_euclid(60)], wt: weather, wl: wanted.max(0) }
+    }
+}
+
+/// The gun a player has in hand, and what they are doing with it.  The other
+/// clients give the same weapon to the player's puppet, so what is pointed at
+/// them across the street is what is on the wire; the shots themselves are
+/// [`Shot`] events, because a gun's cadence is faster than the state rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gun {
+    /// The weapon's hash (`GET_CURRENT_PED_WEAPON`); `0` when bare-handed.
+    #[serde(default)]
+    pub w: u32,
+    /// Firing at this instant (`IS_PED_SHOOTING`).
+    #[serde(default)]
+    pub sg: bool,
+}
+
+/// One round, as its shooter's game computed it: from the muzzle to whatever
+/// the crosshair was on.  Every other client fires that same round in its own
+/// world, so the bullet, the impact, the sound and the damage are the game's
+/// own rather than a drawing of somebody else's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Shot {
+    /// The weapon's hash: what the round is fired from.
+    #[serde(default)]
+    pub w: u32,
+    /// Where the round leaves the shooter, in world coordinates.
+    #[serde(default)]
+    pub o: [f32; 3],
+    /// Where it lands: an entity, a wall, or a point far down the crosshair.
+    #[serde(default)]
+    pub p: [f32; 3],
+    /// What the round takes off what it hits.
+    #[serde(default)]
+    pub dm: i32,
+}
+
+impl Shot {
+    pub fn new(w: u32, o: [f32; 3], p: [f32; 3], dm: i32) -> Shot {
+        Shot { w, o, p, dm: dm.max(0) }
+    }
+
+    /// This round as a relay payload: the round's own keys plus the `t` kind
+    /// that says it is one (`"f"`, like the state's `"s"` and the
+    /// neighbourhood's `"e"`).
+    pub fn value(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        value["t"] = Value::String("f".into());
+        value
     }
 }
 
@@ -235,6 +288,9 @@ pub struct State {
     /// The car this player is in, when it is in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<Ride>,
+    /// The gun in this player's hands, when they have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g: Option<Gun>,
 }
 
 impl State {
@@ -260,9 +316,23 @@ impl State {
         self
     }
 
+    /// Attaches the gun this player has in hand; an empty `Gun` is left out of
+    /// the packet, since bare hands are the default anyway.
+    pub fn with_gun(mut self, gun: Gun) -> State {
+        if gun.w != 0 {
+            self.g = Some(gun);
+        }
+        self
+    }
+
     /// The car this player is sitting in, if any.
     pub fn ride(&self) -> Option<Ride> {
         self.v
+    }
+
+    /// The gun this player has in hand; bare hands when the packet has none.
+    pub fn gun(&self) -> Gun {
+        self.g.unwrap_or_default()
     }
 
     /// The world this packet carries, if it carries one.  A world of nothing
@@ -411,6 +481,31 @@ mod tests {
             .with_world(World::default());
         assert_eq!(midnight.world(), Some(World::default()));
         assert!(midnight.from_host());
+    }
+
+    #[test]
+    fn a_packet_carries_the_gun_in_the_players_hands() {
+        let gun = Gun { w: 0x5875_B5DC, sg: true };
+        let s = State::alive("a", [0.0; 3], 0.0, 200, true).with_gun(gun);
+        let back: State = serde_json::from_value(s.value()).unwrap();
+        assert_eq!(back.gun(), gun);
+        assert!(back.gun().sg);
+        // Bare hands spend nothing saying so.
+        let empty = State::alive("a", [0.0; 3], 0.0, 200, true).with_gun(Gun::default());
+        assert!(!empty.value().as_object().unwrap().contains_key("g"));
+        assert_eq!(empty.gun(), Gun::default());
+    }
+
+    #[test]
+    fn a_shot_survives_the_round_trip() {
+        let shot = Shot::new(0x5875_B5DC, [1.0, 2.0, 3.0], [4.0, 5.0, 6.0], 24);
+        let text = serde_json::to_string(&shot).unwrap();
+        // Four short keys: this is the one event a burst can send many of.
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 4);
+        let back: Shot = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, shot);
+        assert_eq!(Shot::new(1, [0.0; 3], [0.0; 3], -5).dm, 0);
     }
 
     #[test]

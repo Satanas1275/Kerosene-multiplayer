@@ -24,7 +24,7 @@ use kerosene_multi::config::Config;
 use kerosene_multi::live::Live;
 use kerosene_multi::model;
 use kerosene_multi::net;
-use kerosene_multi::proto::Ride;
+use kerosene_multi::proto::{Gun, Ride};
 use kerosene_multi::share::{Local, Shared};
 
 /// Where the virtual player walks: a slow circle round `centre`, always facing
@@ -149,6 +149,7 @@ fn main() {
             alive: true,
             at: Instant::now(),
             vehicle,
+            gun: Gun::default(),
         }));
         std::thread::sleep(Duration::from_millis(50));
     });

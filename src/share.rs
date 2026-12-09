@@ -8,10 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::entities::Seen;
-use crate::proto::{Ride, World};
+use crate::proto::{Gun, Ride, Shot, World};
 
 /// How long the host's neighbourhood stays usable without a new packet.
 const REMOTES_ALIVE: Duration = Duration::from_secs(2);
+
+/// How many rounds may wait in either direction.  A burst is a dozen; past
+/// this the oldest is dropped rather than the queue growing without end.
+const MAX_SHOTS: usize = 96;
 
 /// The local player, as the fiber last saw it.
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +27,8 @@ pub struct Local {
     pub at: Instant,
     /// The car this player is sitting in, when it is in one.
     pub vehicle: Option<Ride>,
+    /// The gun in this player's hands, and whether it is firing.
+    pub gun: Gun,
 }
 
 /// Another player, as their packets describe them.
@@ -36,6 +42,8 @@ pub struct Peer {
     pub seen: Instant,
     /// The car this peer is sitting in, when the packet said it was in one.
     pub vehicle: Option<Ride>,
+    /// The gun this peer has in hand, as their own game read it.
+    pub gun: Gun,
 }
 
 /// What the HUD says, and what `multiprobe` prints.
@@ -120,6 +128,10 @@ pub struct Shared {
     rooms: Mutex<Rooms>,
     /// Until when the menu wants the list kept fresh.
     ask: Mutex<Option<Instant>>,
+    /// Rounds this game fired, waiting for the net thread to send them.
+    fired: Mutex<Vec<Shot>>,
+    /// Rounds the other players fired, waiting for the fiber to fire them here.
+    shots: Mutex<Vec<(String, Shot)>>,
 }
 
 /// The public lobby list, and what went wrong fetching it.
@@ -150,17 +162,31 @@ impl Shared {
             epoch: AtomicU64::new(0),
             rooms: Mutex::new(Rooms::default()),
             ask: Mutex::new(None),
+            fired: Mutex::new(Vec::new()),
+            shots: Mutex::new(Vec::new()),
         }
     }
 
     /// Queues one menu action for the net thread.
+    ///
+    /// Anything but a refresh also drops the session in progress: the thread
+    /// that owns the socket only looks at the queue between two sessions, so
+    /// without this a player inside a lobby could not leave it, create another
+    /// one or join one -- the action would sit there until the socket died.
     pub fn ask(&self, command: Command) {
-        if let Ok(mut queue) = self.commands.lock() {
+        let refresh = command == Command::Refresh;
+        let queued = if let Ok(mut queue) = self.commands.lock() {
             // One refresh is enough, however many times the menu asks.
-            if command == Command::Refresh && queue.iter().any(|c| *c == Command::Refresh) {
+            if refresh && queue.iter().any(|c| *c == Command::Refresh) {
                 return;
             }
             queue.push(command);
+            true
+        } else {
+            false
+        };
+        if queued && !refresh {
+            self.bump_epoch();
         }
     }
 
@@ -199,6 +225,38 @@ impl Shared {
 
     pub fn rooms(&self) -> Rooms {
         self.rooms.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+
+    /// One round this game fired, for the net thread.  A burst can produce
+    /// more than a state packet could carry, so they are queued rather than
+    /// squeezed into one: the queue is bounded, and the oldest goes first.
+    pub fn fire(&self, shot: Shot) {
+        if let Ok(mut queue) = self.fired.lock() {
+            if queue.len() >= MAX_SHOTS {
+                queue.remove(0);
+            }
+            queue.push(shot);
+        }
+    }
+
+    /// The rounds fired since the last call, oldest first.
+    pub fn take_fired(&self) -> Vec<Shot> {
+        self.fired.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    /// One round another player fired, for the fiber.
+    pub fn push_shot(&self, from: &str, shot: Shot) {
+        if let Ok(mut queue) = self.shots.lock() {
+            if queue.len() >= MAX_SHOTS {
+                queue.remove(0);
+            }
+            queue.push((from.to_string(), shot));
+        }
+    }
+
+    /// The rounds the other players fired since the last call, oldest first.
+    pub fn take_shots(&self) -> Vec<(String, Shot)> {
+        self.shots.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
     }
 
     pub fn set_local(&self, local: Option<Local>) {
@@ -320,6 +378,7 @@ mod tests {
             alive: true,
             seen: Instant::now(),
             vehicle: None,
+            gun: Gun::default(),
         }
     }
 
@@ -383,6 +442,21 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_action_drops_the_session_it_was_asked_in() {
+        let s = Shared::new();
+        let before = s.epoch();
+        // A refresh is not a reason to leave the lobby we are in.
+        s.ask(Command::Refresh);
+        assert_eq!(s.epoch(), before);
+        // Leaving, creating or joining one is: the socket is dropped for it.
+        for command in [Command::Leave, Command::Create { public: true }, Command::JoinCode("ABC234".into())] {
+            let epoch = s.epoch();
+            s.ask(command);
+            assert_ne!(s.epoch(), epoch);
+        }
+    }
+
+    #[test]
     fn an_epoch_change_is_what_drops_a_session() {
         let s = Shared::new();
         let before = s.epoch();
@@ -418,9 +492,43 @@ mod tests {
             alive: true,
             at: Instant::now(),
             vehicle: None,
+            gun: Gun::default(),
         }));
         assert_eq!(s.local().unwrap().p, [1.0, 2.0, 3.0]);
         s.set_local(None);
         assert!(s.local().is_none());
+    }
+
+    #[test]
+    fn shots_are_queued_once_and_taken_once() {
+        let s = Shared::new();
+        assert!(s.take_fired().is_empty());
+        assert!(s.take_shots().is_empty());
+        let a = Shot::new(1, [0.0; 3], [1.0; 3], 20);
+        let b = Shot::new(2, [2.0; 3], [3.0; 3], 30);
+        s.fire(a);
+        s.fire(b);
+        assert_eq!(s.take_fired(), vec![a, b]);
+        assert!(s.take_fired().is_empty());
+        s.push_shot("peer", a);
+        let got = s.take_shots();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "peer");
+        assert_eq!(got[0].1, a);
+        assert!(s.take_shots().is_empty());
+    }
+
+    #[test]
+    fn a_burst_is_bounded_in_both_directions() {
+        let s = Shared::new();
+        for i in 0..(MAX_SHOTS as i32 + 10) {
+            s.fire(Shot::new(1, [0.0; 3], [0.0; 3], i));
+            s.push_shot("p", Shot::new(1, [0.0; 3], [0.0; 3], i));
+        }
+        let fired = s.take_fired();
+        assert_eq!(fired.len(), MAX_SHOTS);
+        // The oldest went, the newest stayed.
+        assert_eq!(fired.last().unwrap().dm, MAX_SHOTS as i32 + 9);
+        assert_eq!(s.take_shots().len(), MAX_SHOTS);
     }
 }

@@ -26,15 +26,30 @@ pub struct Seen {
     /// [`PED`] or [`VEHICLE`].
     #[serde(default)]
     pub k: u8,
+    /// The gun a ped has in hand (`GET_CURRENT_PED_WEAPON`); `0` for a vehicle,
+    /// or for a ped with nothing in its hands.
+    #[serde(default)]
+    pub w: u32,
+    /// Health, so a copy of the host's ped is hurt and dies where the host's
+    /// does; `0` for a vehicle.
+    #[serde(default)]
+    pub hp: i32,
 }
 
 impl Seen {
     pub fn ped(m: u64, p: [f32; 3], h: f32) -> Seen {
-        Seen { m, p, h, k: PED }
+        Seen { m, p, h, k: PED, w: 0, hp: 0 }
     }
 
     pub fn vehicle(m: u64, p: [f32; 3], h: f32) -> Seen {
-        Seen { m, p, h, k: VEHICLE }
+        Seen { m, p, h, k: VEHICLE, w: 0, hp: 0 }
+    }
+
+    /// A ped that carries `w` and has `hp` health.
+    pub fn armed(mut self, w: u32, hp: i32) -> Seen {
+        self.w = w;
+        self.hp = hp;
+        self
     }
 
     /// The model the puppet needs in memory.
@@ -261,5 +276,17 @@ mod tests {
         let back: Seen = serde_json::from_str(&text).unwrap();
         assert_eq!(back, seen);
         assert_eq!(back.k, VEHICLE);
+    }
+
+    #[test]
+    fn a_ped_carries_its_gun_and_its_health() {
+        let seen = Seen::ped(MAN, [0.0; 3], 0.0).armed(0x5875_B5DC, 120);
+        let back: Seen = serde_json::from_str(&serde_json::to_string(&seen).unwrap()).unwrap();
+        assert_eq!(back.w, 0x5875_B5DC);
+        assert_eq!(back.hp, 120);
+        // An armed ped is still the same model and kind on the wire.
+        assert_eq!(back.m, MAN);
+        assert_eq!(back.k, PED);
+        assert_eq!(Seen::vehicle(CAR, [0.0; 3], 0.0).w, 0);
     }
 }

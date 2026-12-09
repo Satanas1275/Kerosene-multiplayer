@@ -18,7 +18,7 @@ use crate::entities;
 use crate::live::Live;
 use crate::model;
 use crate::net;
-use crate::proto::{Ride, World};
+use crate::proto::{Gun, Ride, Shot, World};
 use crate::share::{Command, Local, Shared, Status};
 
 // ---- Win32 -----------------------------------------------------------------
@@ -202,6 +202,30 @@ mod id {
     pub const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
     pub const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
     pub const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
+    // Guns: what is in a hand, where a shot goes, and who it hurts.  Each of
+    // these is a native Kerosene calls in game (see its `weapons.cpp`).
+    /// Writes the weapon in the ped's hands, as a hash, into the pointer given.
+    pub const GET_CURRENT_PED_WEAPON: u64 = 0x465F_E2AB_C578_1BB4;
+    /// TRUE while the ped is firing: the edge of it is what one round is.
+    pub const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
+    /// The weapon's group, as `joaat("GROUP_…")`: which kind of gun it is.
+    pub const GET_WEAPONTYPE_GROUP: u64 = 0xAE66_00DA_1235_EB35;
+    /// The way the ped is facing: the line its shot goes down.
+    pub const GET_ENTITY_FORWARD_VECTOR: u64 = 0xA44F_6468_DBED_263F;
+    /// A synchronous line probe through the world: where a shot would land.
+    pub const START_SHAPE_TEST_LOS: u64 = 0x5CE1_AA79_C886_F927;
+    pub const GET_SHAPE_TEST_RESULT: u64 = 0xAEF7_04E2_1217_5383;
+    /// One round, fired by this game, between two points and ignoring two
+    /// entities the round must not count as a hit.
+    pub const SHOOT_BULLET: u64 = 0xF485_D074_1C58_8BD1;
+    pub const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+    /// Puts a weapon the ped has just been given into its hands.
+    pub const SET_CURRENT_PED_WEAPON: u64 = 0xAB68_83F3_5209_6D4D;
+    /// The ammo a weapon of this kind feeds on, and filling it.
+    pub const GET_PED_AMMO_TYPE: u64 = 0xCD94_608B_8015_2C74;
+    pub const SET_PED_AMMO: u64 = 0xEE18_9281_A02E_1E0F;
+    /// A weapon as an inventory item: what gives a puppet its gun.
+    pub const GIVE_ITEM_TO_PED: u64 = 0xF6B9_0B9A_3B4F_8493;
     // The world one player owns: the clock, the sky and the police.
     pub const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
     pub const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
@@ -486,18 +510,24 @@ unsafe fn scan_managed(hook: &Hook, native: u64, who: Entity, third: Option<u64>
     out
 }
 
-/// What one entity is, as it goes on the wire.
+/// What one entity is, as it goes on the wire: its model, where it is, what it
+/// has in its hands and how much health it has left.  A vehicle has neither of
+/// the last two.
 unsafe fn seen_of(hook: &Hook, e: Entity) -> entities::Seen {
     let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &e.cells()) };
+    let vehicle = unsafe { cell(hook, id::IS_ENTITY_A_VEHICLE, &e.cells()) } & 0xFF != 0;
+    let (w, hp) = if vehicle {
+        (0, 0)
+    } else {
+        (unsafe { weapon_of(hook, e) }, unsafe { health(hook, e) })
+    };
     entities::Seen {
         m: model,
         p: unsafe { coords(hook, e) },
         h: unsafe { heading(hook, e) },
-        k: if unsafe { cell(hook, id::IS_ENTITY_A_VEHICLE, &e.cells()) } & 0xFF != 0 {
-            entities::VEHICLE
-        } else {
-            entities::PED
-        },
+        k: if vehicle { entities::VEHICLE } else { entities::PED },
+        w,
+        hp,
     }
 }
 
@@ -875,6 +905,82 @@ mod create {
             }
             token
         }
+
+        /// Puts `item` (a weapon's hash) in `ped`'s inventory: the game's own
+        /// item give, which is the one that reaches a story character's ped.
+        /// The block and the cells are Kerosene's `giveItemRaw`, and the last
+        /// cell is landing 0 -- equip it if there is room on the body.
+        pub fn give(&mut self, hook: &Hook, ped: Entity, item: u32) -> Result<(), String> {
+            if item == 0 {
+                return Err("no weapon to give".into());
+            }
+            let program = unsafe { self.program() };
+            if program == 0 {
+                return Err("no script program on any TLS slot".into());
+            }
+            let token = unsafe { self.token_for(program, VEHICLE_TASK) };
+            if token == 0 {
+                return Err("this script program has no task type".into());
+            }
+            let [a, b] = ped.cells();
+            // Kerosene's cells, in its order: the two zero qwords at the head
+            // of the block, the item, its count (1, `-1` in the high half), the
+            // reason the game's scripts use, then the landing.
+            let cells = [
+                a,
+                b,
+                0,
+                0,
+                u64::from(item),
+                1 | (0xFFFF_FFFFu64 << 32),
+                0xE4DF_46D5u64 << 32,
+                1,
+                0,
+                u64::from(token),
+            ];
+            unsafe { (hook.native_init)(id::GIVE_ITEM_TO_PED) };
+            for cell in cells {
+                unsafe { (hook.native_push)(cell) };
+            }
+            let ret = unsafe { (hook.native_call)() };
+            let task = if ret.is_null() { 0 } else { unsafe { *ret } };
+            unsafe { self.settle(hook, task, "item give") }
+        }
+
+        /// Holds a task, waits for the game to have finished it, and lets it go:
+        /// the same dance as a create, without an entity to read out.
+        unsafe fn settle(&mut self, hook: &Hook, task: u64, what: &str) -> Result<(), String> {
+            if task == 0 || !unsafe { readable(task, 0x40) } {
+                return Err(format!("the {what} returned no task"));
+            }
+            let Some((lo, _)) = (unsafe { self.image() }) else {
+                return Err("the game image was not found".into());
+            };
+            let pin: FnStrong = unsafe { std::mem::transmute(lo + PIN_RVA) };
+            let unpin: FnStrong = unsafe { std::mem::transmute(lo + UNPIN_RVA) };
+            let mut holder = [0u64; 4];
+            unsafe { pin(holder.as_mut_ptr(), task as *mut c_void) };
+            let handle = holder[0] as u32;
+            if handle == 0 {
+                return Err(format!("the {what} could not be held"));
+            }
+            for _ in 0..MAX_FRAMES {
+                let at = unsafe { self.resolve(handle) };
+                if at != 0 && unsafe { readable(at, 0x40) } {
+                    let status = (unsafe { rd64(at + 16) } >> 16) & 0xFF;
+                    if status >= 5 {
+                        unsafe { unpin(holder.as_mut_ptr(), std::ptr::null_mut()) };
+                        return if status == 5 {
+                            Ok(())
+                        } else {
+                            Err(format!("the {what} failed (status {status})"))
+                        };
+                    }
+                }
+                unsafe { (hook.script_wait)(0) };
+            }
+            Err(format!("the {what} was still running"))
+        }
     }
 
     /// The create-task token of `hash` in the script program's type table.
@@ -964,6 +1070,294 @@ unsafe fn rd32(p: u64) -> u32 {
         unsafe { (p as *const u32).read_unaligned() }
     } else {
         0
+    }
+}
+
+// ---- Guns, rounds and what they take off -----------------------------------
+//
+// A shot is the one thing in this mod that cannot wait for the state packet: a
+// burst is faster than ten packets a second, and a bullet that arrives with the
+// next packet lands where the player was, not where they are.  So a round is an
+// event of its own, sent the moment the trigger goes down, carrying the line the
+// shooter's own game would trace -- muzzle, impact, weapon, damage.  Every other
+// game fires that same round in its own world: the bullet, its flight, its
+// impact and its damage are then the game's own, not a drawing of somebody
+// else's, and they hit the copy of whatever the round went through.
+
+/// The shortest gap between two rounds of one trigger hold: with `IS_PED_SHOOTING`
+/// held down for a whole burst, this is what keeps one round from being sent
+/// once a frame instead of once a shot.
+const SHOT_GAP: Duration = Duration::from_millis(55);
+
+/// How many of the other players' rounds are fired per pass, so a lobby whose
+/// packets arrived all at once cannot stall the frame.
+const MAX_REPLAY: usize = 24;
+
+/// How fast a replicated round flies, in metres per second.  The game's own
+/// bullets are faster than a frame, and this is the speed its scripts pass.
+const BULLET_SPEED: f32 = 300.0;
+
+/// What one round takes off when the game says nothing about its group.
+const DEFAULT_DAMAGE: i32 = 22;
+
+/// One round's damage, by the group the game itself puts the weapon in
+/// (`GET_WEAPONTYPE_GROUP` answers `joaat("GROUP_…")`, Kerosene checked it in
+/// game).  A shotgun is on the high side because one event is one blast; the
+/// melee groups fire nothing at all.
+const WEAPON_GROUPS: [(&str, i32); 11] = [
+    ("GROUP_PISTOL", 18),
+    ("GROUP_REVOLVER", 32),
+    ("GROUP_SMG", 14),
+    ("GROUP_RIFLE", 24),
+    ("GROUP_REPEATER", 34),
+    ("GROUP_MG", 20),
+    ("GROUP_SHOTGUN", 55),
+    ("GROUP_SNIPER", 80),
+    ("GROUP_HEAVY", 90),
+    ("GROUP_THROWN", 60),
+    ("GROUP_MELEE", 0),
+];
+
+/// The game's 32-bit name hash: what a weapon's group is stored as.
+fn joaat(name: &str) -> u32 {
+    let mut hash = 0u32;
+    for byte in name.bytes() {
+        hash = hash.wrapping_add(u32::from(byte.to_ascii_lowercase()));
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash.wrapping_add(hash << 15)
+}
+
+/// A Vector3 as the natives take it: x and y in one cell, z in the next.
+fn pack(p: [f32; 3]) -> [u64; 2] {
+    [
+        u64::from(p[0].to_bits()) | (u64::from(p[1].to_bits()) << 32),
+        u64::from(p[2].to_bits()),
+    ]
+}
+
+fn unpack(cells: [u64; 2]) -> [f32; 3] {
+    [
+        f32::from_bits(cells[0] as u32),
+        f32::from_bits((cells[0] >> 32) as u32),
+        f32::from_bits(cells[1] as u32),
+    ]
+}
+
+/// The weapon in a ped's hands, as a hash (`0` when bare-handed).
+unsafe fn weapon_of(hook: &Hook, ped: Entity) -> u32 {
+    let [a, b] = ped.cells();
+    let mut out = [0u64; 2];
+    let at = out.as_mut_ptr() as u64;
+    unsafe { call(hook, id::GET_CURRENT_PED_WEAPON, &[a, b, at, 0, 0]) };
+    (out[0] & 0xFFFF_FFFF) as u32
+}
+
+/// The gun a player has in hand and whether they are firing it, as the state
+/// packet carries them.
+unsafe fn gun_of(hook: &Hook, ped: Entity) -> Gun {
+    let [a, b] = ped.cells();
+    let shooting = unsafe { cell(hook, id::IS_PED_SHOOTING, &[a, b]) } & 0xFF != 0;
+    Gun { w: unsafe { weapon_of(hook, ped) }, sg: shooting }
+}
+
+/// The way an entity is facing: the line its shot goes down.
+unsafe fn forward(hook: &Hook, e: Entity) -> [f32; 3] {
+    let [a, b] = e.cells();
+    let ret = unsafe { call(hook, id::GET_ENTITY_FORWARD_VECTOR, &[a, b]) };
+    if ret.is_null() {
+        return [1.0, 0.0, 0.0];
+    }
+    unsafe { unpack([*ret, *ret.add(1)]) }
+}
+
+/// Where a line from `from` to `to` first hits something, ignoring `ignore`.
+unsafe fn probe(hook: &Hook, from: [f32; 3], to: [f32; 3], ignore: Entity) -> Option<[f32; 3]> {
+    let [fxy, fz] = pack(from);
+    let [txy, tz] = pack(to);
+    let [ia, ib] = ignore.cells();
+    let handle = unsafe {
+        cell(
+            hook,
+            id::START_SHAPE_TEST_LOS,
+            &[fxy, fz, txy, tz, (-1i64) as u64, ia, ib, 7],
+        )
+    };
+    if handle == 0 {
+        return None;
+    }
+    let mut hit = [0u64; 2];
+    let mut end = [0u64; 2];
+    let mut normal = [0u64; 2];
+    let mut entity = [0u64; 2];
+    let status = unsafe {
+        cell(
+            hook,
+            id::GET_SHAPE_TEST_RESULT,
+            &[
+                handle,
+                hit.as_mut_ptr() as u64,
+                end.as_mut_ptr() as u64,
+                normal.as_mut_ptr() as u64,
+                entity.as_mut_ptr() as u64,
+                0,
+            ],
+        )
+    };
+    // 2 is "complete": 0 is still running, 1 is nothing in the way.
+    if status != 2 || hit[0] & 0xFF == 0 {
+        return None;
+    }
+    Some(unpack(end))
+}
+
+/// What one round of `weapon` takes off, from the game's own weapon group.
+unsafe fn damage_of(hook: &Hook, weapon: u32) -> i32 {
+    if weapon == 0 {
+        return 0;
+    }
+    let group = unsafe { cell(hook, id::GET_WEAPONTYPE_GROUP, &[u64::from(weapon)]) } as u32;
+    damage_in_group(group)
+}
+
+/// One round's damage for a weapon group hash.
+fn damage_in_group(group: u32) -> i32 {
+    for (name, damage) in WEAPON_GROUPS {
+        if joaat(name) == group {
+            return damage;
+        }
+    }
+    DEFAULT_DAMAGE
+}
+
+/// The round this game would fire right now: from the chest, down the way the
+/// player is facing, to whatever the game's own line probe finds there.
+unsafe fn aimed_shot(hook: &Hook, ped: Entity, gun: Gun) -> Shot {
+    let at = unsafe { coords(hook, ped) };
+    let f = unsafe { forward(hook, ped) };
+    let muzzle = [at[0] + f[0] * 0.6, at[1] + f[1] * 0.6, at[2] + 1.15];
+    let far = [
+        muzzle[0] + f[0] * 120.0,
+        muzzle[1] + f[1] * 120.0,
+        muzzle[2] + f[2] * 120.0,
+    ];
+    let end = unsafe { probe(hook, muzzle, far, ped) }.unwrap_or(far);
+    Shot::new(gun.w, muzzle, end, unsafe { damage_of(hook, gun.w) })
+}
+
+/// Fires one round of another player's in this world, ignoring the puppet that
+/// stands for them (a bullet must not be stopped by the sender's own double).
+unsafe fn shoot_bullet(hook: &Hook, shot: Shot, ignore: Entity) {
+    let [oxy, oz] = pack(shot.o);
+    let [pxy, pz] = pack(shot.p);
+    let [ia, ib] = ignore.cells();
+    unsafe {
+        call(
+            hook,
+            id::SHOOT_BULLET,
+            &[
+                oxy,
+                oz,
+                pxy,
+                pz,
+                u64::from(shot.dm as u32),
+                0,
+                u64::from(shot.w),
+                0,
+                0,
+                1,
+                u64::from(BULLET_SPEED.to_bits()),
+                1,
+                ia,
+                ib,
+                0,
+                0,
+            ],
+        );
+    }
+}
+
+/// Fires the rounds the other players fired, here.  A round whose weapon this
+/// game does not know, or that takes nothing off, is dropped: a bullet is the
+/// game's, and a hash it cannot fire is not one.
+unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, Puppet>) {
+    for (from, shot) in shared.take_shots().into_iter().take(MAX_REPLAY) {
+        if shot.w == 0 || shot.dm <= 0 {
+            continue;
+        }
+        let ignore = puppets
+            .get(&from)
+            .map(|puppet| puppet.entity)
+            .unwrap_or_default();
+        unsafe { shoot_bullet(hook, shot, ignore) };
+    }
+}
+
+/// Gives a puppet the weapon the player it stands for is carrying, and puts it
+/// in its hands.  `true` once the game has taken it.
+unsafe fn arm_puppet(hook: &Hook, spawner: &mut create::Spawner, ped: Entity, weapon: u32) -> bool {
+    if weapon == 0 || !ped.valid() {
+        return false;
+    }
+    if spawner.give(hook, ped, weapon).is_err() {
+        return false;
+    }
+    let [a, b] = ped.cells();
+    let ammo = unsafe { cell(hook, id::GET_PED_AMMO_TYPE, &[a, b, u64::from(weapon)]) } as u32;
+    if ammo != 0 {
+        unsafe { call(hook, id::SET_PED_AMMO, &[a, b, u64::from(ammo), 999, 0]) };
+    }
+    unsafe { call(hook, id::SET_CURRENT_PED_WEAPON, &[a, b, u64::from(weapon), 1, 0, 0, 0, 0]) };
+    true
+}
+
+/// Puts a ped's health where the host's game says it is: what makes a copy of
+/// the host's ped fall over when the host's does.
+unsafe fn set_health(hook: &Hook, e: Entity, hp: i32) {
+    let [a, b] = e.cells();
+    unsafe {
+        call(
+            hook,
+            id::SET_ENTITY_HEALTH,
+            &[a, b, u64::from(hp.max(0) as u32), 0, 0, 0, 0],
+        )
+    };
+}
+
+/// Lets a ped take damage: a copy of the host's ped is not the invincible
+/// mission entity a player's puppet is.
+unsafe fn damageable(hook: &Hook, e: Entity) {
+    let [a, b] = e.cells();
+    unsafe { call(hook, id::SET_ENTITY_INVINCIBLE, &[a, b, 0]) };
+}
+
+/// What this game fires while the trigger is held.
+#[derive(Debug)]
+struct Gunplay {
+    /// When the last round was sent, so a held trigger is not one round a frame.
+    last: Instant,
+}
+
+impl Gunplay {
+    fn new() -> Gunplay {
+        Gunplay { last: Instant::now() - SHOT_GAP }
+    }
+
+    /// Sends this game's round when the trigger is down, and nothing while it
+    /// is not: `IS_PED_SHOOTING` is a state, the round is the edge of it.
+    unsafe fn fire(&mut self, hook: &Hook, shared: &Shared, ped: Entity, gun: Gun, now: Instant) {
+        if gun.w == 0 || !gun.sg || now.duration_since(self.last) < SHOT_GAP {
+            return;
+        }
+        let status = shared.status();
+        if !status.enabled || !status.connected {
+            return;
+        }
+        self.last = now;
+        shared.fire(unsafe { aimed_shot(hook, ped, gun) });
     }
 }
 
@@ -1306,6 +1700,10 @@ struct Puppet {
     p: [f32; 3],
     h: f32,
     retry: Instant,
+    /// The weapon this puppet has been given, and when to try again if the
+    /// game would not take it.
+    gun: u32,
+    gun_at: Instant,
     /// What the puppet was last told to walk towards.
     walk: Walk,
     /// The car this player is sitting in, when one was made for it.
@@ -1328,6 +1726,11 @@ struct Remote {
     h: f32,
     seen: entities::Seen,
     retry: Instant,
+    /// The weapon this copy has been given, when to try again, and the health
+    /// of the host's own ped that was last put on it.
+    gun: u32,
+    gun_at: Instant,
+    hp: i32,
     /// The walk or drive task in flight.
     walk: Walk,
     /// The ped seated in a replicated car, when one was made.
@@ -1453,6 +1856,9 @@ impl Neighbourhood {
                                     h: slot.seen.h,
                                     seen: slot.seen,
                                     retry: now,
+                                    gun: 0,
+                                    gun_at: now,
+                                    hp: 0,
                                     walk: Walk::new(slot.seen.p, now),
                                     driver: None,
                                     driver_retry: now,
@@ -1499,6 +1905,9 @@ impl Neighbourhood {
         // the spawner: borrow them apart instead of through `self`.
         let stream = &mut self.stream;
         let puppets = &mut self.puppets;
+        // One weapon given per pass: a give waits on the game for a few frames,
+        // and a street of armed peds must not hold the fiber for seconds.
+        let mut arming = 0u32;
         for remote in puppets.values_mut() {
             if !remote.entity.valid() {
                 if now < remote.retry {
@@ -1523,6 +1932,13 @@ impl Neighbourhood {
                                 start_engine(hook, entity);
                             } else {
                                 give_gait(hook, entity);
+                                // A copy of the host's ped is meant to be hurt
+                                // and to fall where the host's does.
+                                if remote.seen.hp > 0 {
+                                    damageable(hook, entity);
+                                    set_health(hook, entity, remote.seen.hp);
+                                    remote.hp = remote.seen.hp;
+                                }
                             }
                         }
                         remote.entity = entity;
@@ -1542,6 +1958,20 @@ impl Neighbourhood {
                 unsafe { seat_driver(hook, stream, spawner, remote, cfg, now) };
                 unsafe { drive_to(hook, remote, dt, now) };
             } else {
+                // What the host's ped has left, and what it is carrying: the
+                // health is what makes a body fall here too, the weapon is
+                // what is pointed at the street.
+                if remote.seen.hp > 0 && remote.seen.hp != remote.hp {
+                    remote.hp = remote.seen.hp;
+                    unsafe { set_health(hook, remote.entity, remote.hp) };
+                }
+                if remote.seen.w != remote.gun && arming < 1 && now >= remote.gun_at {
+                    arming += 1;
+                    remote.gun_at = now + Duration::from_secs(6);
+                    if unsafe { arm_puppet(hook, spawner, remote.entity, remote.seen.w) } {
+                        remote.gun = remote.seen.w;
+                    }
+                }
                 unsafe {
                     walk_to(
                         hook,
@@ -1770,6 +2200,7 @@ unsafe extern "system" fn script_main() {
     let mut puppets: HashMap<String, Puppet> = HashMap::new();
     let mut applied = Applied::new();
     let mut neighbourhood = Neighbourhood::new();
+    let mut combat = Gunplay::new();
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
@@ -1785,6 +2216,7 @@ unsafe extern "system" fn script_main() {
                 &mut puppets,
                 &mut applied,
                 &mut neighbourhood,
+                &mut combat,
                 dt,
                 now,
             )
@@ -1803,11 +2235,13 @@ unsafe fn tick(
     puppets: &mut HashMap<String, Puppet>,
     applied: &mut Applied,
     neighbourhood: &mut Neighbourhood,
+    combat: &mut Gunplay,
     dt: f32,
     now: Instant,
 ) {
     // The local player, which only we are authoritative on.
     let ped = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
+    let mut gun = Gun::default();
     if ped.valid() {
         let p = unsafe { coords(hook, ped) };
         let h = unsafe { heading(hook, ped) };
@@ -1816,7 +2250,16 @@ unsafe fn tick(
         // A player in a car owns that car too: it crosses over with him, and
         // the other side drives it instead of watching a ped chase it.
         let vehicle = unsafe { ride_of(hook, ped) };
-        shared.set_local(Some(Local { p, h, hp, alive: !dead && hp > 0, at: now, vehicle }));
+        gun = unsafe { gun_of(hook, ped) };
+        shared.set_local(Some(Local {
+            p,
+            h,
+            hp,
+            alive: !dead && hp > 0,
+            at: now,
+            vehicle,
+            gun,
+        }));
         // What this game has: the host sends it, the clients copy it.
         shared.set_local_world(Some(unsafe { world_of(hook, ped) }));
     } else {
@@ -1824,6 +2267,10 @@ unsafe fn tick(
         shared.set_local_world(None);
     }
     unsafe { follow(hook, shared, ped, applied, now) };
+    // The local player's round, and the other players' rounds fired here.
+    if ped.valid() {
+        unsafe { combat.fire(hook, shared, ped, gun, now) };
+    }
     // The puppets this mod drew are ours, not the world's to read back.
     let made: Vec<Entity> = puppets
         .values()
@@ -1846,6 +2293,8 @@ unsafe fn tick(
             p: peer.p,
             h: peer.h,
             retry: now,
+            gun: 0,
+            gun_at: now,
             walk: Walk::new(peer.p, now),
             ride: None,
             ride_model: 0,
@@ -1896,6 +2345,18 @@ unsafe fn tick(
             }
             puppet.entity = Entity::default();
             continue;
+        }
+        // The gun this player is carrying, in the puppet's hands: what is
+        // pointed at you across the street is what their game says is there.
+        if peer.gun.w != puppet.gun && now >= puppet.gun_at {
+            puppet.gun_at = now + Duration::from_secs(4);
+            if unsafe { arm_puppet(hook, spawner, puppet.entity, peer.gun.w) } {
+                puppet.gun = peer.gun.w;
+                log_line(
+                    hook,
+                    &format!("{} carries 0x{:08X}", peer.name, peer.gun.w),
+                );
+            }
         }
         if let Some(ride) = peer.vehicle {
             // This player is in a car: the car is what moves and the puppet
@@ -1958,6 +2419,7 @@ unsafe fn tick(
         false
     });
 
+    unsafe { replay_shots(hook, shared, puppets) };
     unsafe { hud(hook, shared) };
 }
 
@@ -2066,6 +2528,30 @@ fn shortest_angle(delta: f32) -> f32 {
     d
 }
 
+/// The overlay's palette.  ViceHook takes colours as `0xRRGGBBAA` -- red in
+/// the top byte, alpha in the bottom -- so every box this mod draws is one of
+/// these, and none of them is written the other way round.
+mod ink {
+    /// Behind the page: the world dims, so the text reads over anything.
+    pub const SCRIM: u32 = 0x04060A9C;
+    /// A page, and the HUD's boxes: near-black, just short of opaque.
+    pub const PANEL: u32 = 0x0B0F17F0;
+    pub const GLASS: u32 = 0x080B12CC;
+    /// The field being typed into.
+    pub const FIELD: u32 = 0x000000A8;
+    /// Hairlines, and the row under the cursor.
+    pub const LINE: u32 = 0xFFFFFF18;
+    pub const SEL: u32 = 0x4C9DFF30;
+    /// The house blue, for names, headings and the selected row's bar.
+    pub const ACCENT: u32 = 0x4C9DFFFF;
+    pub const TEXT: u32 = 0xE9EEF7FF;
+    pub const DIM: u32 = 0x98A2B4FF;
+    pub const MUTED: u32 = 0x5E6980FF;
+    pub const OK: u32 = 0x54D68AFF;
+    pub const WARN: u32 = 0xFFB65CFF;
+    pub const BAD: u32 = 0xFF6E6EFF;
+}
+
 unsafe fn hud(hook: &Hook, shared: &Shared) {
     let status = shared.status();
     // One notification per status change, not one per frame.
@@ -2093,53 +2579,115 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     let max = CONFIG.get().map(|c| c.max_players).unwrap_or(0);
     let players = peers.len() + 1;
 
-    // The status is one line at the top centre, in a box of a fixed width: the
-    // code, how many are in the lobby, whose it is, and the node they are on.
-    // The box used to shrink and grow with the line, which made the whole thing
-    // jump whenever a digit changed; it is now the same place and the same size
-    // every time, and the line sits centred inside it.
-    let line = status_line(&status, players, max);
+    // The status is one pill at the top centre: a bar of the state's colour,
+    // the mod's name, then what the lobby is -- and, on the right and dimmed,
+    // the node it is on.  The pill is the same size every frame, so a digit
+    // changing never moves it and the line inside it never jumps.
+    let (edge, detail, tint) = status_parts(&status, players, max);
     let left = (1.0 - STATUS_WIDTH) * 0.5;
+    let top = 0.010;
     unsafe {
-        if let Some(rect) = hook.draw_rect {
-            rect(left, 0.008, STATUS_WIDTH, STATUS_HEIGHT, 0x0000_00A0);
+        rect(hook, left, top, STATUS_WIDTH, STATUS_HEIGHT, ink::GLASS);
+        rect(hook, left, top, 0.0032, STATUS_HEIGHT, edge);
+        rect(hook, left, top + STATUS_HEIGHT - 0.0012, STATUS_WIDTH, 0.0012, ink::LINE);
+        let y = top + (STATUS_HEIGHT - STATUS_SIZE) * 0.5;
+        text(hook, "MULTI", left + 0.016, y, STATUS_SIZE, ink::ACCENT, 0);
+        text(hook, &detail, left + 0.080, y, STATUS_SIZE, tint, 0);
+        if status.connected && !status.node.is_empty() {
+            text(
+                hook,
+                &short_node(&status.node),
+                left + STATUS_WIDTH - 0.014,
+                y,
+                STATUS_SIZE - 0.002,
+                ink::MUTED,
+                2,
+            );
         }
-        let text = text_width(&line, STATUS_SIZE);
-        let x = left + ((STATUS_WIDTH - text) * 0.5).max(0.012);
-        draw_text(hook, &line, x, 0.011, STATUS_SIZE);
     }
 
     if !list_held() {
         return;
     }
 
-    // Held down: who is in the lobby, right under the status, and gone the
-    // moment the key is let go.  The same fixed width, so the two read as one
+    // Held down: who is in the lobby, right under the pill, and gone the moment
+    // the key is let go.  The same width as the pill, so the two read as one
     // block and neither moves under the other.
-    let mut lines: Vec<String> = Vec::with_capacity(players + 1);
-    lines.push(if status.connected { "players" } else { "not in a lobby" }.into());
-    lines.push("you".into());
-    lines.extend(peers.iter().map(|(_, peer)| peer.name.clone()));
-    let left = (1.0 - LIST_WIDTH) * 0.5;
-    let top = 0.008 + STATUS_HEIGHT + 0.004;
-    let height = lines.len() as f32 * LIST_LINE + 0.012;
+    let mut names: Vec<(&str, bool)> = Vec::with_capacity(players);
+    names.push(("you", true));
+    names.extend(peers.iter().map(|(_, peer)| (peer.name.as_str(), false)));
+    let top = top + STATUS_HEIGHT + 0.006;
+    let height = LIST_HEAD + names.len() as f32 * LIST_LINE + 0.006;
     unsafe {
-        if let Some(rect) = hook.draw_rect {
-            rect(left, top, LIST_WIDTH, height, 0x0000_00A0);
+        rect(hook, left, top, LIST_WIDTH, height, ink::GLASS);
+        rect(hook, left, top, LIST_WIDTH, 0.0014, ink::ACCENT);
+        text(
+            hook,
+            if status.connected { "IN LOBBY" } else { "NO LOBBY" },
+            left + 0.016,
+            top + 0.005,
+            LIST_SIZE,
+            ink::MUTED,
+            0,
+        );
+        if status.connected {
+            let count = if max == 0 {
+                players.to_string()
+            } else {
+                format!("{players}/{max}")
+            };
+            text(
+                hook,
+                &count,
+                left + LIST_WIDTH - 0.014,
+                top + 0.005,
+                LIST_SIZE,
+                ink::MUTED,
+                2,
+            );
         }
-        for (i, line) in lines.iter().enumerate() {
-            draw_text(hook, line, left + 0.012, top + 0.006 + i as f32 * LIST_LINE, LIST_SIZE);
+        for (i, (name, you)) in names.iter().enumerate() {
+            let y = top + LIST_HEAD + i as f32 * LIST_LINE;
+            rect(
+                hook,
+                left + 0.016,
+                y + 0.006,
+                0.006,
+                0.006,
+                if *you { ink::ACCENT } else { ink::OK },
+            );
+            text(
+                hook,
+                name,
+                left + 0.030,
+                y + 0.001,
+                LIST_SIZE,
+                if *you { ink::TEXT } else { ink::DIM },
+                0,
+            );
+            if *you && !status.role.is_empty() {
+                text(
+                    hook,
+                    &status.role,
+                    left + LIST_WIDTH - 0.014,
+                    y + 0.001,
+                    LIST_SIZE - 0.002,
+                    ink::MUTED,
+                    2,
+                );
+            }
         }
     }
 }
 
-/// The status line's font size, and the fixed box around it.
-const STATUS_SIZE: f32 = 0.018;
-const STATUS_HEIGHT: f32 = 0.034;
+/// The status pill's font size, the fixed box around it, and the player list
+/// under it.
+const STATUS_SIZE: f32 = 0.0165;
+const STATUS_HEIGHT: f32 = 0.038;
 const STATUS_WIDTH: f32 = 0.52;
-/// The player list's font size, line height and fixed width.
-const LIST_SIZE: f32 = 0.017;
-const LIST_LINE: f32 = 0.025;
+const LIST_SIZE: f32 = 0.016;
+const LIST_LINE: f32 = 0.024;
+const LIST_HEAD: f32 = 0.026;
 const LIST_WIDTH: f32 = 0.52;
 
 // ---- The menu --------------------------------------------------------------
@@ -2254,9 +2802,12 @@ unsafe fn menu(hook: &Hook, shared: &Shared) {
     }
 
     if hit[0x1B] {
-        // Escape leaves a field first, the page second.
+        // Escape leaves a field first, the list second, the page last.
         if menu.editing.take().is_some() {
             menu.text.clear();
+        } else if menu.page == Page::Public {
+            menu.page = Page::Root;
+            menu.cursor = 0;
         } else {
             menu.open = false;
         }
@@ -2336,6 +2887,13 @@ unsafe fn menu(hook: &Hook, shared: &Shared) {
         menu.cursor = (menu.cursor + 1) % items;
     }
     let left_right = i32::from(hit[0x27]) - i32::from(hit[0x25]);
+    // Left, on the list, is the way back to the root page.
+    if menu.page == Page::Public && hit[0x25] {
+        menu.page = Page::Root;
+        menu.cursor = 0;
+        draw_menu(hook, &menu, &status, &rooms);
+        return;
+    }
 
     // Enter acts; on the two switches left and right do the same thing.
     let toggling = matches!(menu.cursor, 0 | 1) && left_right != 0;
@@ -2429,141 +2987,339 @@ fn clip(text: &str, chars: usize) -> String {
     format!("{head}..")
 }
 
+/// One line of a page: a section heading, an entry, or a plain line.
+struct Row {
+    label: String,
+    /// What the entry is set to, right-aligned and dimmed.
+    value: String,
+    /// The cursor index of an entry; `None` for headings and plain lines.
+    item: Option<usize>,
+    label_color: u32,
+    value_color: u32,
+    /// A section heading: small, muted, and a little shorter than an entry.
+    heading: bool,
+}
+
+impl Row {
+    fn heading(label: &str) -> Row {
+        Row {
+            label: label.to_string(),
+            value: String::new(),
+            item: None,
+            label_color: ink::MUTED,
+            value_color: ink::MUTED,
+            heading: true,
+        }
+    }
+
+    fn item(at: usize, label: &str, value: String, value_color: u32) -> Row {
+        Row {
+            label: label.to_string(),
+            value,
+            item: Some(at),
+            label_color: ink::DIM,
+            value_color,
+            heading: false,
+        }
+    }
+
+    fn plain(label: String, color: u32) -> Row {
+        Row {
+            label,
+            value: String::new(),
+            item: None,
+            label_color: color,
+            value_color: color,
+            heading: false,
+        }
+    }
+
+    /// How much of a page one line takes.
+    const fn height(&self) -> f32 {
+        if self.heading {
+            ROW * 0.85
+        } else {
+            ROW
+        }
+    }
+}
+
+/// The height of one entry, of the header band and of the footer.
+const ROW: f32 = 0.029;
+const HEAD: f32 = 0.050;
+const FOOT: f32 = 0.030;
+
+/// The page itself: a scrim over the world, a header with the mod's name and
+/// the page it is on, one line per entry with its value on the right, and a
+/// footer saying what the keys do here.
 fn draw_menu(hook: &Hook, menu: &Menu, status: &Status, rooms: &crate::share::Rooms) {
-    const WIDTH: f32 = 0.46;
-    const LINE: f32 = 0.026;
-    const SIZE: f32 = 0.018;
-    const TITLE: f32 = 0.022;
+    const WIDTH: f32 = 0.50;
+    const PAD: f32 = 0.018;
+    const SIZE: f32 = 0.017;
+    const TITLE: f32 = 0.020;
+    /// How many lobbies the list shows at once; the rest scroll.
+    const PAGE: usize = 8;
 
     let public = menu.page == Page::Public;
-    let mut lines: Vec<(String, bool)> = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     if public {
-        lines.push(("public lobbies".into(), false));
+        let first = menu.cursor.saturating_add(1).saturating_sub(PAGE);
+        let end = (first + PAGE).min(rooms.list.len());
+        let title = if rooms.list.len() > PAGE {
+            format!("public lobbies   {}-{} of {}", first + 1, end, rooms.list.len())
+        } else {
+            "public lobbies".to_string()
+        };
+        rows.push(Row::heading(&title));
         if rooms.list.is_empty() {
             let why = if rooms.error.is_empty() {
-                "looking for one...".to_string()
+                "looking for one..."
             } else {
-                rooms.error.clone()
+                &rooms.error
             };
-            lines.push((format!("  {why}"), false));
+            rows.push(Row::plain(format!("  {}", clip(why, 46)), ink::DIM));
         }
-        for room in &rooms.list {
+        for (i, room) in rooms.list.iter().enumerate().skip(first).take(PAGE) {
             let id = room.id.strip_prefix("public::").unwrap_or(&room.id);
             let id: String = id.chars().take(8).collect();
-            let space = if room.max == 0 { room.players.to_string() } else { format!("{}/{}", room.players, room.max) };
-            let state = if room.full { "full" } else if room.status.is_empty() { "open" } else { &room.status };
-            let class = if room.class.is_empty() { "-" } else { &room.class };
-            let state = clip(state, 8);
-            let class = clip(class, 14);
-            let region = clip(&room.region, 8);
-            lines.push((format!("  {id}  {class}  {state}  {space}  {region}"), true));
+            let space = if room.max == 0 {
+                room.players.to_string()
+            } else {
+                format!("{}/{}", room.players, room.max)
+            };
+            let mut value: Vec<String> = Vec::new();
+            value.push(if room.class.is_empty() { "-".to_string() } else { clip(&room.class, 12) });
+            if room.full {
+                value.push("full".to_string());
+            } else if !room.status.is_empty() {
+                value.push(clip(&room.status, 8));
+            }
+            value.push(space);
+            if !room.region.is_empty() {
+                value.push(clip(&room.region, 6));
+            }
+            let tint = if room.full {
+                ink::BAD
+            } else if room.status.is_empty() {
+                ink::OK
+            } else {
+                ink::WARN
+            };
+            rows.push(Row::item(i, &id, value.join("   "), tint));
         }
     } else {
         let name = if !status.name.is_empty() {
             status.name.clone()
         } else if menu.name.is_empty() {
-            "(the node picks one)".to_string()
+            "node picks one".to_string()
         } else {
             menu.name.clone()
         };
-        let lobby = if status.connected {
-            match (&status.role, !status.code.is_empty()) {
-                (role, true) => format!("in {code} as {role}", code = status.code),
+        let shown = HUD.load(Ordering::Relaxed);
+        rows.push(Row::heading("session"));
+        rows.push(Row::item(
+            0,
+            "multiplayer",
+            (if status.enabled { "on" } else { "off" }).to_string(),
+            if status.enabled { ink::OK } else { ink::MUTED },
+        ));
+        rows.push(Row::item(
+            1,
+            "status line",
+            (if shown { "shown" } else { "hidden" }).to_string(),
+            if shown { ink::TEXT } else { ink::MUTED },
+        ));
+        rows.push(Row::heading("player"));
+        rows.push(Row::item(2, "your name", name, ink::TEXT));
+        rows.push(Row::heading("lobby"));
+        rows.push(Row::item(3, "create a private lobby", "code".into(), ink::DIM));
+        rows.push(Row::item(4, "create a public lobby", "listed".into(), ink::DIM));
+        rows.push(Row::item(5, "join with a code", "6 chars".into(), ink::DIM));
+        let open = rooms.list.iter().filter(|room| !room.full).count();
+        let browse = if rooms.list.is_empty() {
+            "list".to_string()
+        } else {
+            format!("{open} open")
+        };
+        rows.push(Row::item(6, "browse public lobbies", browse, ink::DIM));
+        rows.push(Row::item(
+            7,
+            if status.connected { "leave the lobby" } else { "stay out" },
+            String::new(),
+            ink::DIM,
+        ));
+        // The state is the one line of the page that is not an entry: under a
+        // rule, dimmed, and red when the last attempt failed.
+        let (state, color) = if status.connected {
+            let where_ = match (&status.role, !status.code.is_empty()) {
+                (role, true) => format!("in {} as {role}", status.code),
                 (role, false) if !status.room.is_empty() => format!("in a public lobby as {role}"),
                 _ => "connected".to_string(),
-            }
+            };
+            (where_, ink::MUTED)
         } else if !status.error.is_empty() {
-            clip(&status.error, 44)
+            (clip(&status.error, 46), ink::BAD)
         } else {
-            "not in a lobby".to_string()
+            ("not in a lobby".to_string(), ink::MUTED)
         };
-        lines.push((format!("Multi: {}", if status.enabled { "on" } else { "off" }), true));
-        lines.push((format!("UI: {}", if HUD.load(Ordering::Relaxed) { "shown" } else { "hidden" }), true));
-        lines.push((format!("name: {name}"), true));
-        lines.push(("create a private lobby".to_string(), true));
-        lines.push(("create a public lobby".to_string(), true));
-        lines.push(("join with a code".to_string(), true));
-        lines.push(("public lobbies".to_string(), true));
-        lines.push((if status.connected { "leave".to_string() } else { "stay out".to_string() }, true));
-        lines.push((String::new(), false));
-        lines.push((format!("state: {lobby}"), false));
+        rows.push(Row::plain(format!("  {}", clip(&state, 50)), color));
     }
 
-    if let Some(field) = menu.editing {
-        let title = if field == Edit::Name { "your name" } else { "lobby code" };
-        lines.push((String::new(), false));
-        lines.push((title.to_string(), false));
-        lines.push((format!("  {}_", menu.text), false));
-    } else if !menu.note.is_empty() {
-        lines.push((String::new(), false));
-        lines.push((menu.note.clone(), false));
-    }
-
+    let body: f32 = rows.iter().map(Row::height).sum();
+    let extra = if menu.editing.is_some() {
+        ROW + 0.026
+    } else if menu.note.is_empty() {
+        0.0
+    } else {
+        ROW
+    };
+    let height = HEAD + body + extra + FOOT;
     let left = (1.0 - WIDTH) * 0.5;
-    let top = 0.14;
-    let height = 0.014 + LINE * (lines.len() as f32 + 1.0) + 0.01;
+    let top = ((1.0 - height) * 0.5).max(0.04);
     unsafe {
-        if let Some(rect) = hook.draw_rect {
-            rect(left, top, WIDTH, height, 0xE61010_18);
-        }
-        draw_text(hook, if public { "MULTI  /  public" } else { "MULTI" }, left + 0.012, top + 0.006, TITLE);
-        draw_text(hook, "esc: close", left + WIDTH - 0.085, top + 0.008, SIZE);
-        for (i, (line, selectable)) in lines.iter().enumerate() {
-            let y = top + 0.038 + i as f32 * LINE;
-            if *selectable {
-                // The public page has its own header above the rows; the root
-                // page's rows start at the top.
-                let row = if public { i.saturating_sub(1) } else { i };
-                if row == menu.cursor && menu.editing.is_none() {
-                    if let Some(rect) = hook.draw_rect {
-                        rect(left + 0.004, y - 0.004, WIDTH - 0.008, LINE - 0.002, 0x40FF_FFFF);
-                    }
-                }
+        // The world dims behind the page, so the text reads over anything.
+        rect(hook, 0.0, 0.0, 1.0, 1.0, ink::SCRIM);
+        rect(hook, left, top, WIDTH, height, ink::PANEL);
+        rect(hook, left, top, WIDTH, 0.0022, ink::ACCENT);
+        rect(hook, left, top + HEAD, WIDTH, 0.0012, ink::LINE);
+        rect(hook, left, top + height - FOOT, WIDTH, 0.0012, ink::LINE);
+
+        let title_y = top + (HEAD - TITLE) * 0.5;
+        text(hook, "KEROSENE", left + PAD, title_y, TITLE, ink::TEXT, 0);
+        text(hook, "MULTI", left + PAD + 0.106, title_y, TITLE, ink::ACCENT, 0);
+        text(
+            hook,
+            if public { "PUBLIC LOBBIES" } else { "LOBBY" },
+            left + WIDTH - PAD,
+            title_y + 0.002,
+            TITLE - 0.004,
+            ink::MUTED,
+            2,
+        );
+
+        let mut y = top + HEAD + 0.004;
+        for row in &rows {
+            if row.heading {
+                text(
+                    hook,
+                    &row.label.to_uppercase(),
+                    left + PAD,
+                    y + 0.005,
+                    SIZE - 0.003,
+                    row.label_color,
+                    0,
+                );
+                y += row.height();
+                continue;
             }
-            draw_text(hook, line, left + 0.016, y, SIZE);
+            if let Some(item) = row.item {
+                let selected = item == menu.cursor && menu.editing.is_none();
+                if selected {
+                    rect(hook, left + 0.006, y - 0.004, WIDTH - 0.012, ROW - 0.004, ink::SEL);
+                    rect(hook, left + 0.006, y - 0.004, 0.0026, ROW - 0.004, ink::ACCENT);
+                }
+                text(
+                    hook,
+                    &row.label,
+                    left + PAD,
+                    y,
+                    SIZE,
+                    if selected { ink::TEXT } else { row.label_color },
+                    0,
+                );
+                if !row.value.is_empty() {
+                    text(
+                        hook,
+                        &row.value,
+                        left + WIDTH - PAD,
+                        y,
+                        SIZE - 0.001,
+                        if selected { ink::TEXT } else { row.value_color },
+                        2,
+                    );
+                }
+            } else {
+                text(hook, &row.label, left + PAD, y, SIZE - 0.001, row.label_color, 0);
+            }
+            y += row.height();
         }
-        // The footer says what Enter does here.
+
+        if let Some(field) = menu.editing {
+            let label = if field == Edit::Name { "new name" } else { "lobby code" };
+            let cap = if field == Edit::Name { 20 } else { 6 };
+            let count = format!("{}/{cap}", menu.text.chars().count());
+            text(hook, label, left + PAD, y + 0.002, SIZE - 0.004, ink::MUTED, 0);
+            text(hook, &count, left + WIDTH - PAD, y + 0.002, SIZE - 0.004, ink::MUTED, 2);
+            let box_y = y + 0.020;
+            rect(hook, left + PAD, box_y, WIDTH - 2.0 * PAD, ROW - 0.006, ink::FIELD);
+            rect(hook, left + PAD, box_y + ROW - 0.008, WIDTH - 2.0 * PAD, 0.0018, ink::ACCENT);
+            text(
+                hook,
+                &format!("{}_", menu.text),
+                left + PAD + 0.008,
+                box_y + 0.003,
+                SIZE,
+                ink::TEXT,
+                0,
+            );
+        } else if !menu.note.is_empty() {
+            text(hook, &menu.note, left + PAD, y + 0.004, SIZE - 0.001, ink::WARN, 0);
+        }
+
+        // The footer says what the keys do here.
         let hint = if menu.editing.is_some() {
-            "enter: ok   esc: cancel"
+            "ENTER  ok     ESC  cancel"
         } else if public {
-            "enter: join   esc: back"
+            "UP/DOWN  move     ENTER  join     ESC  back"
         } else {
-            "up/down  enter  esc"
+            "UP/DOWN  move     ENTER  select     ESC  close"
         };
-        draw_text(hook, hint, left + 0.016, top + height - 0.019, SIZE);
+        text(
+            hook,
+            hint,
+            left + PAD,
+            top + height - FOOT + 0.008,
+            SIZE - 0.003,
+            ink::MUTED,
+            0,
+        );
     }
 }
 
-/// What the top line says: `Multi  ABC234  ·  3/8  ·  host  ·  on node`.
-fn status_line(status: &Status, players: usize, max: u32) -> String {
+/// What the status pill says, and in which colour: the bar's colour, the line
+/// itself, and its tint.
+fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32) {
     if !status.enabled {
-        return "Multi  off  (press 1)".into();
+        return (ink::MUTED, "off    press 1 for the menu".into(), ink::DIM);
     }
     if !status.connected {
         return if status.error.is_empty() {
-            "Multi  connecting...".into()
+            (ink::WARN, "connecting...".into(), ink::WARN)
         } else {
-            format!("Multi  {}", status.error)
+            (ink::BAD, clip(&status.error, 40), ink::BAD)
         };
     }
     let mut parts: Vec<String> = Vec::new();
     if !status.code.is_empty() {
         parts.push(status.code.clone());
+    } else if !status.room.is_empty() {
+        parts.push(short_id(&status.room));
     }
-    if max == 0 {
-        parts.push(format!("{players}"));
+    parts.push(if max == 0 {
+        players.to_string()
     } else {
-        parts.push(format!("{players}/{max}"));
-    }
+        format!("{players}/{max}")
+    });
     if !status.role.is_empty() {
         parts.push(status.role.clone());
     }
-    if !status.node.is_empty() {
-        parts.push(format!("on {}", short_node(&status.node)));
-    }
-    // Plain ASCII: the hook hands this to the game's own font, and every byte
-    // outside it comes out as a box.
-    format!("Multi  {}", parts.join("  |  "))
+    let edge = if status.role == "host" { ink::ACCENT } else { ink::OK };
+    (edge, parts.join("   /   "), ink::TEXT)
+}
+
+/// A public lobby's id without its prefix, cut to what fits.
+fn short_id(room: &str) -> String {
+    room.strip_prefix("public::").unwrap_or(room).chars().take(8).collect()
 }
 
 /// A node id cut down to what fits on the line.
@@ -2576,15 +3332,26 @@ fn short_node(node: &str) -> String {
     format!("{head}..")
 }
 
-/// The width `drawText` will use for `text`: an estimate, because the hook
-/// draws with the game's own font and tells us nothing back.
-fn text_width(text: &str, size: f32) -> f32 {
-    text.chars().count() as f32 * size * 0.5
+/// A filled box; skipped when it would be invisible.  `rgba` is ViceHook's
+/// `0xRRGGBBAA`, and a zero alpha is what the overlay itself skips.
+unsafe fn rect(hook: &Hook, x: f32, y: f32, w: f32, h: f32, rgba: u32) {
+    if rgba & 0xFF == 0 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if let Some(rect) = hook.draw_rect {
+        unsafe { rect(x, y, w, h, rgba) };
+    }
 }
 
-unsafe fn draw_text(hook: &Hook, text: &str, x: f32, y: f32, size: f32) {
-    if let Ok(text) = CString::new(text.replace('\0', "")) {
-        unsafe { (hook.draw_text)(text.as_ptr() as *const u8, x, y, size, 0xFFFF_FFFF, 0) };
+/// A line of text, in `rgba`, aligned by the overlay's own `align` (`0` left,
+/// `1` centre, `2` right) so a right-aligned value lands where it is put
+/// rather than where an estimate of its width says.
+unsafe fn text(hook: &Hook, line: &str, x: f32, y: f32, size: f32, rgba: u32, align: i32) {
+    if rgba & 0xFF == 0 || line.is_empty() || size <= 0.0 {
+        return;
+    }
+    if let Ok(text) = CString::new(line.replace('\0', "")) {
+        unsafe { (hook.draw_text)(text.as_ptr() as *const u8, x, y, size, rgba, align) };
     }
 }
 
@@ -2622,6 +3389,31 @@ fn module_dir(module: Module) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vector_packs_into_two_cells_and_back() {
+        for p in [[0.0, 0.0, 0.0], [1.5, -2.25, 3.75], [-90.5, 12.0, 0.125]] {
+            assert_eq!(unpack(pack(p)), p);
+        }
+    }
+
+    #[test]
+    fn a_weapon_group_is_the_games_own_hash() {
+        // The game's hash for WEAPON_PISTOL, as GTA V's own tables give it.
+        assert_eq!(joaat("WEAPON_PISTOL"), 0x1B06_D571);
+        assert_eq!(joaat("weapon_pistol"), 0x1B06_D571); // names are hashed lower-case
+        assert_ne!(joaat("GROUP_PISTOL"), joaat("GROUP_RIFLE"));
+    }
+
+    #[test]
+    fn one_round_hurts_by_the_kind_of_gun() {
+        assert_eq!(damage_in_group(joaat("GROUP_PISTOL")), 18);
+        assert_eq!(damage_in_group(joaat("GROUP_SNIPER")), 80);
+        assert_eq!(damage_in_group(joaat("GROUP_MELEE")), 0); // nothing to fire
+        assert_eq!(damage_in_group(0xDEAD_BEEF), DEFAULT_DAMAGE);
+        // A shotgun's one event stands for the whole blast.
+        assert!(damage_in_group(joaat("GROUP_SHOTGUN")) > damage_in_group(joaat("GROUP_SMG")));
+    }
 
     #[test]
     fn the_clock_is_compared_the_short_way_round() {

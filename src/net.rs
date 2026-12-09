@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::entities::Seen;
 use crate::live::Live;
 use crate::netio::{self, Url};
-use crate::proto::{self, Lobby, LobbiesResponse, Message, Node, NodesResponse, State};
+use crate::proto::{self, Gun, Lobby, LobbiesResponse, Message, Node, NodesResponse, Shot, State};
 use crate::share::{Command, Peer, Room, Shared};
 use crate::ws::{Event, Ws};
 
@@ -87,10 +87,14 @@ impl Want {
                 // lobby is rejoined by its code, a public one by its id.
                 let status = shared.status();
                 self.name = Some(name.clone());
+                // In a lobby: rejoin that one.  Out of every lobby: stay out,
+                // renaming is not a reason to create one nobody asked for.
                 self.target = if !status.code.is_empty() {
                     Some(Target::JoinCode(status.code.clone()))
                 } else if !status.room.is_empty() {
                     Some(Target::JoinRoom { id: status.room.clone(), node: status.node_id.clone() })
+                } else if self.idle {
+                    Some(Target::Idle)
                 } else {
                     None
                 };
@@ -160,10 +164,17 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 s.connected = false;
                 s.players.clear();
                 s.role.clear();
-                if !cfg.enabled {
-                    s.error.clear();
-                    s.note = "Multi: off (press 1)".into();
-                }
+                // Nothing of the lobby we just left stays behind: a stale code
+                // would make the next rename look like a rejoin of it.
+                s.code.clear();
+                s.room.clear();
+                s.lobby.clear();
+                s.error.clear();
+                s.note = if cfg.enabled {
+                    "Multi: out of the lobby (press 1)".into()
+                } else {
+                    "Multi: off (press 1)".into()
+                };
             });
             shared.clear_peers();
             shared.set_world(None);
@@ -178,8 +189,12 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         let epoch = shared.epoch();
         if let Err(why) = session(&shared, &cfg, &target, &mut want, &live, &log, epoch) {
             if why == CHANGED {
-                (log)("multi: settings changed, reconnecting with them");
+                // The menu asked for another lobby (or the settings file
+                // changed under us): drop this session and dial the next one
+                // straight away, with no backoff and no wait in between.
                 backoff = 2;
+                shared.update(|s| s.connected = false);
+                continue;
             } else {
                 (log)(&format!("multi: {why}"));
                 shared.update(|s| {
@@ -459,6 +474,10 @@ fn relay(
                 if let Some(ride) = local.vehicle {
                     packet = packet.with_ride(ride);
                 }
+                // What is in this player's hands, so the other side can put the
+                // same gun in the puppet's: a player carrying a rifle reads as
+                // one from across the street, not as a man with empty hands.
+                packet = packet.with_gun(local.gun);
                 // The host's game owns the clock, the weather and the police;
                 // the other clients copy them (see `game::follow`).
                 if role == HOST
@@ -471,6 +490,15 @@ fn relay(
                     json!({ "lobby_id": lobby_id, "data": packet.value() }),
                 ))?;
             }
+        }
+        // The rounds fired since the last pass, on their own messages: a burst
+        // is faster than the state rate, and a bullet that waited for the next
+        // packet would land after the player had moved.
+        for shot in shared.take_fired() {
+            ws.send_text(&proto::envelope(
+                "relay",
+                json!({ "lobby_id": lobby_id, "data": shot.value() }),
+            ))?;
         }
         // The host's neighbourhood: the peds and the vehicles around it, on
         // their own packet, so a client can rebuild what it would not see.
@@ -710,6 +738,14 @@ fn handle(
         "data_relay" => {
             let from = message.text("from");
             let data = message.payload.get("data").cloned().unwrap_or(Value::Null);
+            // A round another player fired: the fiber fires it in this world,
+            // so the bullet, the impact and the damage are this game's own.
+            if data.get("t").and_then(Value::as_str) == Some("f") {
+                if let Ok(shot) = serde_json::from_value::<Shot>(data) {
+                    shared.push_shot(&from, shot);
+                }
+                return Ok(false);
+            }
             // The host's neighbourhood is its own packet kind (`t` = "e").
             if data.get("t").and_then(Value::as_str) == Some("e") {
                 let host = data.get("r").and_then(Value::as_str) == Some(HOST);
@@ -745,6 +781,7 @@ fn handle(
                     alive: state.a,
                     seen: Instant::now(),
                     vehicle: state.v,
+                    gun: state.g.unwrap_or_else(Gun::default),
                 },
             );
             Ok(false)
