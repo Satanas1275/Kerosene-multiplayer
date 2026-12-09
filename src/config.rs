@@ -65,6 +65,8 @@ pub struct Config {
     pub puppet_task: bool,
     /// Tell the engine how fast a carried double is moving, so its animation
     /// blends a walk cycle instead of playing the idle clip while it slides.
+    /// Off by default: the engine reads the speed (the probe shows 1.8-2.5 m/s)
+    /// and still plays no gait, so it only costs two natives a frame.
     pub puppet_anim: bool,
 }
 
@@ -93,7 +95,7 @@ impl Default for Config {
             peds_walk: true,
             drivers: true,
             puppet_task: false,
-            puppet_anim: true,
+            puppet_anim: false,
         }
     }
 }
