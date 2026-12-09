@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::glide::{Glide, shortest_angle};
 use crate::entities;
 use crate::live::Live;
 use crate::model;
@@ -317,9 +318,12 @@ unsafe fn place(hook: &Hook, e: Entity, p: [f32; 3]) {
         call(
             hook,
             id::SET_ENTITY_COORDS_NO_OFFSET,
-            &[a, b, xy, zw, 0, 0, 0, (-1.0f32).to_bits() as u64],
+            &[a, b, xy, zw, 0, 0, 0],
         );
-        call(hook, id::SET_ENTITY_VELOCITY, &[a, b, 0, 0]);
+        // `SET_ENTITY_VELOCITY` takes a whole vector: the z cell was missing,
+        // so the engine read whatever the previous native left on the stack
+        // and launched the ped.
+        call(hook, id::SET_ENTITY_VELOCITY, &[a, b, 0, 0, 0]);
     }
 }
 
@@ -1763,8 +1767,8 @@ struct Puppet {
     /// game would not take it.
     gun: u32,
     gun_at: Instant,
-    /// What the puppet was last told to walk towards.
-    walk: Walk,
+    /// The two packets the puppet is drawn between.
+    glide: Glide,
     /// The car this player is sitting in, when one was made for it.
     ride: Option<Entity>,
     /// The model that car was made of, so a different car replaces it.
@@ -2427,7 +2431,7 @@ unsafe fn tick(
             retry: now,
             gun: 0,
             gun_at: now,
-            walk: Walk::new(peer.p, now),
+            glide: Glide::new(peer.p, peer.h, now),
             ride: None,
             ride_model: 0,
             to: peer.p,
@@ -2452,7 +2456,7 @@ unsafe fn tick(
                         puppet.entity = entity;
                         puppet.p = peer.p;
                         puppet.h = peer.h;
-                        puppet.walk = Walk::new(peer.p, now);
+                        puppet.glide = Glide::new(peer.p, peer.h, now);
                         log_line(
                             hook,
                             &format!(
@@ -2481,6 +2485,9 @@ unsafe fn tick(
         if fresh {
             puppet.last_p = peer.p;
             puppet.last_h = peer.h;
+            // A new position starts a new segment: the one being walked is over
+            // here, and the frame sits at the head of the next.
+            puppet.glide.packet(peer.p, peer.h, now);
         }
         if fresh || now >= puppet.checked {
             puppet.checked = now + Duration::from_millis(1000);
@@ -2524,38 +2531,19 @@ unsafe fn tick(
             // its own feet wherever the packet says.
             unsafe { delete(hook, car) };
             puppet.ride_model = 0;
-            puppet.walk = Walk::new(peer.p, now);
+            puppet.glide = Glide::new(peer.p, peer.h, now);
         }
-        if cfg.peds_walk {
-            if fresh {
-                // A remote player walks too: tasking the puppet is what gives it
-                // a gait instead of a shape sliding across the pavement.  The
-                // speed is how far the packet moved in one packet's time, not in
-                // one frame's.
-                let speed = (apart(puppet.p, peer.p) * cfg.sync_hz.clamp(1, 30) as f32)
-                    .clamp(1.0, 14.0);
-                unsafe {
-                    walk_to(
-                        hook,
-                        puppet.entity,
-                        peer.p,
-                        peer.h,
-                        &mut puppet.walk,
-                        speed,
-                        now,
-                    )
-                };
-                puppet.p = peer.p;
-                puppet.h = peer.h;
-            }
-        } else {
-            // The packets come at `sync_hz`; easing hides the gaps.
-            let k = (dt * 12.0).min(1.0);
-            for i in 0..3 {
-                puppet.p[i] += (peer.p[i] - puppet.p[i]) * k;
-            }
-            let delta = shortest_angle(peer.h - puppet.h);
-            puppet.h = (puppet.h + delta * k).rem_euclid(std::f32::consts::TAU);
+        // Between two packets the puppet walks the segment they describe, one
+        // frame at a time: no placement is left to a whole packet's worth of
+        // ground, so a peer who walks is drawn walking instead of jumping five
+        // metres every time a packet lands.  Tasking the ped was tried and is
+        // what read as a teleport: the engine's task starts after the packet's
+        // position is already stale, and a task that never finishes is only
+        // corrected by a placement -- which is a jump.
+        let (goal, goal_h) = puppet.glide.sample(now);
+        if apart(puppet.p, goal) > 0.001 || shortest_angle(goal_h - puppet.h).abs() > 0.001 {
+            puppet.p = goal;
+            puppet.h = goal_h;
             unsafe {
                 place(hook, puppet.entity, puppet.p);
                 set_heading(hook, puppet.entity, puppet.h);
@@ -2676,15 +2664,6 @@ fn clock_apart(a: [i32; 2], b: [i32; 2]) -> i32 {
 }
 
 /// The shortest way round from one heading to another, in radians.
-fn shortest_angle(delta: f32) -> f32 {
-    let tau = std::f32::consts::TAU;
-    let mut d = delta.rem_euclid(tau);
-    if d > std::f32::consts::PI {
-        d -= tau;
-    }
-    d
-}
-
 /// The overlay's palette.  ViceHook takes colours as `0xRRGGBBAA` -- red in
 /// the top byte, alpha in the bottom -- so every box this mod draws is one of
 /// these, and none of them is written the other way round.

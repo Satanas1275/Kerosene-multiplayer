@@ -117,9 +117,9 @@ either file by hand does the same thing.
 
 | | |
 |---|---|
-| Position, heading | 20 times a second (`sync_hz`), eased between packets |
+| Position, heading | 20 times a second (`sync_hz`), walked frame by frame between the last two packets |
 | Health, alive/dead | each packet |
-| Remote player | a ped of `ped_model` (the protagonist by default), invincible, walking where its packets say |
+| Remote player | a ped of `ped_model` (the protagonist by default), invincible, drawn along the segment its two last packets describe instead of jumping at each one |
 | A player in a car | the car crosses over with them: model, position and heading in the packet, rebuilt and driven on the other side |
 | Clock, weather, wanted level | read in the host's game, in every packet, applied by the clients |
 | Host / client | the player who created the lobby owns the world; the status line says which one it is |
@@ -167,6 +167,17 @@ drive the error away: a teleport (more than 6 m for a ped, 15 m for a car), a
 ped that has made no progress for 1.6 s — behind a wall — or a car stuck for
 2.5 s. That placement is also what a lobby with `peds_walk=0` or `drivers=0`
 uses for everything, which is the old, carried behaviour.
+
+**The other players are not carried like that.** A remote player's packet gives
+a segment — where it was and where it is now, `sync_hz` apart — and the puppet
+is placed *inside* that segment on every frame ([`src/glide.rs`](src/glide.rs)):
+a peer walking the street is drawn walking at the game's own frame rate, not
+moved a packet's worth of ground at a time, which is what read as a teleport
+every few seconds. Tasking the ped was tried and reads worse: the task starts
+when the packet's position is already stale, and a task that never finishes is
+only corrected by a placement, which is the jump. A packet lost on the way does
+not freeze the puppet either: it is carried a quarter of a segment past the
+newest packet, and waits there for the next one.
 
 There are no ids on the wire and none are needed: an entity reference means
 nothing in another game, and the pool hands a freed slot to whatever is created
