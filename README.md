@@ -173,11 +173,19 @@ a segment — where it was and where it is now, `sync_hz` apart — and the pupp
 is placed *inside* that segment on every frame ([`src/glide.rs`](src/glide.rs)):
 a peer walking the street is drawn walking at the game's own frame rate, not
 moved a packet's worth of ground at a time, which is what read as a teleport
-every few seconds. Tasking the ped was tried and reads worse: the task starts
-when the packet's position is already stale, and a task that never finishes is
-only corrected by a placement, which is the jump. A packet lost on the way does
-not freeze the puppet either: it is carried a quarter of a segment past the
+every few seconds. Tasking the ped to walk to the packet itself reads worse: the
+task starts when that position is already stale, and a task that never finishes
+is only corrected by a placement, which is the jump. A packet lost on the way
+does not freeze the puppet either: it is carried a quarter of a segment past the
 newest packet, and waits there for the next one.
+
+The ped has a gait too. This build has **no animation task** (`TASK_PLAY_ANIM`
+is not among GTA VI 1.0.2.1's natives, as Kerosene's `npc.cpp` found), so the
+only walking the engine plays is the one a walk task asks for. The puppet is
+given `TASK_GO_STRAIGHT_TO_COORD` aimed **25 m past** the player, along the way
+they are going, refreshed every 0.7 s: it never arrives, so it never stops
+walking, and the placement above keeps it exactly on the interpolated spot. A
+player who stops has their tasks cleared (`CLEAR_PED_TASKS`) so the ped idles.
 
 There are no ids on the wire and none are needed: an entity reference means
 nothing in another game, and the pool hands a freed slot to whatever is created

@@ -55,8 +55,7 @@ impl Glide {
     }
 
     /// Where the puppet is drawn now, and which way it faces.
-    pub fn sample(&self, now: Instant) -> ([f32; 3], f32) {
-        if !self.seen {
+    pub fn sample(&self, now: Instant) -> ([f32; 3], f32) {        if !self.seen {
             return (self.to, self.to_h);
         }
         let age = now.duration_since(self.at).as_secs_f32().max(0.0);
@@ -68,6 +67,34 @@ impl Glide {
         let h = (self.from_h + shortest_angle(self.to_h - self.from_h) * t)
             .rem_euclid(std::f32::consts::TAU);
         (p, h)
+    }
+
+    /// How fast the newest segment says the peer is going, in metres per second.
+    pub fn speed(&self) -> f32 {
+        if !self.seen || self.span <= 0.0 {
+            return 0.0;
+        }
+        let dx = self.to[0] - self.from[0];
+        let dy = self.to[1] - self.from[1];
+        let dz = self.to[2] - self.from[2];
+        (dx * dx + dy * dy + dz * dz).sqrt() / self.span
+    }
+
+    /// A point `metres` further along the way the peer is going: a walk task
+    /// aimed there never arrives, so the engine keeps playing the gait instead
+    /// of the ped standing at the end of a task that finished.  `None` when the
+    /// peer is not going anywhere.
+    pub fn carrot(&self, metres: f32) -> Option<[f32; 3]> {
+        let (dx, dy) = (self.to[0] - self.from[0], self.to[1] - self.from[1]);
+        let along = (dx * dx + dy * dy).sqrt();
+        if along < 1.0e-3 {
+            return None;
+        }
+        Some([
+            self.to[0] + dx / along * metres,
+            self.to[1] + dy / along * metres,
+            self.to[2],
+        ])
     }
 }
 
@@ -123,6 +150,33 @@ mod tests {
         let (p, h) = glide.sample(t0 + Duration::from_secs(2));
         assert_eq!(p, [7.0, -3.0, 20.0]);
         assert_eq!(h, 1.5);
+    }
+
+    #[test]
+    fn the_segment_says_how_fast_the_peer_is_going() {
+        let t0 = Instant::now();
+        let mut glide = Glide::new([0.0; 3], 0.0, t0);
+        glide.packet([0.0; 3], 0.0, t0);
+        // One metre in half a second is two metres a second.
+        glide.packet([1.0, 0.0, 0.0], 0.0, t0 + Duration::from_millis(500));
+        assert!((glide.speed() - 2.0).abs() < 1e-3, "got {}", glide.speed());
+        let still = Glide::new([3.0; 3], 0.0, t0);
+        assert_eq!(still.speed(), 0.0);
+    }
+
+    #[test]
+    fn the_carrot_is_ahead_along_the_way_and_nowhere_when_still() {
+        let t0 = Instant::now();
+        let mut glide = Glide::new([0.0; 3], 0.0, t0);
+        glide.packet([0.0, 0.0, 0.0], 0.0, t0);
+        // Going straight up +Y: the carrot is twenty metres further up.
+        glide.packet([0.0, 1.0, 0.0], 0.0, t0 + Duration::from_millis(50));
+        let ahead = glide.carrot(20.0).unwrap();
+        assert!(ahead[0].abs() < 1e-3);
+        assert!((ahead[1] - 21.0).abs() < 1e-3, "got {}", ahead[1]);
+        // A peer standing still has no way to go, so no task to aim.
+        let still = Glide::new([4.0, 5.0, 6.0], 0.0, t0);
+        assert!(still.carrot(20.0).is_none());
     }
 
     #[test]

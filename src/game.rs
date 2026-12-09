@@ -193,6 +193,7 @@ mod id {
     // Making a puppet *do* something: the engine only animates what it moves
     // itself, so a replicated ped is tasked to walk and a car is driven.
     pub const TASK_GO_STRAIGHT_TO_COORD: u64 = 0xB0E1_9074_2894_A84B;
+    pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
     pub const TASK_VEHICLE_DRIVE_TO_COORD: u64 = 0x9A62_8858_1D5D_55D0;
     pub const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
     pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
@@ -325,6 +326,13 @@ unsafe fn place(hook: &Hook, e: Entity, p: [f32; 3]) {
         // and launched the ped.
         call(hook, id::SET_ENTITY_VELOCITY, &[a, b, 0, 0, 0]);
     }
+}
+
+/// Ends the ped's task, so a peer who stopped is left standing on its own two
+/// legs instead of walking at a carrot nobody asked for.
+unsafe fn clear_tasks(hook: &Hook, ped: Entity) {
+    let [a, b] = ped.cells();
+    unsafe { call(hook, id::CLEAR_PED_TASKS, &[a, b, 0, 0]) };
 }
 
 unsafe fn set_heading(hook: &Hook, e: Entity, h: f32) {
@@ -1497,6 +1505,14 @@ const WALK_RESYNC: f32 = 8.0;
 const WALK_STEP: f32 = 1.5;
 /// The shortest time between two walk tasks.
 const WALK_COMMAND: Duration = Duration::from_millis(500);
+/// How often a puppet's gait is re-aimed: often enough that the ped never runs
+/// out of task, rarely enough not to restart the walk every frame.
+const GAIT_REFRESH: Duration = Duration::from_millis(700);
+/// How far past the peer the gait aims: the ped must never arrive, or it stands
+/// there with the walk finished and slides again.
+const GAIT_AHEAD: f32 = 25.0;
+/// Below this the peer is standing, and the task is cleared so the ped idles.
+const GAIT_SPEED: f32 = 0.4;
 /// How long a ped may make no progress before it is put where it should be.
 const WALK_STUCK: Duration = Duration::from_millis(1600);
 /// The same, for a car that is no longer on its way.
@@ -1769,6 +1785,9 @@ struct Puppet {
     gun_at: Instant,
     /// The two packets the puppet is drawn between.
     glide: Glide,
+    /// When the walk task is re-aimed, and whether one is running.
+    walk_at: Instant,
+    walking: bool,
     /// The car this player is sitting in, when one was made for it.
     ride: Option<Entity>,
     /// The model that car was made of, so a different car replaces it.
@@ -2432,6 +2451,8 @@ unsafe fn tick(
             gun: 0,
             gun_at: now,
             glide: Glide::new(peer.p, peer.h, now),
+            walk_at: now,
+            walking: false,
             ride: None,
             ride_model: 0,
             to: peer.p,
@@ -2457,6 +2478,8 @@ unsafe fn tick(
                         puppet.p = peer.p;
                         puppet.h = peer.h;
                         puppet.glide = Glide::new(peer.p, peer.h, now);
+                        puppet.walk_at = now;
+                        puppet.walking = false;
                         log_line(
                             hook,
                             &format!(
@@ -2532,6 +2555,8 @@ unsafe fn tick(
             unsafe { delete(hook, car) };
             puppet.ride_model = 0;
             puppet.glide = Glide::new(peer.p, peer.h, now);
+            puppet.walk_at = now;
+            puppet.walking = false;
         }
         // Between two packets the puppet walks the segment they describe, one
         // frame at a time: no placement is left to a whole packet's worth of
@@ -2541,6 +2566,25 @@ unsafe fn tick(
         // position is already stale, and a task that never finishes is only
         // corrected by a placement -- which is a jump.
         let (goal, goal_h) = puppet.glide.sample(now);
+        // A ped moved by coordinates alone slides: this build has no animation
+        // task (`TASK_PLAY_ANIM` is not among its natives), so the only gait the
+        // engine plays is the one a walk task asks for.  The task aims far past
+        // the peer -- it never arrives, so it never stands still -- and the
+        // placement below keeps it exactly on the interpolated spot.
+        let speed = puppet.glide.speed();
+        if speed > GAIT_SPEED {
+            if now >= puppet.walk_at {
+                puppet.walk_at = now + GAIT_REFRESH;
+                if let Some(ahead) = puppet.glide.carrot(GAIT_AHEAD) {
+                    unsafe { task_walk(hook, puppet.entity, ahead, speed) };
+                    puppet.walking = true;
+                }
+            }
+        } else if puppet.walking && now >= puppet.walk_at {
+            puppet.walking = false;
+            puppet.walk_at = now + GAIT_REFRESH;
+            unsafe { clear_tasks(hook, puppet.entity) };
+        }
         if apart(puppet.p, goal) > 0.001 || shortest_angle(goal_h - puppet.h).abs() > 0.001 {
             puppet.p = goal;
             puppet.h = goal_h;
