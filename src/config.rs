@@ -57,6 +57,12 @@ pub struct Config {
     /// Seat a driver in every replicated car and let it drive the packet's
     /// route, so the wheels and the engine are the game's.
     pub drivers: bool,
+    /// Walk the remote player's double with a task instead of carrying it.
+    /// Off: the double is placed on the segment every frame, which is smooth but
+    /// slides.  On: the engine is asked to move it on its own legs, which is how
+    /// to find out whether this build takes tasks on a ped of `ped_model` -- a
+    /// ped that ignores them stands still and is put back by the resync.
+    pub puppet_task: bool,
 }
 
 impl Default for Config {
@@ -83,6 +89,7 @@ impl Default for Config {
             local_population: false,
             peds_walk: true,
             drivers: true,
+            puppet_task: false,
         }
     }
 }
@@ -150,6 +157,10 @@ impl Config {
                 }
                 "drivers" | "driver" => {
                     cfg.drivers = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "puppet_task" | "double_task" => {
+                    cfg.puppet_task =
+                        !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
                 }
                 _ => {}
             }
@@ -225,7 +236,12 @@ impl Config {
              # replicated car gets a driver who drives it, instead of both being\n\
              # carried from packet to packet.  0: carried, no tasks.\n\
              peds_walk={}\n\
-             drivers={}\n",
+             drivers={}\n\
+             # Walk a remote player's double with a task instead of carrying it.\n\
+             # An experiment: 1 asks the engine to move it on its own legs (and a\n\
+             # ped that ignores the task stands while the packets walk away), 0\n\
+             # carries it on the segment, which is smooth but slides.\n\
+             puppet_task={}\n",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
             c.game_id,
@@ -245,6 +261,7 @@ impl Config {
             if c.local_population { 1 } else { 0 },
             if c.peds_walk { 1 } else { 0 },
             if c.drivers { 1 } else { 0 },
+            if c.puppet_task { 1 } else { 0 },
         )
     }
 }

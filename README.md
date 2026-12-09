@@ -226,9 +226,10 @@ script cannot carry the story machine from one game to another.
 
 The local ped is read with `PLAYER_PED_ID` / `GET_ENTITY_COORDS` /
 `GET_ENTITY_HEADING` / `GET_ENTITY_HEALTH`; remote ones are moved with
-`SET_ENTITY_COORDS_NO_OFFSET` only when they fall behind the walk task that
-moves them, because the engine draws the step a ped takes itself: a double
-teleported every frame keeps its idle clip whatever velocity it is given:
+`SET_ENTITY_COORDS_NO_OFFSET` once per frame on the segment, with the velocity
+that segment implies: a task does not move them (`TASK_GO_STRAIGHT_TO_COORD`
+left the double standing while the packets walked away), and there is no
+animation task on this build, so they slide on their idle clip:
 `SET_ENTITY_COORDS` places a ped's *centre*, so the puppets hovered their own
 height above the ground, gravity pulling them down between two packets. Model names become keys with the game's own hash
 (MurmurHash3_x64_128, low 64 bits), checked in [`src/model.rs`](src/model.rs)
