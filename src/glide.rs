@@ -80,6 +80,22 @@ impl Glide {
         (dx * dx + dy * dy + dz * dz).sqrt() / self.span
     }
 
+    /// The velocity the newest segment implies, in metres per second on each
+    /// axis.  The engine blends a ped's gait from the velocity it reads on the
+    /// ped, so a puppet teleported with its velocity zeroed is a puppet the
+    /// engine draws standing still.
+    pub fn velocity(&self) -> [f32; 3] {
+        if !self.seen || self.span <= 0.0 {
+            return [0.0; 3];
+        }
+        let k = 1.0 / self.span;
+        [
+            (self.to[0] - self.from[0]) * k,
+            (self.to[1] - self.from[1]) * k,
+            (self.to[2] - self.from[2]) * k,
+        ]
+    }
+
     /// A point `metres` further along the way the peer is going: a walk task
     /// aimed there never arrives, so the engine keeps playing the gait instead
     /// of the ped standing at the end of a task that finished.  `None` when the
@@ -177,6 +193,19 @@ mod tests {
         // A peer standing still has no way to go, so no task to aim.
         let still = Glide::new([4.0, 5.0, 6.0], 0.0, t0);
         assert!(still.carrot(20.0).is_none());
+    }
+
+    #[test]
+    fn the_segment_says_which_way_and_how_fast_the_peer_moves() {
+        let t0 = Instant::now();
+        let mut glide = Glide::new([0.0; 3], 0.0, t0);
+        glide.packet([0.0; 3], 0.0, t0);
+        // Two metres up +Y in half a second: four metres a second that way.
+        glide.packet([0.0, 2.0, 0.0], 0.0, t0 + Duration::from_millis(500));
+        let v = glide.velocity();
+        assert!(v[0].abs() < 1e-3 && (v[1] - 4.0).abs() < 1e-3, "got {v:?}");
+        assert!((glide.speed() - 4.0).abs() < 1e-3);
+        assert_eq!(Glide::new([1.0; 3], 0.0, t0).velocity(), [0.0; 3]);
     }
 
     #[test]

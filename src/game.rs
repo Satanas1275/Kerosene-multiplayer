@@ -167,6 +167,15 @@ mod id {
     /// lifts a ped by its size, which is what made the puppets hover.
     pub const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53E2_5C7A_DC65_CCAE;
     pub const SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
+    /// How fast the engine itself has the entity moving: the number its gait is
+    /// blended from.
+    pub const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
+    /// Whether a task of a given kind is currently running on a ped, and how
+    /// far along: `0` is no such task at all.
+    pub const GET_SCRIPT_TASK_STATUS: u64 = 0x79CD_772A_880E_4147;
+    /// `joaat("TASK_GO_STRAIGHT_TO_COORD")`: the name `GET_SCRIPT_TASK_STATUS`
+    /// wants for the walk this mod gives a puppet.
+    pub const TASK_WALK_NAME: u64 = 0x80A9_E7A7;
     pub const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
     pub const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
     pub const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
@@ -325,6 +334,23 @@ unsafe fn place(hook: &Hook, e: Entity, p: [f32; 3]) {
         // so the engine read whatever the previous native left on the stack
         // and launched the ped.
         call(hook, id::SET_ENTITY_VELOCITY, &[a, b, 0, 0, 0]);
+    }
+}
+
+/// Puts a ped on the spot it is drawn at *and* gives it the velocity that spot
+/// implies.  A ped placed with its velocity zeroed is a ped the engine reads as
+/// standing, so it plays its idle clip while it slides along; the walk task is
+/// not enough on its own, because the engine blends the gait from the movement
+/// it sees.  Between two placements the engine then moves the ped by that same
+/// velocity, which is the motion the following placement repeats.
+unsafe fn carry(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
+    let [a, b] = e.cells();
+    let xy = (p[0].to_bits() as u64) | ((p[1].to_bits() as u64) << 32);
+    let zw = p[2].to_bits() as u64;
+    let vxy = (v[0].to_bits() as u64) | ((v[1].to_bits() as u64) << 32);
+    unsafe {
+        call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 0, 0, 0]);
+        call(hook, id::SET_ENTITY_VELOCITY, &[a, b, vxy, v[2].to_bits() as u64]);
     }
 }
 
@@ -1788,6 +1814,8 @@ struct Puppet {
     /// When the walk task is re-aimed, and whether one is running.
     walk_at: Instant,
     walking: bool,
+    /// When what the engine says the ped is doing is written to the log.
+    note_at: Instant,
     /// The car this player is sitting in, when one was made for it.
     ride: Option<Entity>,
     /// The model that car was made of, so a different car replaces it.
@@ -2453,6 +2481,7 @@ unsafe fn tick(
             glide: Glide::new(peer.p, peer.h, now),
             walk_at: now,
             walking: false,
+            note_at: now,
             ride: None,
             ride_model: 0,
             to: peer.p,
@@ -2480,6 +2509,7 @@ unsafe fn tick(
                         puppet.glide = Glide::new(peer.p, peer.h, now);
                         puppet.walk_at = now;
                         puppet.walking = false;
+                        puppet.note_at = now;
                         log_line(
                             hook,
                             &format!(
@@ -2589,9 +2619,34 @@ unsafe fn tick(
             puppet.p = goal;
             puppet.h = goal_h;
             unsafe {
-                place(hook, puppet.entity, puppet.p);
+                if speed > GAIT_SPEED {
+                    carry(hook, puppet.entity, puppet.p, puppet.glide.velocity());
+                } else {
+                    place(hook, puppet.entity, puppet.p);
+                }
                 set_heading(hook, puppet.entity, puppet.h);
             }
+        }
+        // What the engine says a walking puppet is doing: its own speed, and
+        // whether the walk task is still running at all.  Two lines a second
+        // while a peer moves is what tells a real gait from a slide.
+        if speed > GAIT_SPEED && now >= puppet.note_at {
+            puppet.note_at = now + Duration::from_secs(2);
+            let [a, b] = puppet.entity.cells();
+            let moving = f32::from_bits(unsafe { cell(hook, id::GET_ENTITY_SPEED, &[a, b]) } as u32);
+            let task =
+                unsafe { cell(hook, id::GET_SCRIPT_TASK_STATUS, &[a, b, id::TASK_WALK_NAME, 0]) };
+            let here = unsafe { coords(hook, puppet.entity) };
+            log_line(
+                hook,
+                &format!(
+                    "gait {}: engine {:.2} m/s, {:.2} m behind, task {}",
+                    peer.name,
+                    moving,
+                    apart(here, goal),
+                    task as u32
+                ),
+            );
         }
     }
 
