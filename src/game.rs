@@ -198,6 +198,10 @@ mod id {
     pub const TASK_GO_STRAIGHT_TO_COORD: u64 = 0xB0E1_9074_2894_A84B;
     pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
     pub const SET_PED_DESIRED_MOVE_BLEND_RATIO: u64 = 0x8E96_ED3A_E167_D537;
+    /// Whether a task is running on a ped (`0`: none, i.e. the engine threw it
+    /// away), asked by the name `joaat("TASK_GO_STRAIGHT_TO_COORD")`.
+    pub const GET_SCRIPT_TASK_STATUS: u64 = 0x79CD_772A_880E_4147;
+    pub const TASK_WALK_NAME: u64 = 0x80A9_E7A7;
     pub const FORCE_PED_AI_AND_ANIMATION_UPDATE: u64 = 0xEDB7_D5E5_DDF7_BC7F;
     pub const TASK_VEHICLE_DRIVE_TO_COORD: u64 = 0x9A62_8858_1D5D_55D0;
     pub const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
@@ -2669,7 +2673,16 @@ unsafe fn tick(
             puppet.note_at = now + Duration::from_secs(2);
             let [a, b] = puppet.entity.cells();
             let moving = f32::from_bits(unsafe { cell(hook, id::GET_ENTITY_SPEED, &[a, b]) } as u32);
-            let line = format!("double {}: engine {moving:.2} m/s", peer.name);
+            let mut line = format!("double {}: engine {moving:.2} m/s", peer.name);
+            if cfg.puppet_task {
+                // The number that separates the two possible causes: a task the
+                // engine accepted and does not act on (`1`..`7`) from a task it
+                // refused outright (`0`), which is what a player-model ped does.
+                let status = unsafe {
+                    cell(hook, id::GET_SCRIPT_TASK_STATUS, &[a, b, id::TASK_WALK_NAME, 0])
+                } as u32;
+                line.push_str(&format!(", task {status}"));
+            }
             log_line(hook, &line);
             if let Ok(mut note) = GAIT_NOTE.lock() {
                 *note = line;
