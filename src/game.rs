@@ -1512,6 +1512,9 @@ pub(crate) fn hud_shown() -> bool {
 /// key).  Set from `players_key` when the mod boots.
 static LIST_KEY: AtomicU32 = AtomicU32::new(0);
 static LAST_NOTE: Mutex<String> = Mutex::new(String::new());
+/// What the engine reports for the doubles, on screen: the number that says
+/// whether a remote player is really walking or only being carried.
+static GAIT_NOTE: Mutex<String> = Mutex::new(String::new());
 static LAST_SPAWN: Mutex<String> = Mutex::new(String::new());
 
 // ---- Making a puppet move itself ------------------------------------------
@@ -1531,14 +1534,15 @@ const WALK_RESYNC: f32 = 8.0;
 const WALK_STEP: f32 = 1.5;
 /// The shortest time between two walk tasks.
 const WALK_COMMAND: Duration = Duration::from_millis(500);
-/// How often a puppet's gait is re-aimed: often enough that the ped never runs
-/// out of task, rarely enough not to restart the walk every frame.
-const GAIT_REFRESH: Duration = Duration::from_millis(700);
-/// How far past the peer the gait aims: the ped must never arrive, or it stands
-/// there with the walk finished and slides again.
-const GAIT_AHEAD: f32 = 25.0;
 /// Below this the peer is standing, and the task is cleared so the ped idles.
 const GAIT_SPEED: f32 = 0.4;
+/// How far a walking double may fall behind the peer before it is put on the
+/// spot: past this the walk cannot close the gap, so the placement does.
+const GAIT_RESYNC: f32 = 2.5;
+/// The shortest time between two walk tasks, and how long a walk the task aims
+/// at: the ped walks towards where the peer will be, so it keeps stepping.
+const GAIT_COMMAND: Duration = Duration::from_millis(250);
+const GAIT_LEAD: f32 = 0.4;
 /// How long a ped may make no progress before it is put where it should be.
 const WALK_STUCK: Duration = Duration::from_millis(1600);
 /// The same, for a car that is no longer on its way.
@@ -2598,38 +2602,64 @@ unsafe fn tick(
         let (goal, goal_h) = puppet.glide.sample(now);
         // A ped moved by coordinates alone slides: this build has no animation
         // task (`TASK_PLAY_ANIM` is not among its natives), so the only gait the
-        // engine plays is the one a walk task asks for.  The task aims far past
-        // the peer -- it never arrives, so it never stands still -- and the
-        // placement below keeps it exactly on the interpolated spot.
+        // engine plays is the one a walk task asks for.  Teleporting the ped
+        // every frame is what kept it on its idle clip: the engine draws the
+        // step it takes itself, and a ped whose position is overwritten ten
+        // times a second never takes one.  So a walking double is walked by its
+        // task alone; the placement is left for a gap the walk cannot close.
         let speed = puppet.glide.speed();
         if speed > GAIT_SPEED {
-            if now >= puppet.walk_at {
-                puppet.walk_at = now + GAIT_REFRESH;
-                if let Some(ahead) = puppet.glide.carrot(GAIT_AHEAD) {
-                    unsafe { task_walk(hook, puppet.entity, ahead, speed) };
-                    puppet.walking = true;
+            let here = unsafe { coords(hook, puppet.entity) };
+            let gap = apart(here, goal);
+            if gap > GAIT_RESYNC {
+                let v = puppet.glide.velocity();
+                unsafe {
+                    carry(hook, puppet.entity, goal, v);
+                    set_heading(hook, puppet.entity, goal_h);
+                    task_walk(hook, puppet.entity, goal, speed);
                 }
+                puppet.walk_at = now + GAIT_COMMAND;
+            } else if now >= puppet.walk_at {
+                let v = puppet.glide.velocity();
+                let along = (v[0] * v[0] + v[1] * v[1]).sqrt();
+                if along > 1.0e-3 {
+                    let lead = GAIT_LEAD * speed + GAIT_LEAD;
+                    let to = [
+                        goal[0] + v[0] / along * lead,
+                        goal[1] + v[1] / along * lead,
+                        goal[2],
+                    ];
+                    unsafe { task_walk(hook, puppet.entity, to, speed * 1.15) };
+                }
+                puppet.walk_at = now + GAIT_COMMAND;
             }
-        } else if puppet.walking && now >= puppet.walk_at {
-            puppet.walking = false;
-            puppet.walk_at = now + GAIT_REFRESH;
-            unsafe { clear_tasks(hook, puppet.entity) };
-        }
-        if apart(puppet.p, goal) > 0.001 || shortest_angle(goal_h - puppet.h).abs() > 0.001 {
+            puppet.walking = true;
+            // The walk carries the ped; only the facing is kept in step here.
             puppet.p = goal;
             puppet.h = goal_h;
-            unsafe {
-                if speed > GAIT_SPEED {
-                    carry(hook, puppet.entity, puppet.p, puppet.glide.velocity());
-                } else {
-                    place(hook, puppet.entity, puppet.p);
-                }
-                set_heading(hook, puppet.entity, puppet.h);
+        } else {
+            if puppet.walking {
+                puppet.walking = false;
+                puppet.walk_at = now + GAIT_COMMAND;
+                unsafe { clear_tasks(hook, puppet.entity) };
             }
+            // The walk left the ped where its own legs did, which is not where
+            // the books say: put it on the spot when that shows, then leave it.
+            let here = unsafe { coords(hook, puppet.entity) };
+            let facing = unsafe { heading(hook, puppet.entity) };
+            if apart(here, goal) > 0.02 || shortest_angle(goal_h - facing).abs() > 0.02 {
+                unsafe {
+                    place(hook, puppet.entity, goal);
+                    set_heading(hook, puppet.entity, goal_h);
+                }
+            }
+            puppet.p = goal;
+            puppet.h = goal_h;
         }
-        // What the engine says a walking puppet is doing: its own speed, and
-        // whether the walk task is still running at all.  Two lines a second
-        // while a peer moves is what tells a real gait from a slide.
+        // What the engine says a walking double is doing: its own speed, how
+        // far behind it is, and whether the walk task is still running at all
+        // (`0`: the engine threw it away).  On screen and in the log, because
+        // this is the number that tells a real gait from a carried shape.
         if speed > GAIT_SPEED && now >= puppet.note_at {
             puppet.note_at = now + Duration::from_secs(2);
             let [a, b] = puppet.entity.cells();
@@ -2637,16 +2667,17 @@ unsafe fn tick(
             let task =
                 unsafe { cell(hook, id::GET_SCRIPT_TASK_STATUS, &[a, b, id::TASK_WALK_NAME, 0]) };
             let here = unsafe { coords(hook, puppet.entity) };
-            log_line(
-                hook,
-                &format!(
-                    "gait {}: engine {:.2} m/s, {:.2} m behind, task {}",
-                    peer.name,
-                    moving,
-                    apart(here, goal),
-                    task as u32
-                ),
+            let line = format!(
+                "gait {}: engine {:.2} m/s, {:.2} m behind, task {}",
+                peer.name,
+                moving,
+                apart(here, goal),
+                task as u32
             );
+            log_line(hook, &line);
+            if let Ok(mut note) = GAIT_NOTE.lock() {
+                *note = line;
+            }
         }
     }
 
@@ -2797,6 +2828,14 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     }
     if !HUD.load(Ordering::Relaxed) {
         return;
+    }
+    // The gait probe, while one is known: one small line under the pill.
+    if let Ok(note) = GAIT_NOTE.lock() {
+        if !note.is_empty() {
+            let line = note.clone();
+            drop(note);
+            unsafe { text(hook, &line, 0.016, 0.056, STATUS_SIZE - 0.004, ink::MUTED, 0) };
+        }
     }
 
     let peers = shared.peers();
