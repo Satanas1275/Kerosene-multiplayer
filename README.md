@@ -289,5 +289,17 @@ target/x86_64-pc-windows-msvc/release/multiprobe.exe --create --seconds 30
   needs to share it.
 - The status line is drawn by ViceHook; while Kerosene's own menu is open both
   are drawn, which is harmless.
-- A play run inside an isolated network namespace cannot reach the nodes; run
-  it on the real network.
+- A play run inside an isolated network namespace cannot reach the nodes; run it
+  on the real network.
+
+## Licence
+
+The mod's own code is under the Creative Commons
+[Attribution-NonCommercial-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+licence (`LICENSE`): play it, change it, pass it on — with credit, without
+selling it, and under the same terms.
+
+What it links against keeps its own terms: ViceHook is MIT, and the natives it
+exposes (`sdk/inc/natives.h`) are CC BY 4.0. The emulator and the game are not
+this repository's, and neither is their licence.
+
