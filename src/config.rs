@@ -5,9 +5,9 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// Run at all: the switch Kerosene's Multiplayer page turns (key `1`,
-    /// then Multiplayer).  Off until the player turns it on: a mod that
-    /// dials out on its own the first time it is installed does not.
+    /// Run at all: the switch the menu on key `1` and Kerosene's Addons page
+    /// turn.  Off until the player turns it on: a mod that dials out on its
+    /// own the first time it is installed does not.
     pub enabled: bool,
     /// Where the node list comes from.
     pub nodes_url: String,
@@ -168,11 +168,12 @@ impl Config {
     pub fn to_text(&self) -> String {
         let c = self;
         format!(
-            "# Kerosene Multi - settings.  Kerosene's Multiplayer tab edits the first\n\
-             # three of them live; the rest are read when the game starts.\n\
+            "# Kerosene Multi - settings.  The menu on key 1 and Kerosene's\n\
+             # Addons page edit the first three of them live; the rest are read\n\
+             # when the game starts.\n\
              \n\
-             # Off until you turn it on: press 1 in game, then Multiplayer.  0:\n\
-             # nothing is sent and no ped is drawn.\n\
+             # Off until you turn it on: press 1 in game, or open\n\
+             # Addons > Kerosene Multi.  0: nothing is sent and no ped is drawn.\n\
              enabled={}\n\
              # Where the node list comes from (no account needed: players without\n\
              # one are placed in the `crack` lobby, which is what this mod uses).\n\

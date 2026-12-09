@@ -1,0 +1,599 @@
+//! Kerosene's Addons page (Kerosene 0.10 and later, addon API 1.1).
+//!
+//! Kerosene draws the page, keeps its rows and hands the keys to its own menu,
+//! so this is the lobby the overlay on key `1` shows, in the menu Kerosene
+//! already draws -- and it survives a Kerosene update, unlike the page that
+//! used to be patched into Kerosene's own source (`src/multi.cpp`, gone in
+//! 0.10).
+//!
+//! Nothing here does the work: every row turns into a [`Command`] on
+//! [`crate::share::Shared`], which the network thread applies (and writes back
+//! to `Multi/settings.ini`), or reads the state the fiber already keeps.  The
+//! callbacks run on Kerosene's UI fiber: they answer at once and never wait.
+//!
+//! Only the layout below is Kerosene's; the header is
+//! `Kerosene/include/kerosene_addon.h` and the field order is that struct's,
+//! so it is spelled out in full (a missing field would shift every call after
+//! it).
+
+#![allow(dead_code)]
+
+use core::ffi::{CStr, c_char, c_void};
+use std::ffi::CString;
+use core::mem::{offset_of, size_of};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::time::Instant;
+
+use crate::share::Command;
+
+/// A page and a row, as Kerosene numbers them.
+type Menu = u32;
+type Item = u32;
+
+const OK: i32 = 0;
+const BAD_ARG: i32 = 2;
+const UNSUPPORTED_ABI: i32 = 5;
+
+/// `KeroseneAddonInfoV1`: who this addon is.
+#[repr(C)]
+pub(crate) struct InfoV1 {
+    size: u32,
+    abi_major: u32,
+    abi_minor: u32,
+    flags: u32,
+    id: [u8; 65],
+    name: [u8; 97],
+    version: [u8; 33],
+}
+
+type TickFn = unsafe extern "C" fn(*mut c_void, f64);
+type ActionFn = unsafe extern "C" fn(*mut c_void);
+type ToggleFn = unsafe extern "C" fn(*mut c_void, i32);
+type TextFn = unsafe extern "C" fn(*mut c_void, *mut c_char, u32);
+type StringFn = unsafe extern "C" fn(*mut c_void, *const c_char);
+
+/// `KeroseneApiV1`: Kerosene's table of calls, in header order up to the last
+/// one this addon uses.  `size` says how much of it the running Kerosene has.
+#[repr(C)]
+pub(crate) struct ApiV1 {
+    size: u32,
+    abi_major: u32,
+    abi_minor: u32,
+    init_reason: u32,
+    kerosene_major: u32,
+    kerosene_minor: u32,
+    kerosene_patch: u32,
+    game_build: u32,
+    kerosene_version: *const c_char,
+    context: *mut c_void,
+
+    register_tick: unsafe extern "C" fn(*mut c_void, TickFn, *mut c_void) -> i32,
+    unregister_addon: unsafe extern "C" fn(*mut c_void) -> i32,
+    post_job: unsafe extern "C" fn(*mut c_void, *const c_char, ActionFn, *mut c_void) -> i32,
+
+    menu_create: unsafe extern "C" fn(*mut c_void, *const c_char) -> Menu,
+    menu_set_visible: unsafe extern "C" fn(*mut c_void, Menu, i32) -> i32,
+    add_action: unsafe extern "C" fn(
+        *mut c_void,
+        Menu,
+        *const c_char,
+        *const c_char,
+        ActionFn,
+        *mut c_void,
+    ) -> Item,
+    add_toggle: unsafe extern "C" fn(
+        *mut c_void,
+        Menu,
+        *const c_char,
+        *const c_char,
+        i32,
+        ToggleFn,
+        *mut c_void,
+    ) -> Item,
+    add_int: unsafe extern "C" fn(
+        *mut c_void,
+        Menu,
+        *const c_char,
+        *const c_char,
+        i32,
+        i32,
+        i32,
+        i32,
+        *const c_char,
+        ToggleFn,
+        *mut c_void,
+    ) -> Item,
+    add_float: unsafe extern "C" fn(
+        *mut c_void,
+        Menu,
+        *const c_char,
+        *const c_char,
+        f32,
+        f32,
+        f32,
+        f32,
+        *const c_char,
+        unsafe extern "C" fn(*mut c_void, f32),
+        *mut c_void,
+    ) -> Item,
+    add_list: unsafe extern "C" fn(
+        *mut c_void,
+        Menu,
+        *const c_char,
+        *const c_char,
+        *const *const c_char,
+        u32,
+        i32,
+        ToggleFn,
+        *mut c_void,
+    ) -> Item,
+    add_link: unsafe extern "C" fn(*mut c_void, Menu, *const c_char, *const c_char, Menu) -> Item,
+    add_info: unsafe extern "C" fn(
+        *mut c_void,
+        Menu,
+        *const c_char,
+        *const c_char,
+        TextFn,
+        *mut c_void,
+    ) -> Item,
+
+    item_set_label: unsafe extern "C" fn(*mut c_void, Item, *const c_char) -> i32,
+    item_set_badge: unsafe extern "C" fn(*mut c_void, Item, i32) -> i32,
+    item_set_toggle: unsafe extern "C" fn(*mut c_void, Item, i32) -> i32,
+    item_set_int: unsafe extern "C" fn(*mut c_void, Item, i32) -> i32,
+    item_set_float: unsafe extern "C" fn(*mut c_void, Item, f32) -> i32,
+    item_set_list: unsafe extern "C" fn(*mut c_void, Item, i32) -> i32,
+    item_remove: unsafe extern "C" fn(*mut c_void, Item) -> i32,
+
+    notify: unsafe extern "C" fn(*mut c_void, *const c_char),
+    log: unsafe extern "C" fn(*mut c_void, i32, *const c_char),
+
+    subscribe: unsafe extern "C" fn(*mut c_void, u32, ActionFn, *mut c_void) -> i32,
+    unsubscribe: unsafe extern "C" fn(*mut c_void, i32) -> i32,
+    menu_clear: unsafe extern "C" fn(*mut c_void, Menu) -> i32,
+    item_set_visible: unsafe extern "C" fn(*mut c_void, Item, i32) -> i32,
+    item_set_description: unsafe extern "C" fn(*mut c_void, Item, *const c_char) -> i32,
+    get_data_dir: unsafe extern "C" fn(*mut c_void, *mut c_char, u32) -> i32,
+    get_state: unsafe extern "C" fn(*mut c_void) -> u32,
+    add_data: unsafe extern "C" fn(*mut c_void, i32, *const c_char, *const c_char, u64) -> i32,
+    add_location: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        f32,
+        f32,
+        f32,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+    ) -> i32,
+    add_header: unsafe extern "C" fn(*mut c_void, Menu, *const c_char) -> Item,
+    add_text_input: unsafe extern "C" fn(
+        *mut c_void,
+        Menu,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        StringFn,
+        *mut c_void,
+    ) -> Item,
+    item_set_text: unsafe extern "C" fn(*mut c_void, Item, *const c_char) -> i32,
+    item_set_saved: unsafe extern "C" fn(*mut c_void, Item, i32) -> i32,
+}
+
+// 8 numbers, then 36 pointers: what `KeroseneApiV1` is on x86-64.
+const _: [(); 8 * 4 + 36 * 8] = [(); size_of::<ApiV1>()];
+
+static API: AtomicPtr<ApiV1> = AtomicPtr::new(core::ptr::null_mut());
+static ON: AtomicI32 = AtomicI32::new(0);
+static HUD_ROW: AtomicI32 = AtomicI32::new(0);
+/// The values seen last, so a change made elsewhere (the overlay on key `1`,
+/// or a hand-edited `settings.ini`) moves the rows here too.
+static SEEN_ON: AtomicI32 = AtomicI32::new(-1);
+static SEEN_HUD: AtomicI32 = AtomicI32::new(-1);
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// The table once Kerosene has called `kerosene_addon_init`.
+fn api() -> Option<&'static ApiV1> {
+    let api = API.load(Ordering::SeqCst);
+    if api.is_null() {
+        None
+    } else {
+        Some(unsafe { &*api })
+    }
+}
+
+/// The context every call takes first.
+fn ctx(api: &ApiV1) -> *mut c_void {
+    api.context
+}
+
+// ---- The rows --------------------------------------------------------------
+
+/// The switch: on or off, exactly the overlay's first row.
+unsafe extern "C" fn on_toggle(_user: *mut c_void, value: i32) {
+    if let Some(shared) = crate::game::shared() {
+        shared.ask(Command::Enabled(value != 0));
+    }
+}
+
+/// The name the other players see: 2-20 of `A-Z a-z 0-9 _ . -`.
+unsafe extern "C" fn on_name(_user: *mut c_void, value: *const c_char) {
+    let name = unsafe { text_of(value) };
+    if !crate::game::valid_name(&name) {
+        unsafe { notify("Name: 2-20 of A-Z a-z 0-9 _ . -") };
+        return;
+    }
+    if let Some(shared) = crate::game::shared() {
+        shared.ask(Command::Name(name));
+    }
+}
+
+/// A private lobby's 6-character code: joining it, as the overlay's "join with
+/// a code" does.
+unsafe extern "C" fn on_code(_user: *mut c_void, value: *const c_char) {
+    let code: String = unsafe { text_of(value) }
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if code.chars().count() != 6 {
+        unsafe { notify("A lobby code is 6 letters or digits") };
+        return;
+    }
+    if let Some(shared) = crate::game::shared() {
+        shared.ask(Command::JoinCode(code));
+    }
+}
+
+unsafe extern "C" fn create_private(_user: *mut c_void) {
+    if let Some(shared) = crate::game::shared() {
+        shared.ask(Command::Create { public: false });
+    }
+}
+
+unsafe extern "C" fn create_public(_user: *mut c_void) {
+    if let Some(shared) = crate::game::shared() {
+        shared.ask(Command::Create { public: true });
+    }
+}
+
+unsafe extern "C" fn leave(_user: *mut c_void) {
+    if let Some(shared) = crate::game::shared() {
+        shared.ask(Command::Leave);
+    }
+}
+
+/// The status line, which the overlay's F8 hides and shows.
+unsafe extern "C" fn on_hud(_user: *mut c_void, value: i32) {
+    if let Some(shared) = crate::game::shared() {
+        crate::game::set_ui(shared, value != 0);
+    }
+}
+
+/// What the mod is doing, on the page's right-hand side.
+unsafe extern "C" fn state_text(_user: *mut c_void, out: *mut c_char, capacity: u32) {
+    let line = state_line();
+    unsafe { put(out, capacity, &line) };
+}
+
+/// Who is in the lobby, next to it.
+unsafe extern "C" fn players_text(_user: *mut c_void, out: *mut c_char, capacity: u32) {
+    let line = players_line();
+    unsafe { put(out, capacity, &line) };
+}
+
+/// Moves the switch and the status-line row when something else changed them
+/// (`settings.ini` edited by hand, the overlay on key `1`).
+unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
+    let started = START.get_or_init(Instant::now);
+    let now = started.elapsed().as_millis() as u64;
+    if now.saturating_sub(LAST_TICK.load(Ordering::Relaxed)) < 250 {
+        return;
+    }
+    LAST_TICK.store(now, Ordering::Relaxed);
+    let Some(api) = api() else { return };
+    let context = ctx(api);
+
+    if let Some(cfg) = crate::game::live_config() {
+        set_row(api, context, &SEEN_ON, &ON, if cfg.enabled { 1 } else { 0 });
+    }
+    let hud = if crate::game::hud_shown() { 1 } else { 0 };
+    set_row(api, context, &SEEN_HUD, &HUD_ROW, hud);
+}
+
+/// Points a toggle at `value` when it changed since the last look.  Our own
+/// click is applied by the network thread and comes back the same, so it only
+/// ever costs a redundant `item_set_toggle`.
+fn set_row(api: &ApiV1, context: *mut c_void, seen: &AtomicI32, row: &AtomicI32, value: i32) {
+    let last = seen.load(Ordering::Relaxed);
+    if last == value {
+        return;
+    }
+    seen.store(value, Ordering::Relaxed);
+    if last < 0 {
+        return; // the first look: the row was created with it
+    }
+    let item = row.load(Ordering::Relaxed);
+    if item > 0 && api.size as usize >= field_end(offset_of!(ApiV1, item_set_toggle)) {
+        unsafe { (api.item_set_toggle)(context, item as u32, value) };
+    }
+}
+
+/// `size` covers the field at `offset` (one pointer).
+const fn field_end(offset: usize) -> usize {
+    offset + size_of::<*const c_void>()
+}
+
+// ---- The exports Kerosene looks for ---------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kerosene_addon_info(out: *mut InfoV1) -> i32 {
+    if out.is_null() {
+        return BAD_ARG;
+    }
+    let info = InfoV1 {
+        size: size_of::<InfoV1>() as u32,
+        abi_major: 1,
+        abi_minor: 1,
+        flags: 0,
+        id: fixed(b"io.github.satanas1275.kerosenemulti"),
+        name: fixed(b"Kerosene Multi"),
+        version: fixed(crate::VERSION.as_bytes()),
+    };
+    unsafe { out.write(info) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
+    if table.is_null() {
+        return BAD_ARG;
+    }
+    let api = unsafe { &*table };
+    if api.abi_major != 1 {
+        return UNSUPPORTED_ABI;
+    }
+    API.store(table as *mut ApiV1, Ordering::SeqCst);
+    let context = ctx(api);
+
+    // The page: the same five things the overlay does, in Kerosene's menu.
+    let page = unsafe { (api.menu_create)(context, c"Multiplayer".as_ptr()) };
+    if page == 0 {
+        return 1;
+    }
+    let cfg = crate::game::live_config().unwrap_or_default();
+
+    unsafe { (api.add_header)(context, page, c"Lobby".as_ptr()) };
+    let on = unsafe {
+        (api.add_toggle)(
+            context,
+            page,
+            c"On".as_ptr(),
+            c"Send your position to the lobby and draw the other players.".as_ptr(),
+            if cfg.enabled { 1 } else { 0 },
+            on_toggle,
+            core::ptr::null_mut(),
+        )
+    };
+    ON.store(on as i32, Ordering::Relaxed);
+    SEEN_ON.store(if cfg.enabled { 1 } else { 0 }, Ordering::Relaxed);
+
+    let _ = unsafe {
+        (api.add_text_input)(
+            context,
+            page,
+            c"Name".as_ptr(),
+            c"The name the other players see.".as_ptr(),
+            c"2-20 of A-Z a-z 0-9 _ . -".as_ptr(),
+            cstring(&cfg.name).as_ptr(),
+            on_name,
+            core::ptr::null_mut(),
+        )
+    };
+
+    let _ = unsafe {
+        (api.add_info)(
+            context,
+            page,
+            c"State".as_ptr(),
+            c"What the mod is doing right now.".as_ptr(),
+            state_text,
+            core::ptr::null_mut(),
+        )
+    };
+    let _ = unsafe {
+        (api.add_info)(
+            context,
+            page,
+            c"Players".as_ptr(),
+            c"Who the lobby has, right now.".as_ptr(),
+            players_text,
+            core::ptr::null_mut(),
+        )
+    };
+
+    let _ = unsafe { (api.add_header)(context, page, c"Lobby actions".as_ptr()) };
+    let _ = unsafe {
+        (api.add_action)(
+            context,
+            page,
+            c"Create a private lobby".as_ptr(),
+            c"A 6-character code is made for your friends.".as_ptr(),
+            create_private,
+            core::ptr::null_mut(),
+        )
+    };
+    let _ = unsafe {
+        (api.add_action)(
+            context,
+            page,
+            c"Create a public lobby".as_ptr(),
+            c"Listed for everyone, no code.".as_ptr(),
+            create_public,
+            core::ptr::null_mut(),
+        )
+    };
+    let _ = unsafe {
+        (api.add_text_input)(
+            context,
+            page,
+            c"Join with a code".as_ptr(),
+            c"Enter the code of a private lobby.".as_ptr(),
+            c"6 letters or digits".as_ptr(),
+            c"".as_ptr(),
+            on_code,
+            core::ptr::null_mut(),
+        )
+    };
+    let _ = unsafe {
+        (api.add_action)(
+            context,
+            page,
+            c"Leave".as_ptr(),
+            c"Leave the lobby and stay out until switched on again.".as_ptr(),
+            leave,
+            core::ptr::null_mut(),
+        )
+    };
+
+    let _ = unsafe { (api.add_header)(context, page, c"Display".as_ptr()) };
+    let hud = unsafe {
+        (api.add_toggle)(
+            context,
+            page,
+            c"Status line".as_ptr(),
+            c"The line at the top of the screen (F8).".as_ptr(),
+            i32::from(crate::game::hud_shown()),
+            on_hud,
+            core::ptr::null_mut(),
+        )
+    };
+    HUD_ROW.store(hud as i32, Ordering::Relaxed);
+    SEEN_HUD.store(if crate::game::hud_shown() { 1 } else { 0 }, Ordering::Relaxed);
+
+    let _ = unsafe { (api.register_tick)(context, on_tick, core::ptr::null_mut()) };
+    OK
+}
+
+// ---- Wording and small conversions ---------------------------------------
+
+/// What the mod is doing, in one short line.
+fn state_line() -> String {
+    let Some(shared) = crate::game::shared() else {
+        return "starting...".into();
+    };
+    let status = shared.status();
+    if !status.enabled {
+        return "off".into();
+    }
+    if !status.error.is_empty() {
+        return clip(&format!("error: {}", status.error), 72);
+    }
+    if !status.connected {
+        return "connecting...".into();
+    }
+    let place = if !status.code.is_empty() {
+        format!("lobby {}", status.code)
+    } else if !status.room.is_empty() {
+        format!("public lobby {}", status.room)
+    } else {
+        "in a lobby".into()
+    };
+    let role = if status.role == "host" { "host" } else { "client" };
+    format!("{place} as {role} - {} player(s), {} ms", shared.peers().len().max(1), status.ping_ms)
+}
+
+/// Who is in the lobby: the other players, then this one.
+fn players_line() -> String {
+    let Some(shared) = crate::game::shared() else {
+        return "-".into();
+    };
+    let peers = shared.peers();
+    if peers.is_empty() {
+        return "-".into();
+    }
+    let names: Vec<&str> = peers.iter().map(|(_, p)| p.name.as_str()).collect();
+    clip(&names.join(", "), 72)
+}
+
+fn clip(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(chars.saturating_sub(2)).collect();
+    format!("{head}..")
+}
+
+/// Writes UTF-8, NUL-terminated, at most `capacity` bytes (Kerosene's limit).
+unsafe fn put(out: *mut c_char, capacity: u32, line: &str) {
+    if out.is_null() || capacity == 0 {
+        return;
+    }
+    let bytes = line.as_bytes();
+    let n = bytes.len().min(capacity as usize - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, n);
+        *out.add(n) = 0;
+    }
+}
+
+/// A corner message, as the overlay's notes are shown.
+unsafe fn notify(line: &str) {
+    let Some(api) = api() else { return };
+    let line = line.replace('\0', "");
+    if let Ok(text) = CString::new(line) {
+        unsafe { (api.notify)(ctx(api), text.as_ptr()) };
+    }
+}
+
+/// Reads a string Kerosene passes in.
+unsafe fn text_of(value: *const c_char) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
+}
+
+/// A NUL-terminated copy for a call, kept alive for the length of the call.
+fn cstring(value: &str) -> CString {
+    CString::new(value.replace('\0', "")).unwrap_or_default()
+}
+
+/// A fixed-size, NUL-terminated C string, cut to what the field holds.
+const fn fixed<const N: usize>(text: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < text.len() && i + 1 < N {
+        out[i] = text[i];
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_api_layout_stops_where_the_header_does() {
+        assert_eq!(size_of::<InfoV1>(), 212);
+        assert_eq!(size_of::<ApiV1>(), 320);
+        assert_eq!(offset_of!(ApiV1, item_set_text) as usize, 304);
+    }
+
+    #[test]
+    fn a_long_text_is_cut_and_terminated() {
+        let mut buffer = [0x7fu8; 8];
+        unsafe { put(buffer.as_mut_ptr() as *mut c_char, 8, "abcdefghij") };
+        assert_eq!(&buffer[..7], b"abcdefg");
+        assert_eq!(buffer[7], 0);
+    }
+
+    #[test]
+    fn a_fixed_string_is_terminated_and_cut() {
+        let text: [u8; 5] = fixed(b"abcdefgh");
+        assert_eq!(&text, b"abcd\0");
+    }
+}

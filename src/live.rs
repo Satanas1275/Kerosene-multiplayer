@@ -1,11 +1,13 @@
-//! The two files the mod shares with Kerosene's Multiplayer tab.
+//! `Multi/settings.ini` and `Multi/status.ini`, next to the `.asi`.
 //!
-//! `Multi/settings.ini` is Kerosene Multi's own: the tab edits it while the game
-//! runs, so it is re-read here rather than trusted once at startup, and a change
-//! bumps [`Live::version`] so a live session can drop and redial with it.
+//! The settings are the mod's own: the menu on key `1` and Kerosene's Addons
+//! page change them while the game runs, and the file can be edited by hand, so
+//! it is re-read here rather than trusted once at startup, and a change bumps
+//! [`Live::version`] so a live session can drop and redial with it.
 //!
-//! `Multi/status.ini` goes the other way: what the mod is doing, rewritten once a
-//! second for the tab to show (state, node, code, players, ping, last event).
+//! The status file goes the other way: what the mod is doing, rewritten once a
+//! second for anything outside the game to read (state, node, code, players,
+//! ping, last event).
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -88,7 +90,7 @@ impl Live {
         let _ = std::fs::write(&self.settings, text);
     }
 
-    /// Writes what the mod is doing, for Kerosene's Multiplayer tab.
+    /// Writes what the mod is doing, for anything outside the game to read.
     pub fn publish(&self, status: &Status, peers: usize) {
         if self.status.as_os_str().is_empty() {
             return;

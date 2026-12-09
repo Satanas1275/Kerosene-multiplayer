@@ -28,6 +28,8 @@ pub mod share;
 pub mod ws;
 
 #[cfg(windows)]
+mod addon;
+#[cfg(windows)]
 mod game;
 
 /// The version the nodes see in `hello`.

@@ -61,9 +61,13 @@ Any key name works (`tab`, `shift`, `f7`, `p`, `0x12`).
 
 ## The menu (key `1`)
 
-Key `1` opens the mod's own page, from anywhere in the game. Kerosene's
-Multiplayer tab is still there and still works; this page is the one that does
-the whole job, and both can be open without interfering.
+Key `1` opens the mod's own page, from anywhere in the game. It is the one that
+does the whole job (the public lobby list included).
+
+On Kerosene 0.10 and later, the mod is also an **addon**: the same switch, name,
+code and actions are on **Addons > Kerosene Multi > Multiplayer**, drawn by
+Kerosene's own menu. Both pages can be open without interfering, and a change
+made in one shows up in the other.
 
 | Entry | What it does |
 |---|---|
@@ -235,7 +239,8 @@ that path is unavailable, so a build where it works needs none of it.
 | [`src/proto.rs`](src/proto.rs) | the envelopes and our packet (`{"t":"s","n":…,"p":[…],"h":…,"hp":…,"a":…,"r":"host","w":{"tm":[21,40],"wt":…,"wl":3}}`) |
 | [`src/entities.rs`](src/entities.rs) | the host's peds and vehicles on the wire, and matching them to the puppets a client draws |
 | [`src/share.rs`](src/share.rs) | what the net thread and the script fiber exchange |
-| [`src/live.rs`](src/live.rs) | the two files Kerosene's Multiplayer page shares with the mod |
+| [`src/addon.rs`](src/addon.rs) | Kerosene's addon page (API 1.1): its rows turn into the same `Command`s |
+| [`src/live.rs`](src/live.rs) | `Multi/settings.ini` and `Multi/status.ini`, re-read and rewritten while the game runs |
 | [`src/game.rs`](src/game.rs) | ViceHook's exports (resolved with `GetProcAddress`), the fiber, the puppets, the HUD |
 | [`src/bin/multiprobe.rs`](src/bin/multiprobe.rs) | the network half without the game |
 
@@ -258,8 +263,8 @@ cargo run --bin synccheck -- --join ABC234
 ```
 
 `test-lobby.sh` is the one-game test without a command to remember: it builds
-`multiprobe` and leaves a lobby up for a day, printing the code to type in
-Kerosene's Multiplayer page.  A `bot` ped then circles your player once you are
+`multiprobe` and leaves a lobby up for a day, printing the code to type in the
+mod's menu (key `1`) or in Addons > Kerosene Multi.  A `bot` ped then circles your player once you are
 in, and the script prints every packet it receives.
 
 `multiprobe` is the real network code with a fake ped turning in place; it

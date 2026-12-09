@@ -1456,12 +1456,30 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
 static HUD: AtomicBool = AtomicBool::new(true);
 
+/// The shared state, once `boot` has made it: the addon page reads it.
+pub(crate) fn shared() -> Option<&'static Arc<Shared>> {
+    SHARED.get()
+}
+
+/// The settings as the mod has them now; `None` before the file was read.
+pub(crate) fn live_config() -> Option<Config> {
+    LIVE.get()
+        .map(|live| live.config())
+        .or_else(|| CONFIG.get().cloned())
+}
+
+/// Whether the status line is on; the addon page's switch mirrors it.
+pub(crate) fn hud_shown() -> bool {
+    HUD.load(Ordering::Relaxed)
+}
+
 // ---- The menu --------------------------------------------------------------
 //
 // Key `1` opens the mod's own page: the switch, the name, creating a private or
 // a public lobby, joining either kind, and hiding the status line.  Kerosene's
-// Multiplayer tab stays what it was; this one just does more, and both can be
-// open at once without interfering (they only share the settings file).
+// Addons page ([`crate::addon`]) offers the same switch, name, code and actions
+// on Kerosene 0.10 and later; both read and write this state, so they can be
+// open at once without disagreeing.
 //
 // While the page is up it keeps the keyboard from the game (ViceHook's
 // blockGameInput), so the arrows do not walk the character and Enter does not
@@ -3170,7 +3188,7 @@ fn global_note(menu: &mut Menu, note: &str) {
 }
 
 /// Names the service accepts: 2 to 20 of `A-Z a-z 0-9 _ . -`.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let len = name.chars().count();
     (2..=20).contains(&len)
         && name
@@ -3179,7 +3197,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// The status line on or off, and remembered in the settings file.
-fn set_ui(shared: &Shared, shown: bool) {
+pub(crate) fn set_ui(shared: &Shared, shown: bool) {
     HUD.store(shown, Ordering::Relaxed);
     if let Some(live) = LIVE.get() {
         let mut cfg = live.config();
