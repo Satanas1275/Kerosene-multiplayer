@@ -5,6 +5,7 @@
 //! multiprobe --create --seconds 30
 //! multiprobe --join ABC123 --seconds 30
 //! multiprobe --join ABC123 --bot     # a virtual player walking round you
+//! multiprobe --create --bot --drive  # a fake host that is in a car
 //! ```
 //!
 //! `--bot` is the one that spares a second game: it joins the lobby the game
@@ -19,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use kerosene_multi::config::Config;
 use kerosene_multi::live::Live;
+use kerosene_multi::model;
 use kerosene_multi::net;
+use kerosene_multi::proto::Ride;
 use kerosene_multi::share::{Local, Shared};
 
 /// Where the virtual player walks: a slow circle round `centre`, always facing
@@ -43,6 +46,7 @@ fn main() {
     let mut code: Option<String> = None;
     let mut name = String::new();
     let mut bot = false;
+    let mut drive = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -58,6 +62,9 @@ fn main() {
                 code = Some(cfg.lobby_code.clone());
             }
             "--bot" | "--dummy" => bot = true,
+            // Report a car around the ped, so the sync check sees a player in
+            // one without a game driving anything.
+            "--drive" | "--car" => drive = true,
             "--name" => name = value(),
             "--seconds" => seconds = value().parse().unwrap_or(seconds),
             "--nodes" => cfg.nodes_url = value(),
@@ -74,6 +81,9 @@ fn main() {
         name = "bot".into();
     }
     cfg.name = name;
+    // The mod ships off and waits for its switch; a probe asked for on the
+    // command line is that switch.
+    cfg.enabled = true;
 
     println!(
         "probe: starting game={} nodes={} lobby_code={} sync_hz={} bot={}",
@@ -83,6 +93,9 @@ fn main() {
         cfg.sync_hz,
         if bot { 1 } else { 0 }
     );
+    if drive {
+        println!("probe: in a car ({})", model::hex(model::key("banshee")));
+    }
     if bot {
         println!("probe: bot mode: walking around the game's player; ctrl-c to stop");
     }
@@ -105,7 +118,20 @@ fn main() {
                 t % std::f32::consts::TAU,
             )),
         };
-        fiber.set_local(pose.map(|(p, h)| Local { p, h, hp: 200, alive: true, at: Instant::now() }));
+        let vehicle = pose.filter(|_| drive).map(|(p, h)| Ride {
+            m: model::key("banshee"),
+            // Four metres ahead of the ped, pointing the way it faces.
+            p: [p[0] + 4.0 * h.sin(), p[1] + 4.0 * h.cos(), p[2]],
+            h,
+        });
+        fiber.set_local(pose.map(|(p, h)| Local {
+            p,
+            h,
+            hp: 200,
+            alive: true,
+            at: Instant::now(),
+            vehicle,
+        }));
         std::thread::sleep(Duration::from_millis(50));
     });
 

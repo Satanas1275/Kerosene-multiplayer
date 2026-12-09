@@ -9,6 +9,7 @@
 #   ./install.sh --remove   take Multi.asi and Multi\ out again
 #   ./install.sh --run      install, then start the game (with the emulator)
 #   ./install.sh --bot CODE a virtual player joining lobby CODE (one game only)
+#   ./install.sh --check CODE  audit what the lobby's host sends (pass/fail)
 #
 #   --prefix DIR  the Wine prefix, when $WINEPREFIX is not set
 #
@@ -21,7 +22,7 @@ self=$(readlink -f "$0")
 root=$(dirname "$self")
 
 usage() {
-  echo "usage: install.sh [--prefix DIR] [--no-build|--run|--list|--remove|--bot CODE]"
+  echo "usage: install.sh [--prefix DIR] [--no-build|--run|--list|--remove|--bot CODE|--check CODE]"
 }
 
 prefix=${WINEPREFIX:-}
@@ -30,7 +31,7 @@ code=
 while [ $# -gt 0 ]; do
   case $1 in
     --prefix) prefix=${2:-}; shift 2 || { usage; exit 1; } ;;
-    --bot) code=${2:-}; action=--bot; shift 2 || { usage; exit 1; } ;;
+    --bot|--check) code=${2:-}; action=$1; shift 2 || { usage; exit 1; } ;;
     --no-build|--run|--list|--remove) action=$1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 1 ;;
@@ -65,13 +66,24 @@ case $action in
     # The virtual player: it joins the lobby the game made and walks a ped
     # around your character, so one game is enough to see a remote player.
     if [ -z "$code" ]; then
-      echo "which lobby? the 6-character code the game shows in the corner"
+      echo "which lobby? the 6-character code the game shows at the top of the screen"
       usage
       exit 1
     fi
     echo "virtual player joining $code: a ped walks around you (ctrl-c stops it)"
     exec cargo run -q --manifest-path "$root/Cargo.toml" \
       --bin multiprobe -- --join "$code" --bot --seconds 86400
+    ;;
+  --check)
+    # The audit: joins the lobby as a player and says what the host's packets
+    # hold and what they do not.  No game involved on this side.
+    if [ -z "$code" ]; then
+      echo "which lobby? the 6-character code the game shows at the top of the screen"
+      usage
+      exit 1
+    fi
+    exec cargo run -q --manifest-path "$root/Cargo.toml" \
+      --bin synccheck -- --join "$code"
     ;;
   --list)
     echo "mods folder: $mods"
@@ -160,10 +172,15 @@ Start the game (the emulator's ./run.sh play).
     (enabled=0); that page's switch turns it on, and it also takes the lobby
     code and your name while you play.
   - The first player leaves lobby_code= empty: the mod creates a private
-    lobby and shows its 6-character code in the corner and in ViceHook.log.
+    lobby and shows its 6-character code at the top of the screen and in
+    ViceHook.log.
   - The others put that code in Multi/settings.ini (or on that page) and start
     the game.
-  - F8 hides and shows the status line; ViceHook.log tells the rest.
+  - The status line sits at the top centre; hold players_key (alt by default)
+    to list who is in the lobby.  F8 hides it; ViceHook.log tells the rest.
   - Alone for now? ./install.sh --bot <code> joins as a virtual player and
     walks a ped around your character, so one game is enough to try it.
+  - ./install.sh --check <code> joins the same way and audits what your host
+    sends: packet rate, clock and weather, peds and cars.  It prints a report
+    and exits 1 if something does not hold.
 EOF

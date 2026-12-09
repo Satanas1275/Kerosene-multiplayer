@@ -127,6 +127,7 @@ impl Node {
 //   a  alive
 //   r  the player's role: "host" on the one whose lobby it is, else "client"
 //   w  the host's world (clock, weather, wanted level): the host's packets only
+//   v  the car the sender is sitting in, when it is in one
 
 /// The parts of the world one player owns and the others copy.  The host reads
 /// them from its own game and sends them; every client applies them, so the
@@ -150,6 +151,22 @@ impl World {
     }
 }
 
+/// The car a player is sitting in, as they last saw it: which car, where it is
+/// and which way it points.  A player who takes a car is that car on the other
+/// side's screen, not a pedestrian running after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ride {
+    /// The game's model key of the vehicle (`GET_ENTITY_MODEL`).
+    #[serde(default)]
+    pub m: u64,
+    /// The vehicle's own origin, on the ground.
+    #[serde(default)]
+    pub p: [f32; 3],
+    /// Which way it points, in radians.
+    #[serde(default)]
+    pub h: f32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
     pub t: String,
@@ -167,6 +184,9 @@ pub struct State {
     pub r: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub w: Option<World>,
+    /// The car this player is in, when it is in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<Ride>,
 }
 
 impl State {
@@ -184,6 +204,17 @@ impl State {
     pub fn with_world(mut self, world: World) -> State {
         self.w = Some(world);
         self
+    }
+
+    /// Attaches the car this player is sitting in, when it is in one.
+    pub fn with_ride(mut self, ride: Ride) -> State {
+        self.v = Some(ride);
+        self
+    }
+
+    /// The car this player is sitting in, if any.
+    pub fn ride(&self) -> Option<Ride> {
+        self.v
     }
 
     /// The world this packet carries, if it carries one.  A world of nothing
@@ -259,6 +290,17 @@ mod tests {
         assert_eq!(nodes.nodes.len(), 1);
         assert!(nodes.nodes[0].accepts("gta-vi"));
         assert!(nodes.nodes[0].takes_anonymous());
+    }
+
+    #[test]
+    fn a_packet_carries_the_car_the_player_is_in() {
+        let car = Ride { m: 0x1234, p: [1.0, 2.0, 3.0], h: 0.5 };
+        let s = State::alive("a", [1.0, 2.0, 3.0], 0.5, 200, true).with_ride(car);
+        let back: State = serde_json::from_value(s.value()).unwrap();
+        assert_eq!(back.ride(), Some(car));
+        // On foot there is no car, and nothing is spent saying so.
+        let foot = State::alive("a", [0.0; 3], 0.0, 200, true);
+        assert!(!foot.value().as_object().unwrap().contains_key("v"));
     }
 
     #[test]

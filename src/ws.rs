@@ -18,6 +18,10 @@ const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE: usize = 16 << 10;
 /// A relay payload is at most 64 KiB; anything much larger is not for us.
 const MAX_FRAME: usize = 1 << 20;
+/// How long one read may block.  `next` polls at this granularity, so this is
+/// also the longest the relay loop can be held back by a quiet socket -- and a
+/// loop held back sends fewer packets than its settings ask for.
+const POLL: Duration = Duration::from_millis(5);
 
 pub enum Event {
     Text(String),
@@ -65,6 +69,9 @@ impl Ws {
                 let head = String::from_utf8_lossy(&buf[..end]).into_owned();
                 let rest = buf.split_off(end + 4);
                 check_handshake(&head, &key)?;
+                // Poll from here on: the handshake needed a patient read, a
+                // running relay does not.
+                stream.set_read_timeout(POLL).map_err(|e| e.to_string())?;
                 return Ok(Ws { stream, buf: rest, fragments: Vec::new(), fragment_opcode: 0, closed: false });
             }
             match stream.read(&mut chunk) {

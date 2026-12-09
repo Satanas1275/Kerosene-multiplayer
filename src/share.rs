@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::entities::Seen;
-use crate::proto::World;
+use crate::proto::{Ride, World};
 
 /// How long the host's neighbourhood stays usable without a new packet.
 const REMOTES_ALIVE: Duration = Duration::from_secs(2);
@@ -20,6 +20,8 @@ pub struct Local {
     pub hp: i32,
     pub alive: bool,
     pub at: Instant,
+    /// The car this player is sitting in, when it is in one.
+    pub vehicle: Option<Ride>,
 }
 
 /// Another player, as their packets describe them.
@@ -31,6 +33,8 @@ pub struct Peer {
     pub hp: i32,
     pub alive: bool,
     pub seen: Instant,
+    /// The car this peer is sitting in, when the packet said it was in one.
+    pub vehicle: Option<Ride>,
 }
 
 /// What the HUD says, and what `multiprobe` prints.
@@ -199,7 +203,15 @@ mod tests {
     use super::*;
 
     fn peer(name: &str) -> Peer {
-        Peer { name: name.into(), p: [0.0; 3], h: 0.0, hp: 100, alive: true, seen: Instant::now() }
+        Peer {
+            name: name.into(),
+            p: [0.0; 3],
+            h: 0.0,
+            hp: 100,
+            alive: true,
+            seen: Instant::now(),
+            vehicle: None,
+        }
     }
 
     #[test]
@@ -250,7 +262,14 @@ mod tests {
     fn the_local_state_is_the_last_one_written() {
         let s = Shared::new();
         assert!(s.local().is_none());
-        s.set_local(Some(Local { p: [1.0, 2.0, 3.0], h: 1.0, hp: 200, alive: true, at: Instant::now() }));
+        s.set_local(Some(Local {
+            p: [1.0, 2.0, 3.0],
+            h: 1.0,
+            hp: 200,
+            alive: true,
+            at: Instant::now(),
+            vehicle: None,
+        }));
         assert_eq!(s.local().unwrap().p, [1.0, 2.0, 3.0]);
         s.set_local(None);
         assert!(s.local().is_none());

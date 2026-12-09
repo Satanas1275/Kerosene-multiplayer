@@ -252,6 +252,12 @@ fn relay(
             if let Some(local) = shared.local() {
                 let mut packet =
                     State::alive(me, local.p, local.h, local.hp, local.alive).owned_by(role);
+                // A player in a car sends the car, not just where he is in it:
+                // the other side then draws a car instead of a pedestrian
+                // chasing one at walking speed.
+                if let Some(ride) = local.vehicle {
+                    packet = packet.with_ride(ride);
+                }
                 // The host's game owns the clock, the weather and the police;
                 // the other clients copy them (see `game::follow`).
                 if role == HOST
@@ -414,6 +420,7 @@ fn handle(
                     hp: state.hp,
                     alive: state.a,
                     seen: Instant::now(),
+                    vehicle: state.v,
                 },
             );
             Ok(false)

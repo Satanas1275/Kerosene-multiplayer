@@ -24,7 +24,7 @@ traffic or the story, which each game simulates from its own save.
 2. In game, press **1**: the Multiplayer page opens. The mod ships **off**
    (`enabled=0`), so nothing is dialed out until that switch is on.
 3. The first player leaves `lobby_code=` empty and switches the mod on: it
-   creates a **private lobby** and shows its 6-character code (corner of the
+   creates a **private lobby** and shows its 6-character code (top of the
    screen, and `ViceHook.log`).
 4. The others set `lobby_code=ABC234` (the page takes it while playing) and
    start.
@@ -51,8 +51,11 @@ network namespace with no interface — nothing it loads can dial out — so a m
 that does fails on every address, IPv4 included. Set `VICTORY_NET=1` in the
 emulator's `run.conf` (or run `VICTORY_NET=1 ./run.sh play` once).
 
-`F8` shows and hides the status line: the node, the lobby code, the ping and
-who is there.
+`F8` shows and hides the status line. It sits at the top centre and says what
+matters at a glance: the lobby code, how many players are in it, whether you are
+the host or a client, and the node. **Hold `players_key`** — `alt` by default —
+to list who is there; let go and the list goes away again. Any key name works
+(`tab`, `shift`, `f7`, `p`, `0x12`).
 
 ## Giving it to someone else
 
@@ -94,6 +97,7 @@ the page is inside `Kerosene.asi`, it needs a Kerosene built from source.
 | Position, heading | 10 times a second (`sync_hz`), eased between packets |
 | Health, alive/dead | each packet |
 | Remote player | a ped of `ped_model` (the protagonist by default), invincible, walking where its packets say |
+| A player in a car | the car crosses over with them: model, position and heading in the packet, rebuilt and driven on the other side |
 | Clock, weather, wanted level | read in the host's game, in every packet, applied by the clients |
 | Host / client | the player who created the lobby owns the world; the status line says which one it is |
 | Pedestrians and vehicles near the host | its own nearby list, 24 nearest within `ent_radius`, `ent_hz` times a second, rebuilt as puppets |
@@ -154,6 +158,25 @@ natives are per-frame, so the client's city comes back by itself the moment the
 host goes quiet, and a player alone in a lobby keeps their own world. Set it to
 1 to keep both cities, at the price of seeing the host's cars and peds twice.
 
+## Your own car
+
+When the local ped is sitting in a vehicle (`IS_PED_IN_ANY_VEHICLE` /
+`GET_VEHICLE_PED_IS_USING`), the packet says which car it is and where that car
+is: `v` carries the game's model key, the position and the heading. The other
+side makes that model, seats your puppet in the driver's seat with
+`SET_PED_INTO_VEHICLE`, and eases the car onto the packets — aimed at where the
+car is going (last packet plus the speed the last two packets imply), not where
+it was, so four packets a second do not read as four jumps. Getting out deletes
+the car and puts the ped back on its own feet. The pragmatic part: the wheels do
+not spin and the engine is not the one you hear, because the car is placed
+rather than physically driven — but it is in the right place, on both screens.
+
+This is also why a stolen car used to look like a teleporting pedestrian: only
+the ped crossed over, it was tasked to walk after a car doing 30 m/s it could
+never catch, and the fallback put it back on the packet every couple of packets.
+The host's own car is left out of the nearby list for the same reason: it is
+already crossing over as a car, not as one more vehicle of the street.
+
 What is still each player's own: weapons and damage, what a replicated ped or
 driver decides on its own (the walk and the drive are ours, not their AI), and
 the missions, the jobs and the story progress, which are the save's. A guest
@@ -199,9 +222,11 @@ cargo test                        # protocol, framing, hashing, settings
 cargo run --bin multiprobe -- --create --seconds 30
 cargo run --bin multiprobe -- --join ABC234 --seconds 30
 cargo run --bin multiprobe -- --join ABC234 --bot
+cargo run --bin synccheck -- --join ABC234
 
 ./test-lobby.sh                   # a lobby of its own: it prints the code
 ./test-lobby.sh ABC234            # or joins the game's lobby as a bot
+./install.sh --check ABC234       # what the host's packets hold, and what not
 ```
 
 `test-lobby.sh` is the one-game test without a command to remember: it builds
@@ -229,6 +254,26 @@ which is the same as `cargo run --bin multiprobe -- --join ABC234 --bot` with a
 day-long deadline. The node sees an ordinary player called `bot`, the mod spawns
 it like any other, and the terminal shows every packet it receives — the first
 place to look when no ped appears.
+
+**`synccheck` is the check that answers "is the sync right?"**, not "is anything
+coming?". It joins the lobby as an ordinary player, watches for the window it is
+given, and prints a report on what the host sends: whether exactly one player
+calls itself host, how often its packets come and how long the worst gap is,
+whether its position is a position, whether the clock, the weather and the
+wanted level ride in every packet and stay sane, how many pedestrians and cars
+it replicates and how often, whether any of them is outside `ent_radius` or
+listed twice in one packet. Green lines are what holds, `warn` is something to
+look at, `FAIL` is a bug; it exits 1 if there is one, so it can be run in a loop
+or pasted into a report.
+
+```sh
+./install.sh --check ABC234
+cargo run --bin synccheck -- --join ABC234 --seconds 120
+```
+
+It sends its own ped, too, standing in a slow circle three metres round the
+host — so the host's game draws a player while the audit runs, which covers the
+other direction: if that ped appears, both halves of the relay work.
 
 The same probe as the Windows binary the mod ships as:
 

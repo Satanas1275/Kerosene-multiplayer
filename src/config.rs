@@ -29,6 +29,9 @@ pub struct Config {
     pub ped_model: String,
     /// Draw the status line and the player list.
     pub hud: bool,
+    /// The key held down to show the player list (a key name, see
+    /// [`key_code`]).  Empty or `none`: no key.
+    pub players_key: String,
     /// Replicate the host's pedestrians and vehicles: the host reads what is
     /// around it and the clients spawn puppets for it.
     pub entities: bool,
@@ -63,6 +66,7 @@ impl Default for Config {
             sync_hz: 10,
             ped_model: "player_story000_00".into(),
             hud: true,
+            players_key: "alt".into(),
             entities: true,
             ent_radius: 80.0,
             ent_hz: 4,
@@ -105,6 +109,9 @@ impl Config {
                 }
                 "ped_model" if !value.is_empty() => cfg.ped_model = value.into(),
                 "hud" => cfg.hud = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no"),
+                "players_key" | "list_key" | "scoreboard_key" => {
+                    cfg.players_key = value.to_ascii_lowercase()
+                }
                 "entities" | "sync_entities" => {
                     cfg.entities = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
                 }
@@ -166,8 +173,12 @@ impl Config {
              # The default is the protagonist, so a remote player looks like Jason\n\
              # or Lucia; any name from Kerosene's ped list works too.\n\
              ped_model={}\n\
-             # The status line and player list in the corner (F8 hides/shows it).\n\
+             # The status line at the top of the screen (F8 hides/shows it).\n\
              hud={}\n\
+             # The key held down to show the player list: alt, tab, shift,\n\
+             # ctrl, f1-f12, a letter, a digit, or 0x.. for any other virtual\n\
+             # key.  Let go and it goes away.  0: no key.\n\
+             players_key={}\n\
              # Replicate the host's pedestrians and vehicles: the host reads what\n\
              # is around it and the clients spawn puppets for them.  0: only the\n\
              # players and the world state cross over.\n\
@@ -192,6 +203,7 @@ impl Config {
             c.sync_hz,
             c.ped_model,
             if c.hud { 1 } else { 0 },
+            c.players_key,
             if c.entities { 1 } else { 0 },
             c.ent_radius,
             c.ent_hz,
@@ -200,6 +212,62 @@ impl Config {
             if c.drivers { 1 } else { 0 },
         )
     }
+}
+
+/// The virtual-key code of a key name, for the keys a setting may name:
+/// `alt`, `tab`, `shift`, `ctrl`, `f1`..`f24`, the arrows, a single letter or
+/// digit, or `0x..` for any other key.  `0` means no key at all.
+pub fn key_code(name: &str) -> u32 {
+    let name = name.trim().to_ascii_lowercase();
+    let named = match name.as_str() {
+        "alt" | "menu" => 0x12,
+        "shift" => 0x10,
+        "ctrl" | "control" => 0x11,
+        "tab" => 0x09,
+        "space" => 0x20,
+        "enter" | "return" => 0x0D,
+        "backspace" => 0x08,
+        "esc" | "escape" => 0x1B,
+        "capslock" | "caps" => 0x14,
+        "insert" | "ins" => 0x2D,
+        "delete" | "del" => 0x2E,
+        "home" => 0x24,
+        "end" => 0x23,
+        "pageup" | "pgup" => 0x21,
+        "pagedown" | "pgdn" => 0x22,
+        "up" => 0x26,
+        "down" => 0x28,
+        "left" => 0x25,
+        "right" => 0x27,
+        "pause" => 0x13,
+        "numlock" => 0x90,
+        _ => 0,
+    };
+    if named != 0 {
+        return named;
+    }
+    let mut chars = name.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_ascii_alphabetic() {
+            return c.to_ascii_uppercase() as u32;
+        }
+        if c.is_ascii_digit() && c != '0' {
+            return c as u32;
+        }
+    }
+    if let Some(function) = name.strip_prefix('f')
+        && let Ok(n) = function.parse::<u32>()
+        && (1..=24).contains(&n)
+    {
+        return 0x70 + n - 1;
+    }
+    if let Some(hex) = name.strip_prefix("0x")
+        && let Ok(code) = u32::from_str_radix(hex, 16)
+        && (1..=0xFF).contains(&code)
+    {
+        return code;
+    }
+    0
 }
 
 #[cfg(test)]
@@ -261,6 +329,23 @@ mod tests {
         assert!(!c.peds_walk);
         assert!(!c.drivers);
         assert!(Config::parse("walk=1\ndriver=1\n").peds_walk);
+    }
+
+    #[test]
+    fn a_key_name_becomes_a_virtual_key() {
+        assert_eq!(key_code("alt"), 0x12);
+        assert_eq!(key_code(" ALT "), 0x12);
+        assert_eq!(key_code("menu"), 0x12);
+        assert_eq!(key_code("tab"), 0x09);
+        assert_eq!(key_code("f8"), 0x77);
+        assert_eq!(key_code("f12"), 0x7B);
+        assert_eq!(key_code("p"), 0x50);
+        assert_eq!(key_code("7"), 0x37);
+        assert_eq!(key_code("0x4B"), 0x4B);
+        assert_eq!(key_code("nonesuch"), 0);
+        assert_eq!(key_code(""), 0);
+        assert_eq!(Config::default().players_key, "alt");
+        assert_eq!(Config::parse("players_key=TAB\n").players_key, "tab");
     }
 
     #[test]

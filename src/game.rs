@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,8 @@ use crate::entities;
 use crate::live::Live;
 use crate::model;
 use crate::net;
-use crate::proto::World;
-use crate::share::{Local, Shared};
+use crate::proto::{Ride, World};
+use crate::share::{Local, Shared, Status};
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -47,6 +47,11 @@ unsafe extern "system" {
     fn GetProcAddress(module: Module, name: *const u8) -> *mut c_void;
     fn GetModuleFileNameW(module: Module, out: *mut u16, size: u32) -> u32;
     fn VirtualQuery(address: *const c_void, out: *mut MemoryBasicInformation, size: usize) -> usize;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(key: i32) -> i16;
 }
 
 // ---- ViceHook's exports ----------------------------------------------------
@@ -190,6 +195,8 @@ mod id {
     pub const SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
     pub const SET_VEHICLE_ENGINE_ON: u64 = 0x3465_D187_49B3_05EB;
     pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
+    /// The vehicle a ped is sitting in (`0` when it is on foot).
+    pub const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
     pub const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
     pub const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
     // The world one player owns: the clock, the sky and the police.
@@ -337,6 +344,26 @@ unsafe fn sit_in(hook: &Hook, ped: Entity, car: Entity, seat: i32) {
     unsafe { call(hook, id::SET_PED_INTO_VEHICLE, &[a, b, v, w, seat as u64]) };
 }
 
+/// The car `ped` is sitting in, if it is sitting in one.
+unsafe fn vehicle_in(hook: &Hook, ped: Entity) -> Option<Entity> {
+    if !unsafe { riding(hook, ped) } {
+        return None;
+    }
+    let [a, b] = ped.cells();
+    let car = unsafe { entity_of(hook, id::GET_VEHICLE_PED_IS_USING, &[a, b, 0]) };
+    (car.valid() && car != ped).then_some(car)
+}
+
+/// The car this player is sitting in, as it goes on the wire.
+unsafe fn ride_of(hook: &Hook, ped: Entity) -> Option<Ride> {
+    let car = unsafe { vehicle_in(hook, ped) }?;
+    let m = unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) };
+    if m == 0 {
+        return None;
+    }
+    Some(Ride { m, p: unsafe { coords(hook, car) }, h: unsafe { heading(hook, car) } })
+}
+
 /// Turns a replicated car's engine over, so it idles, revs and sounds like the
 /// car it is instead of a parked shape.
 unsafe fn start_engine(hook: &Hook, car: Entity) {
@@ -472,10 +499,12 @@ unsafe fn seen_of(hook: &Hook, e: Entity) -> entities::Seen {
 }
 
 /// The peds and vehicles around `ped`, nearest first, within `cfg.ent_radius`.
-/// Other players' peds are left out: they are drawn as their own puppets.
-unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config) -> Vec<entities::Seen> {
+/// Other players' peds are left out: they are drawn as their own puppets, and
+/// so is the car the local player is in -- it is not the world's to hand out.
+unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config, skip: &[Entity]) -> Vec<entities::Seen> {
     let mut out: Vec<entities::Seen> = Vec::new();
     let here = unsafe { coords(hook, ped) };
+    let own = unsafe { vehicle_in(hook, ped) };
     let radius = cfg.ent_radius.clamp(20.0, 300.0);
     for (native, third) in [
         (id::GET_PED_NEARBY_PEDS, Some((-1i64) as u64)),
@@ -485,7 +514,12 @@ unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config) -> Vec<entities::Seen> 
             if out.len() >= MAX_REMOTE {
                 return out;
             }
-            if e == ped || !unsafe { exists(hook, e) } {
+            if e == ped || Some(e) == own || !unsafe { exists(hook, e) } {
+                continue;
+            }
+            // What this mod made for the other players is not this world's:
+            // sending a puppet back would draw a second copy of it over there.
+            if skip.contains(&e) {
                 continue;
             }
             let a_ped = unsafe { cell(hook, id::IS_ENTITY_A_PED, &e.cells()) } & 0xFF != 0;
@@ -936,6 +970,10 @@ static HOOK: OnceLock<Hook> = OnceLock::new();
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static HUD: AtomicBool = AtomicBool::new(true);
+
+/// The key held down to show the player list, as a virtual-key code (`0`: no
+/// key).  Set from `players_key` when the mod boots.
+static LIST_KEY: AtomicU32 = AtomicU32::new(0);
 static LAST_NOTE: Mutex<String> = Mutex::new(String::new());
 static LAST_SPAWN: Mutex<String> = Mutex::new(String::new());
 
@@ -1109,6 +1147,91 @@ unsafe fn drive_to(hook: &Hook, remote: &mut Remote, dt: f32, now: Instant) {
     }
 }
 
+/// How hard a peer's car is pulled onto the packets' position each second, and
+/// how far ahead of the last packet the car is aimed.
+const RIDE_EASE: f32 = 10.0;
+const RIDE_LOOK: f32 = 0.5;
+
+/// A peer in a car: makes the car once, sits the puppet in it, and drives the
+/// car to where the packets say -- aimed at where it is going, not where it
+/// was, so four packets a second do not read as four jumps.
+unsafe fn ride_along(
+    hook: &Hook,
+    stream: &mut Stream,
+    spawner: &mut create::Spawner,
+    puppet: &mut Puppet,
+    ride: Ride,
+    dt: f32,
+    now: Instant,
+) {
+    if puppet.ride_model != 0 && puppet.ride_model != ride.m {
+        // Another car: the old one is not this player's any more.
+        if let Some(car) = puppet.ride.take() {
+            unsafe { delete(hook, car) };
+        }
+    }
+    puppet.ride_model = ride.m;
+    // The game forgets what it streams out: a car that is gone is made again.
+    if let Some(car) = puppet.ride
+        && !unsafe { exists(hook, car) }
+    {
+        puppet.ride = None;
+    }
+    if puppet.ride.is_none() {
+        if !unsafe { stream.ready(hook, ride.m, now) } {
+            return;
+        }
+        match spawner.vehicle(hook, ride.m, ride.p, ride.h) {
+            Ok(car) => {
+                unsafe {
+                    show_ped(hook, car);
+                    give_body(hook, car);
+                    start_engine(hook, car);
+                    sit_in(hook, puppet.entity, car, DRIVER_SEAT);
+                }
+                puppet.ride = Some(car);
+                puppet.p = ride.p;
+                puppet.h = ride.h;
+                puppet.to = ride.p;
+                puppet.to_h = ride.h;
+                puppet.seen_at = now;
+                puppet.vel = [0.0; 3];
+                log_line(hook, &format!("peer's car 0x{:016X}", ride.m));
+            }
+            Err(why) => spawn_note(hook, &format!("peer's car 0x{:016X}: {why}", ride.m)),
+        }
+        return;
+    }
+    let Some(car) = puppet.ride else { return };
+    if ride.p != puppet.to || ride.h != puppet.to_h {
+        // A new packet: where it went, over how long, is how fast it goes.
+        let took = now.duration_since(puppet.seen_at).as_secs_f32().max(1.0e-3);
+        for i in 0..3 {
+            puppet.vel[i] = ((ride.p[i] - puppet.to[i]) / took).clamp(-60.0, 60.0);
+        }
+        puppet.to = ride.p;
+        puppet.to_h = ride.h;
+        puppet.seen_at = now;
+    }
+    let ahead = now.duration_since(puppet.seen_at).as_secs_f32().min(RIDE_LOOK);
+    let k = (dt * RIDE_EASE).min(1.0);
+    for i in 0..3 {
+        let goal = puppet.to[i] + puppet.vel[i] * ahead;
+        puppet.p[i] += (goal - puppet.p[i]) * k;
+    }
+    puppet.h = (puppet.h + shortest_angle(puppet.to_h - puppet.h) * k)
+        .rem_euclid(std::f32::consts::TAU);
+    unsafe {
+        place(hook, car, puppet.p);
+        set_heading(hook, car, puppet.h);
+        // A crash can throw the driver out; put it back, or the car drives on
+        // with nobody in it.
+        if !riding(hook, puppet.entity) {
+            sit_in(hook, puppet.entity, car, DRIVER_SEAT);
+        }
+    }
+}
+
 /// A remote player drawn in this world.
 struct Puppet {
     entity: Entity,
@@ -1117,6 +1240,16 @@ struct Puppet {
     retry: Instant,
     /// What the puppet was last told to walk towards.
     walk: Walk,
+    /// The car this player is sitting in, when one was made for it.
+    ride: Option<Entity>,
+    /// The model that car was made of, so a different car replaces it.
+    ride_model: u64,
+    /// Where the last packet put the car, which way, and when it arrived: the
+    /// gap between two packets is what says how fast it is going.
+    to: [f32; 3],
+    to_h: f32,
+    seen_at: Instant,
+    vel: [f32; 3],
 }
 
 /// A puppet drawn for one of the host's own peds or vehicles: what it looked
@@ -1206,7 +1339,7 @@ impl Neighbourhood {
     }
 
     /// The host's half: what is around us, for the clients.
-    unsafe fn publish(&mut self, hook: &Hook, shared: &Shared, ped: Entity, cfg: &Config, now: Instant) {
+    unsafe fn publish(&mut self, hook: &Hook, shared: &Shared, ped: Entity, cfg: &Config, now: Instant, skip: &[Entity]) {
         if !cfg.entities || now < self.next_read {
             return;
         }
@@ -1215,7 +1348,7 @@ impl Neighbourhood {
             shared.set_local_remotes(None);
             return;
         }
-        shared.set_local_remotes(Some(unsafe { nearby(hook, ped, cfg) }));
+        shared.set_local_remotes(Some(unsafe { nearby(hook, ped, cfg, skip) }));
     }
 
     /// The client's half: the host's peds and vehicles, spawned and moved.
@@ -1478,6 +1611,7 @@ unsafe fn boot(module: Module) {
     let hook = HOOK.get().expect("set above");
     let cfg = load_config(module);
     HUD.store(cfg.hud, Ordering::Relaxed);
+    LIST_KEY.store(crate::config::key_code(&cfg.players_key), Ordering::Relaxed);
     let _ = CONFIG.set(cfg.clone());
 
     log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
@@ -1527,6 +1661,15 @@ fn log_line(hook: &Hook, line: &str) {
             unsafe { log(text.as_ptr() as *const u8) };
         }
     }
+}
+
+/// Whether the player list's key is down right now.  Asked of the system once
+/// a frame rather than through ViceHook's keyboard handler: the list has to go
+/// away the moment the key is let go, and a release is exactly what a handler
+/// that only reports key-downs never tells us.
+fn list_held() -> bool {
+    let key = LIST_KEY.load(Ordering::Relaxed);
+    key != 0 && (unsafe { GetAsyncKeyState(key as i32) } as u16) & 0x8000 != 0
 }
 
 /// F8 shows and hides the status line.
@@ -1595,7 +1738,10 @@ unsafe fn tick(
         let h = unsafe { heading(hook, ped) };
         let hp = unsafe { health(hook, ped) };
         let dead = unsafe { dead_or_dying(hook, ped) };
-        shared.set_local(Some(Local { p, h, hp, alive: !dead && hp > 0, at: now }));
+        // A player in a car owns that car too: it crosses over with him, and
+        // the other side drives it instead of watching a ped chase it.
+        let vehicle = unsafe { ride_of(hook, ped) };
+        shared.set_local(Some(Local { p, h, hp, alive: !dead && hp > 0, at: now, vehicle }));
         // What this game has: the host sends it, the clients copy it.
         shared.set_local_world(Some(unsafe { world_of(hook, ped) }));
     } else {
@@ -1603,9 +1749,14 @@ unsafe fn tick(
         shared.set_local_world(None);
     }
     unsafe { follow(hook, shared, ped, applied, now) };
+    // The puppets this mod drew are ours, not the world's to read back.
+    let made: Vec<Entity> = puppets
+        .values()
+        .flat_map(|puppet| [puppet.entity, puppet.ride.unwrap_or_default()])
+        .collect();
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
-    unsafe { neighbourhood.publish(hook, shared, ped, cfg, now) };
+    unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
@@ -1621,6 +1772,12 @@ unsafe fn tick(
             h: peer.h,
             retry: now,
             walk: Walk::new(peer.p, now),
+            ride: None,
+            ride_model: 0,
+            to: peer.p,
+            to_h: peer.h,
+            seen_at: now,
+            vel: [0.0; 3],
         });
         if !puppet.entity.valid() {
             if ready && now >= puppet.retry {
@@ -1659,10 +1816,29 @@ unsafe fn tick(
             continue;
         }
         if !unsafe { exists(hook, puppet.entity) } {
+            if let Some(car) = puppet.ride.take() {
+                unsafe { delete(hook, car) };
+            }
             puppet.entity = Entity::default();
             continue;
         }
-                if cfg.peds_walk {
+        if let Some(ride) = peer.vehicle {
+            // This player is in a car: the car is what moves and the puppet
+            // rides in it, so the other side sees a car drive up rather than
+            // a pedestrian running after one.
+            unsafe {
+                ride_along(hook, &mut neighbourhood.stream, spawner, puppet, ride, dt, now)
+            };
+            continue;
+        }
+        if let Some(car) = puppet.ride.take() {
+            // Out of the car: it is not ours any more, and the ped is back on
+            // its own feet wherever the packet says.
+            unsafe { delete(hook, car) };
+            puppet.ride_model = 0;
+            puppet.walk = Walk::new(peer.p, now);
+        }
+        if cfg.peds_walk {
             // A remote player walks too: tasking the puppet is what gives it a
             // gait instead of a shape sliding across the pavement.
             let speed = (apart(puppet.p, peer.p) / dt.max(1.0e-3)).clamp(1.0, 14.0);
@@ -1698,7 +1874,12 @@ unsafe fn tick(
         if peers.iter().any(|(peer_uid, _)| peer_uid == uid) {
             return true;
         }
-        unsafe { delete(hook, puppet.entity) };
+        unsafe {
+            delete(hook, puppet.entity);
+            if let Some(car) = puppet.ride {
+                delete(hook, car);
+            }
+        }
         false
     });
 
@@ -1829,46 +2010,108 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
         return;
     }
 
-    let mut lines: Vec<String> = Vec::new();
-    if !status.enabled {
-        lines.push("Multi: off (press 1)".into());
-    } else if status.connected {
-        let code = if status.code.is_empty() { String::new() } else { format!("  {}", status.code) };
-        let role = if status.role.is_empty() { String::new() } else { format!("  {}", status.role) };
-        lines.push(format!("Multi{code}{role}  {} ms", status.ping_ms));
-        let peers = shared.peers();
-        let mut names: Vec<String> = peers.iter().map(|(_, p)| p.name.clone()).collect();
-        names.truncate(6);
-        if names.is_empty() {
-            lines.push(format!("alone on {}", status.node));
-        } else {
-            lines.push(format!("you + {}: {}", names.len(), names.join(", ")));
+    let peers = shared.peers();
+    let max = CONFIG.get().map(|c| c.max_players).unwrap_or(0);
+    let players = peers.len() + 1;
+
+    // The status is one line at the top centre: the code, how many are in the
+    // lobby, whose it is, and the node they are on.
+    let line = status_line(&status, players, max);
+    let width = text_width(&line, STATUS_SIZE) + 0.024;
+    let left = ((1.0 - width) * 0.5).max(0.0);
+    unsafe {
+        if let Some(rect) = hook.draw_rect {
+            rect(left, 0.008, width, STATUS_HEIGHT, 0x0000_00A0);
         }
-    } else if status.error.is_empty() {
-        lines.push("Multi: connecting...".into());
-    } else {
-        lines.push(format!("Multi: {}", status.error));
+        draw_text(hook, &line, left + 0.012, 0.011, STATUS_SIZE);
     }
-    if lines.is_empty() {
+
+    if !list_held() {
         return;
     }
 
-    let size = 0.019;
+    // Held down: who is in the lobby, right under the status, and gone the
+    // moment the key is let go.
+    let mut lines: Vec<String> = Vec::with_capacity(players + 1);
+    lines.push(if status.connected { "players" } else { "not in a lobby" }.into());
+    lines.push("you".into());
+    lines.extend(peers.iter().map(|(_, peer)| peer.name.clone()));
     let width = lines
         .iter()
-        .map(|line| line.chars().count() as f32 * size * 0.5)
+        .map(|line| text_width(line, LIST_SIZE))
         .fold(0.0f32, f32::max)
-        + 0.02;
-    let height = lines.len() as f32 * size * 1.35 + 0.014;
-    if let Some(rect) = hook.draw_rect {
-        unsafe { rect(0.008, 0.008, width.max(0.18), height, 0x0000_00A0) };
-    }
-    for (i, line) in lines.iter().enumerate() {
-        if let Ok(text) = CString::new(line.replace('\0', "")) {
-            unsafe {
-                (hook.draw_text)(text.as_ptr() as *const u8, 0.014, 0.012 + i as f32 * size * 1.35, size, 0xFFFF_FFFF, 0);
-            }
+        + 0.024;
+    let left = ((1.0 - width) * 0.5).max(0.0);
+    let top = 0.008 + STATUS_HEIGHT + 0.004;
+    let height = lines.len() as f32 * LIST_LINE + 0.012;
+    unsafe {
+        if let Some(rect) = hook.draw_rect {
+            rect(left, top, width, height, 0x0000_00A0);
         }
+        for (i, line) in lines.iter().enumerate() {
+            draw_text(hook, line, left + 0.012, top + 0.006 + i as f32 * LIST_LINE, LIST_SIZE);
+        }
+    }
+}
+
+/// The status line's font size, and the height of the box around it.
+const STATUS_SIZE: f32 = 0.018;
+const STATUS_HEIGHT: f32 = 0.034;
+/// The player list's font size and line height.
+const LIST_SIZE: f32 = 0.017;
+const LIST_LINE: f32 = 0.025;
+
+/// What the top line says: `Multi  ABC234  ·  3/8  ·  host  ·  on node`.
+fn status_line(status: &Status, players: usize, max: u32) -> String {
+    if !status.enabled {
+        return "Multi  off  (press 1)".into();
+    }
+    if !status.connected {
+        return if status.error.is_empty() {
+            "Multi  connecting...".into()
+        } else {
+            format!("Multi  {}", status.error)
+        };
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !status.code.is_empty() {
+        parts.push(status.code.clone());
+    }
+    if max == 0 {
+        parts.push(format!("{players}"));
+    } else {
+        parts.push(format!("{players}/{max}"));
+    }
+    if !status.role.is_empty() {
+        parts.push(status.role.clone());
+    }
+    if !status.node.is_empty() {
+        parts.push(format!("on {}", short_node(&status.node)));
+    }
+    // Plain ASCII: the hook hands this to the game's own font, and every byte
+    // outside it comes out as a box.
+    format!("Multi  {}", parts.join("  |  "))
+}
+
+/// A node id cut down to what fits on the line.
+fn short_node(node: &str) -> String {
+    const KEEP: usize = 18;
+    if node.chars().count() <= KEEP {
+        return node.to_string();
+    }
+    let head: String = node.chars().take(KEEP - 2).collect();
+    format!("{head}..")
+}
+
+/// The width `drawText` will use for `text`: an estimate, because the hook
+/// draws with the game's own font and tells us nothing back.
+fn text_width(text: &str, size: f32) -> f32 {
+    text.chars().count() as f32 * size * 0.5
+}
+
+unsafe fn draw_text(hook: &Hook, text: &str, x: f32, y: f32, size: f32) {
+    if let Ok(text) = CString::new(text.replace('\0', "")) {
+        unsafe { (hook.draw_text)(text.as_ptr() as *const u8, x, y, size, 0xFFFF_FFFF, 0) };
     }
 }
 
