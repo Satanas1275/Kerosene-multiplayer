@@ -3,7 +3,9 @@
 //!
 //! ```text
 //! multiprobe --create --seconds 30
+//! multiprobe --create --public       # a listed lobby, no code
 //! multiprobe --join ABC123 --seconds 30
+//! multiprobe --room public::... --seconds 30   # a lobby from the list
 //! multiprobe --join ABC123 --bot     # a virtual player walking round you
 //! multiprobe --create --bot --drive  # a fake host that is in a car
 //! ```
@@ -56,10 +58,18 @@ fn main() {
         };
         match arg {
             "--create" => code = None,
+            "--public" => cfg.lobby_public = true,
             "--join" => {
                 let c = value();
                 cfg.lobby_code = c.to_ascii_uppercase();
                 code = Some(cfg.lobby_code.clone());
+            }
+            // A listed lobby, by the id the list shows (its node, if you know
+            // it, is `--node`).
+            "--room" => {
+                let room = value();
+                cfg.lobby_room = room.clone();
+                code = Some(room);
             }
             "--bot" | "--dummy" => bot = true,
             // Report a car around the ped, so the sync check sees a player in
@@ -89,7 +99,15 @@ fn main() {
         "probe: starting game={} nodes={} lobby_code={} sync_hz={} bot={}",
         cfg.game_id,
         cfg.nodes_url,
-        if code.is_some() { cfg.lobby_code.as_str() } else { "(create)" },
+        if !cfg.lobby_room.is_empty() {
+            cfg.lobby_room.as_str()
+        } else if code.is_some() {
+            cfg.lobby_code.as_str()
+        } else if cfg.lobby_public {
+            "(create, public)"
+        } else {
+            "(create)"
+        },
         cfg.sync_hz,
         if bot { 1 } else { 0 }
     );
@@ -149,10 +167,11 @@ fn main() {
         let status = shared.status();
         let peers = shared.peers();
         let line = format!(
-            "probe: connected={} node={} code={} ping={} peers={} players={}",
+            "probe: connected={} node={} code={} room={} ping={} peers={} players={}",
             status.connected,
             status.node,
             if status.code.is_empty() { "-" } else { status.code.as_str() },
+            if status.room.is_empty() { "-" } else { status.room.as_str() },
             status.ping_ms,
             peers.len(),
             status.players.join(",")
@@ -173,9 +192,10 @@ fn main() {
 
     let status = shared.status();
     println!(
-        "probe: done connected={} code={} peers={} seen_peer={}",
+        "probe: done connected={} code={} room={} peers={} seen_peer={}",
         status.connected,
         status.code,
+        status.room,
         shared.peers().len(),
         seen_peer
     );

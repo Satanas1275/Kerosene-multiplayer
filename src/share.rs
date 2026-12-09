@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::entities::Seen;
@@ -44,8 +45,14 @@ pub struct Status {
     pub enabled: bool,
     pub connected: bool,
     pub node: String,
+    /// The node's id, which a public lobby is rejoined by.
+    pub node_id: String,
     pub code: String,
+    /// A public lobby's id (`public::…`); empty for a private one.
+    pub room: String,
     pub lobby: String,
+    /// The name this player is in the lobby under.
+    pub name: String,
     pub players: Vec<String>,
     pub ping_ms: u32,
     /// `"host"` on the player whose lobby it is, `"client"` on the others.
@@ -54,6 +61,39 @@ pub struct Status {
     pub since: Option<Instant>,
     /// Last line worth logging, so the fiber logs a change once.
     pub note: String,
+}
+
+/// A public lobby the service lists, as the menu shows it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Room {
+    pub id: String,
+    pub node: String,
+    pub class: String,
+    pub status: String,
+    pub players: u32,
+    pub max: u32,
+    pub full: bool,
+    pub region: String,
+}
+
+/// What the menu (key `1`) asks the net thread to do.  The thread owns the
+/// socket; the fiber only ever queues these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Switch the mod on or off (`enabled` in the file too).
+    Enabled(bool),
+    /// Play under another name: the session drops and rejoins its lobby.
+    Name(String),
+    /// Leave whatever we are in and create a lobby of our own.
+    Create { public: bool },
+    /// Leave whatever we are in and join a private lobby by its code.
+    JoinCode(String),
+    /// Leave whatever we are in and join a listed lobby by its id.
+    JoinRoom { id: String, node: String },
+    /// Leave, and stay out until told otherwise.
+    Leave,
+    /// Fetch the public lobby list again.
+    Refresh,
 }
 
 pub struct Shared {
@@ -71,6 +111,23 @@ pub struct Shared {
     remotes: Mutex<Option<(Vec<Seen>, Instant)>>,
     peers: Mutex<HashMap<String, Peer>>,
     status: Mutex<Status>,
+    /// Queued menu actions, taken by the net thread.
+    commands: Mutex<Vec<Command>>,
+    /// Bumped when the session must drop and dial again (a rename, a new
+    /// lobby); the relay loop compares it with the one it started with.
+    epoch: AtomicU64,
+    /// The public lobby list the net thread last fetched.
+    rooms: Mutex<Rooms>,
+    /// Until when the menu wants the list kept fresh.
+    ask: Mutex<Option<Instant>>,
+}
+
+/// The public lobby list, and what went wrong fetching it.
+#[derive(Debug, Clone, Default)]
+pub struct Rooms {
+    pub list: Vec<Room>,
+    pub error: String,
+    pub at: Option<Instant>,
 }
 
 impl Default for Shared {
@@ -89,7 +146,59 @@ impl Shared {
             remotes: Mutex::new(None),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
+            commands: Mutex::new(Vec::new()),
+            epoch: AtomicU64::new(0),
+            rooms: Mutex::new(Rooms::default()),
+            ask: Mutex::new(None),
         }
+    }
+
+    /// Queues one menu action for the net thread.
+    pub fn ask(&self, command: Command) {
+        if let Ok(mut queue) = self.commands.lock() {
+            // One refresh is enough, however many times the menu asks.
+            if command == Command::Refresh && queue.iter().any(|c| *c == Command::Refresh) {
+                return;
+            }
+            queue.push(command);
+        }
+    }
+
+    /// Everything the menu asked since the last call, oldest first.
+    pub fn take_commands(&self) -> Vec<Command> {
+        self.commands.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    /// Makes the running session drop and dial again.
+    pub fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// The list is wanted for the next few seconds: the menu is open on it.
+    pub fn ask_lobbies(&self) {
+        if let Ok(mut until) = self.ask.lock() {
+            *until = Some(Instant::now() + Duration::from_secs(10));
+        }
+    }
+
+    pub fn lobbies_asked(&self) -> bool {
+        self.ask.lock().ok().and_then(|u| *u).is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn set_rooms(&self, list: Vec<Room>, error: String) {
+        if let Ok(mut rooms) = self.rooms.lock() {
+            rooms.list = list;
+            rooms.error = error;
+            rooms.at = Some(Instant::now());
+        }
+    }
+
+    pub fn rooms(&self) -> Rooms {
+        self.rooms.lock().map(|r| r.clone()).unwrap_or_default()
     }
 
     pub fn set_local(&self, local: Option<Local>) {
@@ -256,6 +365,46 @@ mod tests {
         assert_eq!(s.local_remotes().unwrap()[0].m, 2);
         s.clear_remotes();
         assert!(s.remotes().is_none());
+    }
+
+    #[test]
+    fn menu_actions_are_queued_once_and_taken_once() {
+        let s = Shared::new();
+        assert!(s.take_commands().is_empty());
+        s.ask(Command::Refresh);
+        s.ask(Command::Refresh);
+        s.ask(Command::Create { public: true });
+        s.ask(Command::JoinCode("ABC234".into()));
+        assert_eq!(
+            s.take_commands(),
+            vec![Command::Refresh, Command::Create { public: true }, Command::JoinCode("ABC234".into())]
+        );
+        assert!(s.take_commands().is_empty());
+    }
+
+    #[test]
+    fn an_epoch_change_is_what_drops_a_session() {
+        let s = Shared::new();
+        let before = s.epoch();
+        s.bump_epoch();
+        assert_ne!(s.epoch(), before);
+    }
+
+    #[test]
+    fn the_menu_asks_for_the_list_and_gets_it() {
+        let s = Shared::new();
+        assert!(!s.lobbies_asked());
+        s.ask_lobbies();
+        assert!(s.lobbies_asked());
+        s.set_rooms(
+            vec![Room { id: "public::1".into(), players: 2, ..Room::default() }],
+            String::new(),
+        );
+        let rooms = s.rooms();
+        assert_eq!(rooms.list.len(), 1);
+        assert_eq!(rooms.list[0].players, 2);
+        assert!(rooms.error.is_empty());
+        assert!(rooms.at.is_some());
     }
 
     #[test]

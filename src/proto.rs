@@ -116,6 +116,54 @@ impl Node {
     }
 }
 
+// ---- the lobby list -------------------------------------------------------
+
+/// `GET <MAIN>/v1/online/lobbies?game_id=…`, which MAIN answers, not a node.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LobbiesResponse {
+    pub success: bool,
+    #[serde(default)]
+    pub data: Option<Lobbies>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Lobbies {
+    #[serde(default)]
+    pub generated_at: u64,
+    #[serde(default)]
+    pub ttl: u32,
+    #[serde(default)]
+    pub lobbies: Vec<Lobby>,
+}
+
+/// One public lobby, as the list gives it: private lobbies never appear here.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Lobby {
+    /// The lobby on **its** node; opaque, and what `join { room_id }` takes.
+    pub lobby_id: String,
+    /// The node that hosts it, and the one to dial.
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub game_id: String,
+    /// `official`, `modded`, `community`, `crack` or `cheater`.
+    #[serde(default)]
+    pub class: String,
+    /// `waiting`, `in_game`, `full` or `maintenance`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub players: u32,
+    #[serde(default)]
+    pub max_players: u32,
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub version: u32,
+}
+
 // ---- our relay payload ----------------------------------------------------
 //
 // Small keys on purpose: this is the one thing we send ten times a second.
@@ -301,6 +349,25 @@ mod tests {
         // On foot there is no car, and nothing is spent saying so.
         let foot = State::alive("a", [0.0; 3], 0.0, 200, true);
         assert!(!foot.value().as_object().unwrap().contains_key("v"));
+    }
+
+    #[test]
+    fn the_public_lobby_list_parses() {
+        let text = r#"{"success":true,"data":{"game_id":"america","node_id":null,
+            "generated_at":1796813323,"ttl":30,"lobbies":[
+            {"lobby_id":"public::1bb4","node_id":"rs-eu-fr-one","game_id":"america","class":"crack",
+             "status":"waiting","players":1,"max_players":8,"full":false,"region":"eu-fr","version":1}]}}"#;
+        let parsed: LobbiesResponse = serde_json::from_str(text).unwrap();
+        let list = parsed.data.unwrap().lobbies;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].lobby_id, "public::1bb4");
+        assert_eq!(list[0].node_id, "rs-eu-fr-one");
+        assert_eq!((list[0].players, list[0].max_players), (1, 8));
+        assert!(!list[0].full);
+        // An empty list is a list, not an error.
+        let parsed: LobbiesResponse =
+            serde_json::from_str(r#"{"success":true,"data":{"lobbies":[]}}"#).unwrap();
+        assert!(parsed.data.unwrap().lobbies.is_empty());
     }
 
     #[test]

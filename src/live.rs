@@ -70,6 +70,24 @@ impl Live {
         true
     }
 
+    /// Writes the settings back: the menu's own edits (the switch, a name)
+    /// and anything else it changed.  This copy is kept in step and the version
+    /// is left alone, so our own write is not mistaken for someone else's and
+    /// does not drop the session by itself.
+    pub fn save(&self, cfg: &Config) {
+        if let Ok(mut slot) = self.cfg.lock() {
+            *slot = cfg.clone();
+        }
+        if self.settings.as_os_str().is_empty() {
+            return;
+        }
+        let text = cfg.to_text();
+        if let Ok(mut last) = self.text.lock() {
+            *last = text.clone();
+        }
+        let _ = std::fs::write(&self.settings, text);
+    }
+
     /// Writes what the mod is doing, for Kerosene's Multiplayer tab.
     pub fn publish(&self, status: &Status, peers: usize) {
         if self.status.as_os_str().is_empty() {
@@ -139,6 +157,26 @@ mod tests {
         assert!(live.reload());
         assert!(!live.config().enabled);
         assert_ne!(live.version(), version);
+    }
+
+    #[test]
+    fn saving_is_not_someone_else_editing_the_file() {
+        let dir = temp("save");
+        let settings = dir.join("settings.ini");
+        std::fs::write(&settings, "enabled=0\n").unwrap();
+        let live = Live::new(settings.clone(), dir.join("status.ini"), Config::default());
+        assert!(live.reload());
+        let version = live.version();
+
+        let cfg = Config { enabled: true, name: "satanas".into(), ..live.config() };
+        live.save(&cfg);
+        assert!(!live.reload()); // our own write is already known
+        assert_eq!(live.version(), version);
+        assert_eq!(live.config().name, "satanas");
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("\nname=satanas\n"));
+        assert!(text.contains("\nenabled=1\n"));
+        assert_eq!(Config::parse(&text), cfg);
     }
 
     #[test]

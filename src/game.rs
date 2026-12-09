@@ -19,7 +19,7 @@ use crate::live::Live;
 use crate::model;
 use crate::net;
 use crate::proto::{Ride, World};
-use crate::share::{Local, Shared, Status};
+use crate::share::{Command, Local, Shared, Status};
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -70,6 +70,7 @@ type FnLog = unsafe extern "system" fn(*const u8);
 type FnSpawnPed = unsafe extern "system" fn(u64, Vec3, f32, *mut Entity) -> i32;
 type FnKeyboard = unsafe extern "system" fn(u32, u16, u8, i32, i32, i32, i32);
 type FnKeyboardRegister = unsafe extern "system" fn(FnKeyboard);
+type FnBlockGameInput = unsafe extern "system" fn(u32);
 
 struct Hook {
     script_register: FnScriptRegister,
@@ -84,6 +85,7 @@ struct Hook {
     notify: Option<FnNotify>,
     log: Option<FnLog>,
     keyboard_register: Option<FnKeyboardRegister>,
+    block_game_input: Option<FnBlockGameInput>,
 }
 
 impl Hook {
@@ -117,6 +119,7 @@ impl Hook {
             notify: unsafe { symbol(module, "showNotification") },
             log: unsafe { symbol(module, "logLine") },
             keyboard_register: unsafe { symbol(module, "keyboardHandlerRegister") },
+            block_game_input: unsafe { symbol(module, "blockGameInput") },
         })
     }
 }
@@ -969,7 +972,72 @@ unsafe fn rd32(p: u64) -> u32 {
 static HOOK: OnceLock<Hook> = OnceLock::new();
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static CONFIG: OnceLock<Config> = OnceLock::new();
+static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
 static HUD: AtomicBool = AtomicBool::new(true);
+
+// ---- The menu --------------------------------------------------------------
+//
+// Key `1` opens the mod's own page: the switch, the name, creating a private or
+// a public lobby, joining either kind, and hiding the status line.  Kerosene's
+// Multiplayer tab stays what it was; this one just does more, and both can be
+// open at once without interfering (they only share the settings file).
+//
+// While the page is up it keeps the keyboard from the game (ViceHook's
+// blockGameInput), so the arrows do not walk the character and Enter does not
+// fire.  ViceHook hands the keys to plugins before that screen, which is why
+// they are read from its handler and not from GetAsyncKeyState: once input is
+// blocked, the system's key state answers "nothing" to everyone but ViceHook.
+
+/// Which page the menu shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Root,
+    Public,
+}
+
+/// The line being typed into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    Name,
+    Code,
+}
+
+/// The menu's own state.  It is only ever touched by the script fiber.
+struct Menu {
+    open: bool,
+    page: Page,
+    cursor: usize,
+    editing: Option<Edit>,
+    /// What is being typed, while `editing` is set.
+    text: String,
+    /// The name we play under; empty lets the node pick one.
+    name: String,
+    /// A line the menu says back: a bad code, a lobby that is full.
+    note: String,
+    /// Last key state, so a key counts once per press and not once per frame.
+    keys: [bool; 256],
+    /// Whether the keyboard was kept from the game on the last frame: after the
+    /// page closes, it stays the page's until the keys it used are let go.
+    linger: bool,
+}
+
+impl Menu {
+    const fn new() -> Menu {
+        Menu {
+            open: false,
+            page: Page::Root,
+            cursor: 0,
+            editing: None,
+            text: String::new(),
+            name: String::new(),
+            note: String::new(),
+            keys: [false; 256],
+            linger: false,
+        }
+    }
+}
+
+static MENU: Mutex<Menu> = Mutex::new(Menu::new());
 
 /// The key held down to show the player list, as a virtual-key code (`0`: no
 /// key).  Set from `players_key` when the mod boots.
@@ -1635,6 +1703,10 @@ unsafe fn boot(module: Module) {
         // No folder to read or write: the settings stay the ones from startup.
         None => Live::new(PathBuf::new(), PathBuf::new(), cfg.clone()),
     });
+    let _ = LIVE.set(Arc::clone(&live));
+    if let Ok(mut menu) = MENU.lock() {
+        menu.name = cfg.name.clone();
+    }
     let published = Arc::clone(&live);
     let watched = Arc::clone(&shared);
     let _ = std::thread::Builder::new()
@@ -1674,6 +1746,9 @@ fn list_held() -> bool {
 
 /// F8 shows and hides the status line.
 unsafe extern "system" fn on_key(key: u32, _repeats: u16, _scan: u8, _extended: i32, _alt: i32, was_down: i32, up_now: i32) {
+    if key < 256 {
+        set_down(key, up_now == 0);
+    }
     const VK_F8: u32 = 0x77;
     if key == VK_F8 && was_down == 0 && up_now != 0 {
         HUD.fetch_xor(true, Ordering::Relaxed);
@@ -2006,6 +2081,10 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
             }
         }
     }
+    // The menu is the player's own page: it opens even while the status line
+    // is hidden, since that is where the line is turned back on.
+    unsafe { menu(hook, shared) };
+
     if !HUD.load(Ordering::Relaxed) {
         return;
     }
@@ -2014,16 +2093,20 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     let max = CONFIG.get().map(|c| c.max_players).unwrap_or(0);
     let players = peers.len() + 1;
 
-    // The status is one line at the top centre: the code, how many are in the
-    // lobby, whose it is, and the node they are on.
+    // The status is one line at the top centre, in a box of a fixed width: the
+    // code, how many are in the lobby, whose it is, and the node they are on.
+    // The box used to shrink and grow with the line, which made the whole thing
+    // jump whenever a digit changed; it is now the same place and the same size
+    // every time, and the line sits centred inside it.
     let line = status_line(&status, players, max);
-    let width = text_width(&line, STATUS_SIZE) + 0.024;
-    let left = ((1.0 - width) * 0.5).max(0.0);
+    let left = (1.0 - STATUS_WIDTH) * 0.5;
     unsafe {
         if let Some(rect) = hook.draw_rect {
-            rect(left, 0.008, width, STATUS_HEIGHT, 0x0000_00A0);
+            rect(left, 0.008, STATUS_WIDTH, STATUS_HEIGHT, 0x0000_00A0);
         }
-        draw_text(hook, &line, left + 0.012, 0.011, STATUS_SIZE);
+        let text = text_width(&line, STATUS_SIZE);
+        let x = left + ((STATUS_WIDTH - text) * 0.5).max(0.012);
+        draw_text(hook, &line, x, 0.011, STATUS_SIZE);
     }
 
     if !list_held() {
@@ -2031,22 +2114,18 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     }
 
     // Held down: who is in the lobby, right under the status, and gone the
-    // moment the key is let go.
+    // moment the key is let go.  The same fixed width, so the two read as one
+    // block and neither moves under the other.
     let mut lines: Vec<String> = Vec::with_capacity(players + 1);
     lines.push(if status.connected { "players" } else { "not in a lobby" }.into());
     lines.push("you".into());
     lines.extend(peers.iter().map(|(_, peer)| peer.name.clone()));
-    let width = lines
-        .iter()
-        .map(|line| text_width(line, LIST_SIZE))
-        .fold(0.0f32, f32::max)
-        + 0.024;
-    let left = ((1.0 - width) * 0.5).max(0.0);
+    let left = (1.0 - LIST_WIDTH) * 0.5;
     let top = 0.008 + STATUS_HEIGHT + 0.004;
     let height = lines.len() as f32 * LIST_LINE + 0.012;
     unsafe {
         if let Some(rect) = hook.draw_rect {
-            rect(left, top, width, height, 0x0000_00A0);
+            rect(left, top, LIST_WIDTH, height, 0x0000_00A0);
         }
         for (i, line) in lines.iter().enumerate() {
             draw_text(hook, line, left + 0.012, top + 0.006 + i as f32 * LIST_LINE, LIST_SIZE);
@@ -2054,12 +2133,406 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     }
 }
 
-/// The status line's font size, and the height of the box around it.
+/// The status line's font size, and the fixed box around it.
 const STATUS_SIZE: f32 = 0.018;
 const STATUS_HEIGHT: f32 = 0.034;
-/// The player list's font size and line height.
+const STATUS_WIDTH: f32 = 0.52;
+/// The player list's font size, line height and fixed width.
 const LIST_SIZE: f32 = 0.017;
 const LIST_LINE: f32 = 0.025;
+const LIST_WIDTH: f32 = 0.52;
+
+// ---- The menu --------------------------------------------------------------
+
+/// The keys the menu reads, sampled once a frame so a press counts once.
+/// `1` is the page key and also a digit: it is listed once, in the header, so
+/// the same press is not sampled twice (the second sample would clear it).
+const KEYS: [u32; 46] = [
+    0x31, 0x1B, 0x0D, 0x26, 0x28, 0x25, 0x27, 0x08, 0x20, 0xBE, 0xBD, // 1 esc enter arrows back space . -
+    0x30, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, // 0, 2..9
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, // A..M
+    0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, // N..Z
+];
+
+/// The keys that close the page or move in it.  Held down after it closes they
+/// would land in the game -- the Enter that joined, the arrow that moved -- so
+/// the keyboard stays the page's until they are let go.
+const NAV_KEYS: [usize; 7] = [0x1B, 0x0D, 0x26, 0x28, 0x25, 0x27, 0x08];
+
+/// `VH_BLOCK_KEYBOARD`: ViceHook keeps the keyboard from the game for this frame.
+const VH_BLOCK_KEYBOARD: u32 = 1;
+
+/// The root page's entries, in order.
+const ROOT_ITEMS: usize = 8;
+
+/// What ViceHook's keyboard handler last heard, per virtual-key code.  It still
+/// fires while input is blocked, which is the point: once a plugin blocks the
+/// keyboard, `GetAsyncKeyState` answers "nothing pressed" to every caller but
+/// ViceHook itself, this mod included.
+static DOWN: Mutex<[bool; 256]> = Mutex::new([false; 256]);
+
+fn set_down(code: u32, down: bool) {
+    if let Ok(mut table) = DOWN.lock() {
+        table[(code & 0xFF) as usize] = down;
+    }
+}
+
+/// Is `code` held down right now?  What the handler heard, or the system's own
+/// answer where it heard nothing (a ViceHook too old to call it, or a key held
+/// from before this mod loaded).
+fn key_down(code: u32) -> bool {
+    let heard = DOWN.lock().map(|table| table[(code & 0xFF) as usize]).unwrap_or(false);
+    heard || (unsafe { GetAsyncKeyState(code as i32) } as u16) & 0x8000 != 0
+}
+
+/// One press of a key: `true` on the frame it goes down, not while it is held.
+fn pressed(menu: &mut Menu, code: u32, down: bool) -> bool {
+    let slot = (code & 0xFF) as usize;
+    let was = menu.keys[slot];
+    menu.keys[slot] = down;
+    down && !was
+}
+
+/// A key that types a character, in the field that takes it.
+fn typed(code: u32, name: bool) -> Option<char> {
+    match code {
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(code),
+        0x20 if name => Some(' '),
+        0xBE if name => Some('.'),
+        0xBD if name => Some('-'),
+        _ => None,
+    }
+}
+
+/// The status line and the menu, drawn once a frame from the fiber.
+unsafe fn menu(hook: &Hook, shared: &Shared) {
+    let Ok(mut menu) = MENU.lock() else { return };
+    let status = shared.status();
+
+    // What the keys are doing this frame, before any of it counts as a press.
+    let mut down = [false; 256];
+    for code in KEYS {
+        down[(code & 0xFF) as usize] = key_down(code);
+    }
+
+    // Keep the keyboard from the game while the page is up, and for as long as
+    // the keys that closed it are still held.  `1` counts the frame it opens.
+    let opening = down[0x31] && !menu.keys[0x31];
+    let nav_held = NAV_KEYS.iter().any(|&k| down[k]);
+    let blocking = menu.open || opening || (menu.linger && nav_held);
+    menu.linger = blocking;
+    if blocking {
+        if let Some(block) = hook.block_game_input {
+            unsafe { block(VH_BLOCK_KEYBOARD) }
+        }
+    } else {
+        // Nothing is blocked, so the system's answer is the truth -- and it is
+        // the one that knows about a release while the window was not focused.
+        for code in KEYS {
+            let real = (unsafe { GetAsyncKeyState(code as i32) } as u16) & 0x8000 != 0;
+            set_down(code, real);
+            down[(code & 0xFF) as usize] = real;
+        }
+    }
+
+    let mut hit = [false; 256];
+    for code in KEYS {
+        hit[(code & 0xFF) as usize] = pressed(&mut menu, code, down[(code & 0xFF) as usize]);
+    }
+
+    if !menu.open {
+        // Key `1` is the page, from anywhere in the game.
+        if hit[0x31] {
+            menu.open = true;
+            menu.page = Page::Root;
+            menu.cursor = 0;
+            menu.editing = None;
+            menu.text.clear();
+            menu.note.clear();
+        }
+        return;
+    }
+
+    if hit[0x1B] {
+        // Escape leaves a field first, the page second.
+        if menu.editing.take().is_some() {
+            menu.text.clear();
+        } else {
+            menu.open = false;
+        }
+        return;
+    }
+
+    let rooms = shared.rooms();
+    if menu.page == Page::Public {
+        // The list has a 30 s ttl at the service; ask for it while it is shown.
+        shared.ask_lobbies();
+    }
+
+    if let Some(field) = menu.editing {
+        let mut commit = false;
+        for code in KEYS {
+            if !hit[(code & 0xFF) as usize] {
+                continue;
+            }
+            match code {
+                0x0D => commit = true,
+                0x08 => {
+                    menu.text.pop();
+                }
+                _ => {
+                    if let Some(c) = typed(code, field == Edit::Name) {
+                        let cap = if field == Edit::Name { 20 } else { 6 };
+                        if menu.text.chars().count() < cap {
+                            menu.text.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        if commit {
+            if field == Edit::Name {
+                let name: String = menu.text.trim().to_string();
+                if name.is_empty() {
+                    // An empty name lets the node pick one, which is fine.
+                    menu.name.clear();
+                    shared.ask(Command::Name(String::new()));
+                    menu.editing = None;
+                    menu.open = false;
+                } else if !valid_name(&name) {
+                    global_note(&mut menu, "name: 2-20 of A-Z a-z 0-9 _ . -");
+                } else {
+                    menu.name = name.clone();
+                    shared.ask(Command::Name(name));
+                    menu.editing = None;
+                    menu.open = false;
+                }
+            } else {
+                let code: String = menu
+                    .text
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+                if code.len() != 6 {
+                    global_note(&mut menu, "a lobby code is 6 letters or digits");
+                } else {
+                    shared.ask(Command::JoinCode(code));
+                    menu.editing = None;
+                    menu.open = false;
+                }
+            }
+        }
+        draw_menu(hook, &menu, &status, &rooms);
+        return;
+    }
+
+    // Navigation.
+    let items = if menu.page == Page::Root { ROOT_ITEMS } else { rooms.list.len().max(1) };
+    if hit[0x26] {
+        menu.cursor = (menu.cursor + items - 1) % items;
+    }
+    if hit[0x28] {
+        menu.cursor = (menu.cursor + 1) % items;
+    }
+    let left_right = i32::from(hit[0x27]) - i32::from(hit[0x25]);
+
+    // Enter acts; on the two switches left and right do the same thing.
+    let toggling = matches!(menu.cursor, 0 | 1) && left_right != 0;
+    if hit[0x0D] || toggling {
+        if menu.page == Page::Public {
+            if let Some(room) = rooms.list.get(menu.cursor) {
+                if room.full {
+                    global_note(&mut menu, "that lobby is full");
+                } else {
+                    shared.ask(Command::JoinRoom {
+                        id: room.id.clone(),
+                        node: room.node.clone(),
+                    });
+                    menu.open = false;
+                }
+            } else {
+                shared.ask(Command::Refresh);
+            }
+        } else {
+            match menu.cursor {
+                0 => shared.ask(Command::Enabled(!status.enabled)),
+                1 => set_ui(shared, !HUD.load(Ordering::Relaxed)),
+                2 => {
+                    menu.editing = Some(Edit::Name);
+                    // Start from the name we are actually listed under, which
+                    // is the node's if it had to make one up.
+                    menu.text = if menu.name.is_empty() { status.name.clone() } else { menu.name.clone() };
+                }
+                3 => {
+                    shared.ask(Command::Create { public: false });
+                    menu.open = false;
+                }
+                4 => {
+                    shared.ask(Command::Create { public: true });
+                    menu.open = false;
+                }
+                5 => {
+                    menu.editing = Some(Edit::Code);
+                    menu.text.clear();
+                }
+                6 => {
+                    menu.page = Page::Public;
+                    menu.cursor = 0;
+                    shared.ask(Command::Refresh);
+                }
+                7 => {
+                    shared.ask(Command::Leave);
+                    menu.open = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    draw_menu(hook, &menu, &status, &rooms);
+}
+
+/// A fresh note replaces the last one; it fades with the next action.
+fn global_note(menu: &mut Menu, note: &str) {
+    menu.note = note.to_string();
+}
+
+/// Names the service accepts: 2 to 20 of `A-Z a-z 0-9 _ . -`.
+fn valid_name(name: &str) -> bool {
+    let len = name.chars().count();
+    (2..=20).contains(&len)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// The status line on or off, and remembered in the settings file.
+fn set_ui(shared: &Shared, shown: bool) {
+    HUD.store(shown, Ordering::Relaxed);
+    if let Some(live) = LIVE.get() {
+        let mut cfg = live.config();
+        cfg.hud = shown;
+        live.save(&cfg);
+    }
+    shared.update(|s| {
+        s.note = if shown { "Multi: UI shown" } else { "Multi: UI hidden (1 for the menu)" }.into()
+    });
+}
+
+/// `text`, cut to what fits on a menu line.
+fn clip(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(chars.saturating_sub(2)).collect();
+    format!("{head}..")
+}
+
+fn draw_menu(hook: &Hook, menu: &Menu, status: &Status, rooms: &crate::share::Rooms) {
+    const WIDTH: f32 = 0.46;
+    const LINE: f32 = 0.026;
+    const SIZE: f32 = 0.018;
+    const TITLE: f32 = 0.022;
+
+    let public = menu.page == Page::Public;
+    let mut lines: Vec<(String, bool)> = Vec::new();
+    if public {
+        lines.push(("public lobbies".into(), false));
+        if rooms.list.is_empty() {
+            let why = if rooms.error.is_empty() {
+                "looking for one...".to_string()
+            } else {
+                rooms.error.clone()
+            };
+            lines.push((format!("  {why}"), false));
+        }
+        for room in &rooms.list {
+            let id = room.id.strip_prefix("public::").unwrap_or(&room.id);
+            let id: String = id.chars().take(8).collect();
+            let space = if room.max == 0 { room.players.to_string() } else { format!("{}/{}", room.players, room.max) };
+            let state = if room.full { "full" } else if room.status.is_empty() { "open" } else { &room.status };
+            let class = if room.class.is_empty() { "-" } else { &room.class };
+            let state = clip(state, 8);
+            let class = clip(class, 14);
+            let region = clip(&room.region, 8);
+            lines.push((format!("  {id}  {class}  {state}  {space}  {region}"), true));
+        }
+    } else {
+        let name = if !status.name.is_empty() {
+            status.name.clone()
+        } else if menu.name.is_empty() {
+            "(the node picks one)".to_string()
+        } else {
+            menu.name.clone()
+        };
+        let lobby = if status.connected {
+            match (&status.role, !status.code.is_empty()) {
+                (role, true) => format!("in {code} as {role}", code = status.code),
+                (role, false) if !status.room.is_empty() => format!("in a public lobby as {role}"),
+                _ => "connected".to_string(),
+            }
+        } else if !status.error.is_empty() {
+            clip(&status.error, 44)
+        } else {
+            "not in a lobby".to_string()
+        };
+        lines.push((format!("Multi: {}", if status.enabled { "on" } else { "off" }), true));
+        lines.push((format!("UI: {}", if HUD.load(Ordering::Relaxed) { "shown" } else { "hidden" }), true));
+        lines.push((format!("name: {name}"), true));
+        lines.push(("create a private lobby".to_string(), true));
+        lines.push(("create a public lobby".to_string(), true));
+        lines.push(("join with a code".to_string(), true));
+        lines.push(("public lobbies".to_string(), true));
+        lines.push((if status.connected { "leave".to_string() } else { "stay out".to_string() }, true));
+        lines.push((String::new(), false));
+        lines.push((format!("state: {lobby}"), false));
+    }
+
+    if let Some(field) = menu.editing {
+        let title = if field == Edit::Name { "your name" } else { "lobby code" };
+        lines.push((String::new(), false));
+        lines.push((title.to_string(), false));
+        lines.push((format!("  {}_", menu.text), false));
+    } else if !menu.note.is_empty() {
+        lines.push((String::new(), false));
+        lines.push((menu.note.clone(), false));
+    }
+
+    let left = (1.0 - WIDTH) * 0.5;
+    let top = 0.14;
+    let height = 0.014 + LINE * (lines.len() as f32 + 1.0) + 0.01;
+    unsafe {
+        if let Some(rect) = hook.draw_rect {
+            rect(left, top, WIDTH, height, 0xE61010_18);
+        }
+        draw_text(hook, if public { "MULTI  /  public" } else { "MULTI" }, left + 0.012, top + 0.006, TITLE);
+        draw_text(hook, "esc: close", left + WIDTH - 0.085, top + 0.008, SIZE);
+        for (i, (line, selectable)) in lines.iter().enumerate() {
+            let y = top + 0.038 + i as f32 * LINE;
+            if *selectable {
+                // The public page has its own header above the rows; the root
+                // page's rows start at the top.
+                let row = if public { i.saturating_sub(1) } else { i };
+                if row == menu.cursor && menu.editing.is_none() {
+                    if let Some(rect) = hook.draw_rect {
+                        rect(left + 0.004, y - 0.004, WIDTH - 0.008, LINE - 0.002, 0x40FF_FFFF);
+                    }
+                }
+            }
+            draw_text(hook, line, left + 0.016, y, SIZE);
+        }
+        // The footer says what Enter does here.
+        let hint = if menu.editing.is_some() {
+            "enter: ok   esc: cancel"
+        } else if public {
+            "enter: join   esc: back"
+        } else {
+            "up/down  enter  esc"
+        };
+        draw_text(hook, hint, left + 0.016, top + height - 0.019, SIZE);
+    }
+}
 
 /// What the top line says: `Multi  ABC234  ·  3/8  ·  host  ·  on node`.
 fn status_line(status: &Status, players: usize, max: u32) -> String {

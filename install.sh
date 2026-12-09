@@ -168,14 +168,14 @@ fi
 cat <<EOF
 
 Start the game (the emulator's ./run.sh play).
-  - In game, press 1: Kerosene's Multiplayer page.  The mod starts off
-    (enabled=0); that page's switch turns it on, and it also takes the lobby
-    code and your name while you play.
-  - The first player leaves lobby_code= empty: the mod creates a private
-    lobby and shows its 6-character code at the top of the screen and in
-    ViceHook.log.
-  - The others put that code in Multi/settings.ini (or on that page) and start
-    the game.
+  - In game, press 1: the mod's own MULTI page (Kerosene's Multiplayer page is
+    still there).  The mod starts off (enabled=0); that switch turns it on.
+  - Create a private lobby from the page: the code is shown at the top of the
+    screen and in ViceHook.log.  Or create a public one, which has no code.
+  - The others join from the same page: "join with a code", or "public
+    lobbies" for the listed ones.
+  - Change your name on that page: it reconnects you to the same lobby under
+    the new name, or leaves you offline if that lobby is gone.
   - The status line sits at the top centre; hold players_key (alt by default)
     to list who is in the lobby.  F8 hides it; ViceHook.log tells the rest.
   - Alone for now? ./install.sh --bot <code> joins as a virtual player and

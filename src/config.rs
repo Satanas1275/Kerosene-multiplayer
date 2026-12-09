@@ -16,6 +16,13 @@ pub struct Config {
     /// The private lobby's 6-character code; empty creates a lobby and shows
     /// the code instead.
     pub lobby_code: String,
+    /// Create a public lobby (listed for everyone, no code) instead of a
+    /// private one.  The menu (key `1`) sets this when it creates one.
+    pub lobby_public: bool,
+    /// A public lobby to join, by the id the lobby list shows, and the node
+    /// that hosts it.  Empty: none.
+    pub lobby_room: String,
+    pub lobby_node: String,
     /// A name to show the other players; empty lets the node invent one.
     pub name: String,
     /// Room size asked for when we create the lobby.
@@ -58,8 +65,11 @@ impl Default for Config {
             enabled: false,
             // The service the game's own node list is published at.
             nodes_url: "https://online-services.rocknite-studio.com/nodes.json".into(),
-            game_id: "gta-vi".into(),
+            game_id: "america".into(),
             lobby_code: String::new(),
+            lobby_public: false,
+            lobby_room: String::new(),
+            lobby_node: String::new(),
             name: String::new(),
             max_players: 8,
             node_id: String::new(),
@@ -95,6 +105,12 @@ impl Config {
                 "nodes_url" if !value.is_empty() => cfg.nodes_url = value.into(),
                 "game_id" if !value.is_empty() => cfg.game_id = value.into(),
                 "lobby_code" | "lobby" => cfg.lobby_code = value.to_ascii_uppercase(),
+                "lobby_public" | "public_lobby" => {
+                    cfg.lobby_public =
+                        !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "lobby_room" | "room_id" | "room" => cfg.lobby_room = value.into(),
+                "lobby_node" | "room_node" => cfg.lobby_node = value.into(),
                 "name" | "username" => cfg.name = value.chars().take(20).collect(),
                 "max_players" => {
                     if let Ok(n) = value.parse::<u32>() {
@@ -143,7 +159,14 @@ impl Config {
 
     /// The file written on first run, with every setting and what it does.
     pub fn default_text() -> String {
-        let c = Config::default();
+        Config::default().to_text()
+    }
+
+    /// This configuration, written the way the file reads: every setting, with
+    /// what it does.  The menu saves through this, so the file it leaves behind
+    /// is the same one the mod documents.
+    pub fn to_text(&self) -> String {
+        let c = self;
         format!(
             "# Kerosene Multi - settings.  Kerosene's Multiplayer tab edits the first\n\
              # three of them live; the rest are read when the game starts.\n\
@@ -158,10 +181,17 @@ impl Config {
              game_id={}\n\
              # A private lobby's 6-character code.  Leave it empty to create one:\n\
              # the code is then shown on screen and in ViceHook.log.\n\
-             lobby_code=\n\
+             lobby_code={}\n\
+             # Create a public lobby (listed for everyone, no code) instead of\n\
+             # a private one.  Set by the menu (key 1).\n\
+             lobby_public={}\n\
+             # A public lobby to join, by the id the lobby list shows, and the\n\
+             # node that hosts it.  Empty: none.  Set by the menu.\n\
+             lobby_room={}\n\
+             lobby_node={}\n\
              # Shown to the other players (2-20 characters, A-Z a-z 0-9 _ . -).\n\
              # Empty: the node picks a name.\n\
-             name=\n\
+             name={}\n\
              # Room size asked for when creating a lobby (1-64).\n\
              max_players={}\n\
              # Use this node id instead of the quietest node that lists the\n\
@@ -199,6 +229,11 @@ impl Config {
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
             c.game_id,
+            c.lobby_code,
+            if c.lobby_public { 1 } else { 0 },
+            c.lobby_room,
+            c.lobby_node,
+            c.name,
             c.max_players,
             c.sync_hz,
             c.ped_model,
@@ -277,7 +312,7 @@ mod tests {
     #[test]
     fn the_defaults_are_the_game_and_the_service() {
         let c = Config::default();
-        assert_eq!(c.game_id, "gta-vi");
+        assert_eq!(c.game_id, "america");
         assert_eq!(c.nodes_url, "https://online-services.rocknite-studio.com/nodes.json");
         assert_eq!(c.sync_hz, 10);
     }
@@ -285,8 +320,9 @@ mod tests {
     #[test]
     fn values_are_read_and_clamped() {
         let c = Config::parse(
-            "[multi]\nnodes_url=https://example.test/nodes.json\ngame_id=gta-vi\nlobby_code=abc234\n\
-             max_players=999\nsync_hz=0\nped_model=0x6B13B6B43F959856\nhud=off\nname=VeryLongName0123456789\n",
+            "[multi]\nnodes_url=https://example.test/nodes.json\ngame_id=america\nlobby_code=abc234\n\
+             max_players=999\nsync_hz=0\nped_model=0x6B13B6B43F959856\nhud=off\nname=VeryLongName0123456789\n\
+             lobby_public=1\nlobby_room=public::abc\nlobby_node=rs-eu-fr-one\n",
         );
         assert_eq!(c.nodes_url, "https://example.test/nodes.json");
         assert_eq!(c.lobby_code, "ABC234");
@@ -296,6 +332,10 @@ mod tests {
         assert!(!c.hud);
         assert!(!c.enabled); // no line for it: off
         assert_eq!(c.name.chars().count(), 20);
+        assert!(c.lobby_public);
+        assert_eq!(c.lobby_room, "public::abc");
+        assert_eq!(c.lobby_node, "rs-eu-fr-one");
+        assert!(!Config::parse("lobby_public=off\n").lobby_public);
     }
 
     #[test]
@@ -351,5 +391,18 @@ mod tests {
     #[test]
     fn the_written_file_reads_back_as_the_defaults() {
         assert_eq!(Config::parse(&Config::default_text()), Config::default());
+    }
+
+    #[test]
+    fn a_saved_file_keeps_the_switch_the_name_and_the_public_room() {
+        let cfg = Config {
+            enabled: true,
+            name: "moi".into(),
+            lobby_public: true,
+            lobby_room: "public::x".into(),
+            lobby_node: "n1".into(),
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&cfg.to_text()), cfg);
     }
 }

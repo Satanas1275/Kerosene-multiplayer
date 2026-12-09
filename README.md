@@ -21,13 +21,13 @@ traffic or the story, which each game simulates from its own save.
 
 1. `./install.sh` builds and installs `Multi.asi` + `Multi/settings.ini` in the
    prefix's mods folder (`%LOCALAPPDATA%\victory\mods`).
-2. In game, press **1**: the Multiplayer page opens. The mod ships **off**
+2. In game, press **1**: the mod's own page opens. The mod ships **off**
    (`enabled=0`), so nothing is dialed out until that switch is on.
-3. The first player leaves `lobby_code=` empty and switches the mod on: it
-   creates a **private lobby** and shows its 6-character code (top of the
-   screen, and `ViceHook.log`).
-4. The others set `lobby_code=ABC234` (the page takes it while playing) and
-   start.
+3. Create a **private lobby** from that page: it shows its 6-character code
+   (top of the screen, and `ViceHook.log`). Or create a **public** one, which
+   has no code and appears in everyone's lobby list.
+4. The others join it from the same page — `join with a code`, or
+   `public lobbies` for the listed ones.
 
 The player who created the lobby is the **host** and says so on the status line;
 the others are `client`s and copy its world. A lobby made by two players who both
@@ -44,18 +44,45 @@ emulator's `deps/msvc`, two directories up when this checkout sits in its
 
 No account is needed. A player without one is placed in the node's `crack`
 lobby — the protocol's anonymous class — and that is what the mod joins. The
-node list already carries `gta-vi`, so the product id is the plain string.
+node list carries `america` (the product id this mod asks for; `gta-vi` was the
+one it used before), so the id is the plain string.
 
 The game itself has to reach the network. The VIctory launcher starts it in a
 network namespace with no interface — nothing it loads can dial out — so a mod
 that does fails on every address, IPv4 included. Set `VICTORY_NET=1` in the
 emulator's `run.conf` (or run `VICTORY_NET=1 ./run.sh play` once).
 
-`F8` shows and hides the status line. It sits at the top centre and says what
-matters at a glance: the lobby code, how many players are in it, whether you are
-the host or a client, and the node. **Hold `players_key`** — `alt` by default —
-to list who is there; let go and the list goes away again. Any key name works
-(`tab`, `shift`, `f7`, `p`, `0x12`).
+`F8` shows and hides the status line (the menu's `UI: shown/hidden` does the
+same, and remembers it). It sits at the top centre, in a box of a fixed width,
+and says what matters at a glance: the lobby code, how many players are in it,
+whether you are the host or a client, and the node. **Hold `players_key`** —
+`alt` by default — to list who is there; let go and the list goes away again.
+Any key name works (`tab`, `shift`, `f7`, `p`, `0x12`).
+
+## The menu (key `1`)
+
+Key `1` opens the mod's own page, from anywhere in the game. Kerosene's
+Multiplayer tab is still there and still works; this page is the one that does
+the whole job, and both can be open without interfering.
+
+| Entry | What it does |
+|---|---|
+| `Multi: on/off` | The switch. Off: nothing is sent, no ped is drawn. It is `enabled=` in the file, so it survives a restart. |
+| `UI: shown/hidden` | Hides the line at the top of the screen (the same as `F8`), and remembers it. The menu itself still opens with `1`. |
+| `name:` | Your name, as the others see it. Changing it disconnects you from the lobby and dials **that same lobby** again under the new name — by its code if it is private, by its id if it is public. If the lobby no longer exists (host gone, last player left, admin deleted it), it does **not** make a new one: you stay offline until you pick a lobby. |
+| `create a private lobby` | A lobby of your own with a 6-character code, shown at the top of the screen. |
+| `create a public lobby` | A lobby of your own, listed for everyone: no code. |
+| `join with a code` | Type a private lobby's 6 characters. |
+| `public lobbies` | The listed lobbies: id, class, state, players, region. `enter` joins the selected one on the node that hosts it. The list refreshes itself while it is open (the service publishes it with a 30 s ttl). |
+| `leave` | Leave the lobby and stay out until you pick another. |
+
+`up`/`down` move, `enter` acts (on the two switches, `left`/`right` also flip
+them), `esc` leaves a field first and closes the page second. While the page is
+open it keeps the keyboard from the game (ViceHook's `blockGameInput`), so the
+arrows do not walk the character and `enter` does not fire; the keys that close
+it stay its own until they are let go. That is also why the page reads keys from
+ViceHook's keyboard handler: once input is blocked, the system's key state
+answers "nothing" to every plugin, this one included.
 
 ## Giving it to someone else
 
@@ -79,11 +106,12 @@ Nothing to build on their side, and no account.
 ## The Multiplayer page in Kerosene's menu
 
 Kerosene's menu carries a **Multiplayer** page with the same information and
-the two things you actually change while playing: a switch that takes the mod
-off the network (and removes the other players' peds) and puts it back, and the
-lobby code and your name. **Key `1` opens that page directly**, from anywhere in
-the game; the menu's usual hotkey and its Player > Multiplayer link reach it
-too. It lives in Kerosene's own sources, not here.
+the two things it always had: a switch that takes the mod off the network (and
+removes the other players' peds) and puts it back, and the lobby code and your
+name. The menu's usual hotkey, then Main Menu → Multiplayer, reach it; no key of
+its own opens it, since key `1` belongs to the mod's page. It
+lives in Kerosene's own sources, not here. The mod's own page on key `1` is the
+full one (see above); Kerosene's is kept as it was.
 
 The two mods share no memory. The page edits `Multi/settings.ini`, which is
 re-read here once a second (a change drops the session and redials with it),
@@ -286,9 +314,16 @@ target/x86_64-pc-windows-msvc/release/multiprobe.exe --create --seconds 30
 - A lobby is local to one node: everyone must be on the same node, which the
   node list handles by picking the quietest one. `node_id=` pins one.
 - A private lobby's code is a secret of six characters, and only the creator
-  needs to share it.
-- The status line is drawn by ViceHook; while Kerosene's own menu is open both
-  are drawn, which is harmless.
+  needs to share it. A public one has no code: the service lists it
+  (`GET /v1/online/lobbies`) and it is joined by its id, on the node the list
+  names. The list is a few seconds behind: a lobby made now appears shortly.
+- The menu takes the keyboard while it is open: the game does not walk, drive
+  or fire on the keys it reads, and it keeps them until the keys that closed it
+  are released. Kerosene's own menu blocks input the same way.
+- The status line and the menu are drawn by ViceHook; while Kerosene's own menu
+  is open both are drawn, which is harmless.
+- The default `game_id` is `america`, the product the node list carries for this
+  mod. A node that still only knows `gta-vi` will not take it.
 - A play run inside an isolated network namespace cannot reach the nodes; run it
   on the real network.
 
