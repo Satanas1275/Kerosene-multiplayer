@@ -169,7 +169,6 @@ mod id {
     pub const SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
     /// How fast the engine itself has the entity moving: the number its gait is
     /// blended from.
-    pub const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
     pub const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
     pub const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
     pub const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
@@ -196,13 +195,6 @@ mod id {
     // Making a puppet *do* something: the engine only animates what it moves
     // itself, so a replicated ped is tasked to walk and a car is driven.
     pub const TASK_GO_STRAIGHT_TO_COORD: u64 = 0xB0E1_9074_2894_A84B;
-    pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
-    pub const SET_PED_DESIRED_MOVE_BLEND_RATIO: u64 = 0x8E96_ED3A_E167_D537;
-    /// Whether a task is running on a ped (`0`: none, i.e. the engine threw it
-    /// away), asked by the name `joaat("TASK_GO_STRAIGHT_TO_COORD")`.
-    pub const GET_SCRIPT_TASK_STATUS: u64 = 0x79CD_772A_880E_4147;
-    pub const TASK_WALK_NAME: u64 = 0x80A9_E7A7;
-    pub const FORCE_PED_AI_AND_ANIMATION_UPDATE: u64 = 0xEDB7_D5E5_DDF7_BC7F;
     pub const TASK_VEHICLE_DRIVE_TO_COORD: u64 = 0x9A62_8858_1D5D_55D0;
     pub const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
     pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
@@ -352,29 +344,6 @@ unsafe fn carry(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
         call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 0, 0, 0]);
         call(hook, id::SET_ENTITY_VELOCITY, &[a, b, vxy, v[2].to_bits() as u64]);
     }
-}
-
-/// Tells the engine that a carried ped is moving at a given speed without
-/// moving it, so its animation system blends a walk cycle instead of the idle
-/// clip; `FORCE_PED_AI_AND_ANIMATION_UPDATE` then makes it re-evaluate the anim
-/// that same frame.  The only animation lever this build has: the anim task
-/// (`TASK_PLAY_ANIM`) is missing and the clip-playing native takes no clip.
-unsafe fn gait_blend(hook: &Hook, ped: Entity, speed: f32) {
-    let [a, b] = ped.cells();
-    let ratio = (speed / 1.4).clamp(0.0, 3.0);
-    unsafe {
-        call(
-            hook,
-            id::SET_PED_DESIRED_MOVE_BLEND_RATIO,
-            &[a, b, u64::from(ratio.to_bits())],
-        );
-        call(hook, id::FORCE_PED_AI_AND_ANIMATION_UPDATE, &[a, b, 0, 0]);
-    }
-}
-
-unsafe fn clear_tasks(hook: &Hook, ped: Entity) {
-    let [a, b] = ped.cells();
-    unsafe { call(hook, id::CLEAR_PED_TASKS, &[a, b, 0, 0]) };
 }
 
 unsafe fn set_heading(hook: &Hook, e: Entity, h: f32) {
@@ -1528,9 +1497,6 @@ pub(crate) fn hud_shown() -> bool {
 /// key).  Set from `players_key` when the mod boots.
 static LIST_KEY: AtomicU32 = AtomicU32::new(0);
 static LAST_NOTE: Mutex<String> = Mutex::new(String::new());
-/// What the engine reports for the doubles, on screen: the number that says
-/// whether a remote player is really walking or only being carried.
-static GAIT_NOTE: Mutex<String> = Mutex::new(String::new());
 static LAST_SPAWN: Mutex<String> = Mutex::new(String::new());
 
 // ---- Making a puppet move itself ------------------------------------------
@@ -1550,13 +1516,6 @@ const WALK_RESYNC: f32 = 8.0;
 const WALK_STEP: f32 = 1.5;
 /// The shortest time between two walk tasks.
 const WALK_COMMAND: Duration = Duration::from_millis(500);
-/// Below this the peer is standing, and the task is cleared so the ped idles.
-const GAIT_SPEED: f32 = 0.4;
-/// In `puppet_task` mode: how far behind a double may fall before it is put on
-/// the spot, and how often its walk is re-aimed (and how far past the peer).
-const GAIT_RESYNC: f32 = 2.5;
-const GAIT_COMMAND: Duration = Duration::from_millis(250);
-const GAIT_LEAD: f32 = 0.4;
 /// How long a ped may make no progress before it is put where it should be.
 const WALK_STUCK: Duration = Duration::from_millis(1600);
 /// The same, for a car that is no longer on its way.
@@ -1829,11 +1788,6 @@ struct Puppet {
     gun_at: Instant,
     /// The two packets the puppet is drawn between.
     glide: Glide,
-    /// When what the engine says the ped is doing is written to the log.
-    note_at: Instant,
-    /// `puppet_task` mode: when the walk is re-aimed, and whether one runs.
-    walk_at: Instant,
-    walking: bool,
     /// The car this player is sitting in, when one was made for it.
     ride: Option<Entity>,
     /// The model that car was made of, so a different car replaces it.
@@ -2186,28 +2140,26 @@ impl Neighbourhood {
 /// and an ambient ped, so a name the game never loads still leaves something on
 /// screen.
 /// The models a puppet may be made of, in the order they are tried: the
-/// configured one, then ambient pedestrians taken from Kerosene's own code (so
-/// the build has them), then the protagonist -- unless the caller is testing a
-/// walk task, which a player ped can only invalidate: falling back to one would
-/// show a model that never takes tasks and pass for a refused task.
-fn model_names(configured: &str, allow_protagonist: bool) -> Vec<String> {
+/// configured one, then two ambient pedestrians taken from Kerosene's own code
+/// (so the build has them), then the protagonist, so a typo in `settings.ini`
+/// still leaves the other players something to see.
+fn model_names(configured: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let push = |name: &str, names: &mut Vec<String>| {
+    for name in [
+        configured,
+        "player_story000_00",
+        "g_m_m_guardia_00",
+        "a_m_y_beach_01",
+    ] {
         if model::key_of(name).is_ok() && !names.iter().any(|n: &String| n == name) {
             names.push(name.to_string());
         }
-    };
-    for name in [configured, "g_m_m_guardia_00", "a_m_y_beach_01"] {
-        push(name, &mut names);
-    }
-    if allow_protagonist {
-        push("player_story000_00", &mut names);
     }
     names
 }
 
-fn model_candidates(configured: &str, allow_protagonist: bool) -> Vec<u64> {
-    model_names(configured, allow_protagonist)
+fn model_candidates(configured: &str) -> Vec<u64> {
+    model_names(configured)
         .iter()
         .filter_map(|name| model::key_of(name).ok())
         .collect()
@@ -2431,8 +2383,8 @@ unsafe extern "system" fn script_main() {
     let Some(shared) = SHARED.get() else { return };
     let cfg = CONFIG.get().cloned().unwrap_or_default();
     let mut models = Models::new(
-        model_candidates(&cfg.ped_model, !cfg.puppet_task),
-        model_names(&cfg.ped_model, !cfg.puppet_task),
+        model_candidates(&cfg.ped_model),
+        model_names(&cfg.ped_model),
         Instant::now(),
     );
     let mut spawner = create::Spawner::new();
@@ -2540,9 +2492,6 @@ unsafe fn tick(
             gun: 0,
             gun_at: now,
             glide: Glide::new(peer.p, peer.h, now),
-            note_at: now,
-            walk_at: now,
-            walking: false,
             ride: None,
             ride_model: 0,
             to: peer.p,
@@ -2568,9 +2517,6 @@ unsafe fn tick(
                         puppet.p = peer.p;
                         puppet.h = peer.h;
                         puppet.glide = Glide::new(peer.p, peer.h, now);
-                        puppet.note_at = now;
-                        puppet.walk_at = now;
-                        puppet.walking = false;
                         log_line(
                             hook,
                             &format!(
@@ -2657,78 +2603,20 @@ unsafe fn tick(
         let (goal, goal_h) = puppet.glide.sample(now);
         // One placement per frame, on the segment the last two packets
         // describe: that is what reads as a walk instead of a jump.  A task is
-        // *not* what moves a double on this build: `TASK_GO_STRAIGHT_TO_COORD`
-        // left it standing while the packets walked away (the gap reached the
-        // resync and it was put back, twice a second -- the teleport that came
-        // back), and there is no animation task (`TASK_PLAY_ANIM`) among its
-        // natives at all.  So the double slides, and the placement is the walk.
-        // `puppet_task=1` brings the task back, to try it on another model.
-        let speed = puppet.glide.speed();
-        if cfg.puppet_task && speed > GAIT_SPEED {
-            let here = unsafe { coords(hook, puppet.entity) };
-            if apart(here, goal) > GAIT_RESYNC {
-                unsafe {
-                    carry(hook, puppet.entity, goal, puppet.glide.velocity());
-                    set_heading(hook, puppet.entity, goal_h);
-                }
-            } else if now >= puppet.walk_at {
-                let v = puppet.glide.velocity();
-                let along = (v[0] * v[0] + v[1] * v[1]).sqrt();
-                if along > 1.0e-3 {
-                    let lead = GAIT_LEAD * speed + GAIT_LEAD;
-                    let to = [
-                        goal[0] + v[0] / along * lead,
-                        goal[1] + v[1] / along * lead,
-                        goal[2],
-                    ];
-                    unsafe { task_walk(hook, puppet.entity, to, speed * 1.15) };
-                }
-                puppet.walk_at = now + GAIT_COMMAND;
-            }
-            puppet.walking = true;
+        // *not* what moves a double on this build, and this is settled: with the
+        // protagonist model and again with an ambient one (`g_m_m_guardia_00`),
+        // `TASK_GO_STRAIGHT_TO_COORD` is answered with status `7` -- finished --
+        // in the frame it is given, and the ped's own speed stays `0.00` while
+        // the packets walk away.  The blend ratio and a forced animation update
+        // changed nothing either, and there is no animation task
+        // (`TASK_PLAY_ANIM`) among this build's natives at all.  So the double
+        // slides, and the placement is the walk.
+        if apart(puppet.p, goal) > 0.001 || shortest_angle(goal_h - puppet.h).abs() > 0.001 {
             puppet.p = goal;
             puppet.h = goal_h;
-        } else {
-            if puppet.walking {
-                puppet.walking = false;
-                unsafe { clear_tasks(hook, puppet.entity) };
-            }
-            if apart(puppet.p, goal) > 0.001 || shortest_angle(goal_h - puppet.h).abs() > 0.001 {
-                puppet.p = goal;
-                puppet.h = goal_h;
-                unsafe {
-                    carry(hook, puppet.entity, puppet.p, puppet.glide.velocity());
-                    set_heading(hook, puppet.entity, puppet.h);
-                }
-                // A ped whose position is written every frame is a ped the
-                // engine reads as standing, so it plays its idle clip.  Tell it
-                // how fast it is "walking" instead: the blend ratio is what
-                // picks walk from run, and forcing the anim update makes it
-                // move to that cycle the same frame.
-                if cfg.puppet_anim {
-                    unsafe { gait_blend(hook, puppet.entity, speed) };
-                }
-            }
-        }
-        // What the engine reads on the double: `0.00` while it visibly slides
-        // says the velocity handed to it is not what blends a gait either.
-        if puppet.glide.speed() > GAIT_SPEED && now >= puppet.note_at {
-            puppet.note_at = now + Duration::from_secs(2);
-            let [a, b] = puppet.entity.cells();
-            let moving = f32::from_bits(unsafe { cell(hook, id::GET_ENTITY_SPEED, &[a, b]) } as u32);
-            let mut line = format!("double {}: engine {moving:.2} m/s", peer.name);
-            if cfg.puppet_task {
-                // The number that separates the two possible causes: a task the
-                // engine accepted and does not act on (`1`..`7`) from a task it
-                // refused outright (`0`), which is what a player-model ped does.
-                let status = unsafe {
-                    cell(hook, id::GET_SCRIPT_TASK_STATUS, &[a, b, id::TASK_WALK_NAME, 0])
-                } as u32;
-                line.push_str(&format!(", task {status}"));
-            }
-            log_line(hook, &line);
-            if let Ok(mut note) = GAIT_NOTE.lock() {
-                *note = line;
+            unsafe {
+                carry(hook, puppet.entity, puppet.p, puppet.glide.velocity());
+                set_heading(hook, puppet.entity, puppet.h);
             }
         }
     }
@@ -2881,15 +2769,6 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     if !HUD.load(Ordering::Relaxed) {
         return;
     }
-    // What the engine reads on the doubles: one small line under the pill.
-    if let Ok(note) = GAIT_NOTE.lock() {
-        if !note.is_empty() {
-            let line = note.clone();
-            drop(note);
-            unsafe { text(hook, &line, 0.016, 0.056, STATUS_SIZE - 0.004, ink::MUTED, 0) };
-        }
-    }
-
     let peers = shared.peers();
     let max = CONFIG.get().map(|c| c.max_players).unwrap_or(0);
     let players = peers.len() + 1;
@@ -3190,19 +3069,17 @@ mod tests {
 
     #[test]
     fn the_configured_model_is_tried_first() {
-        let rising = model_candidates("player_story000_00", true);
+        let rising = model_candidates("player_story000_00");
         assert_eq!(rising.first().copied(), Some(model::key("player_story000_00")));
         assert!(rising.len() > 2); // the protagonist first, then ambient peds
-        let ambient = model_candidates("a_m_y_beach_01", false);
+        let ambient = model_candidates("a_m_y_beach_01");
         assert_eq!(ambient.first().copied(), Some(model::key("a_m_y_beach_01")));
-        // A walk-task test must never be handed the player model: it would show
-        // a figure that takes no tasks and read as a refused task.
-        assert!(!ambient.contains(&model::key("player_story000_00")));
-        assert!(!model_candidates("", false).is_empty());
+        assert!(ambient.contains(&model::key("player_story000_00")));
+        assert!(!model_candidates("").is_empty());
         // The log names the model it is on, so a test in game can tell which
         // one the game actually streamed.
         assert_eq!(
-            model_names("a_m_y_beach_01", false).first().map(String::as_str),
+            model_names("a_m_y_beach_01").first().map(String::as_str),
             Some("a_m_y_beach_01")
         );
     }
@@ -3210,8 +3087,8 @@ mod tests {
     #[test]
     fn a_late_model_is_not_reported_ready() {
         let models = Models::new(
-            model_candidates("player_story000_00", true),
-            model_names("player_story000_00", true),
+            model_candidates("player_story000_00"),
+            model_names("player_story000_00"),
             Instant::now(),
         );
         assert!(!models.ready());
