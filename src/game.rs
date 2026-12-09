@@ -2187,7 +2187,7 @@ impl Neighbourhood {
 /// screen.
 fn model_candidates(configured: &str) -> Vec<u64> {
     let mut keys: Vec<u64> = Vec::new();
-    for name in [configured, "player_story000_00", "a_m_y_skater_01"] {
+    for name in [configured, "player_story000_00", "a_m_y_beach_01"] {
         if let Ok(key) = model::key_of(name)
             && !keys.contains(&key)
         {
@@ -2195,6 +2195,20 @@ fn model_candidates(configured: &str) -> Vec<u64> {
         }
     }
     keys
+}
+
+/// The names behind [`model_candidates`], in the same order, so the log says
+/// which model a create is actually using instead of only its key.
+fn model_names(configured: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in [configured, "player_story000_00", "a_m_y_beach_01"] {
+        if model::key_of(name).is_ok()
+            && !names.iter().any(|n: &String| n == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 /// The ped model, asked for once a second until the game reports it streamed
@@ -2206,6 +2220,7 @@ const WAIT_FOR_MODEL: Duration = Duration::from_secs(20);
 
 struct Models {
     keys: Vec<u64>,
+    names: Vec<String>,
     at: usize,
     ready: bool,
     next_request: Instant,
@@ -2213,12 +2228,24 @@ struct Models {
 }
 
 impl Models {
-    fn new(keys: Vec<u64>, now: Instant) -> Models {
-        Models { keys, at: 0, ready: false, next_request: now, next_switch: now + WAIT_FOR_MODEL }
+    fn new(keys: Vec<u64>, names: Vec<String>, now: Instant) -> Models {
+        Models {
+            keys,
+            names,
+            at: 0,
+            ready: false,
+            next_request: now,
+            next_switch: now + WAIT_FOR_MODEL,
+        }
     }
 
     fn key(&self) -> u64 {
         self.keys.get(self.at).copied().unwrap_or(0)
+    }
+
+    /// The name of the candidate at `at`, for the log.
+    fn name(&self) -> &str {
+        self.names.get(self.at).map(String::as_str).unwrap_or("?")
     }
 
     fn ready(&self) -> bool {
@@ -2238,13 +2265,18 @@ impl Models {
         let loaded = unsafe { cell(hook, id::HAS_MODEL_LOADED, &[key]) } & 0xFF != 0;
         if loaded {
             self.ready = true;
-            return Some(format!("ped model 0x{key:016X} ready"));
+            return Some(format!("ped model {} (0x{key:016X}) ready", self.name()));
         }
         if now >= self.next_switch && self.at + 1 < self.keys.len() {
+            let missed = self.name().to_string();
             self.at += 1;
             self.next_switch = now + WAIT_FOR_MODEL;
             self.next_request = now;
-            return Some(format!("model 0x{key:016X} did not load; trying 0x{:016X}", self.key()));
+            return Some(format!(
+                "model {missed} (0x{key:016X}) did not load; trying {} (0x{:016X})",
+                self.name(),
+                self.key()
+            ));
         }
         None
     }
@@ -2256,11 +2288,16 @@ impl Models {
             return None;
         }
         let refused = self.key();
+        let refused_name = self.name().to_string();
         self.at += 1;
         self.ready = false;
         self.next_request = now;
         self.next_switch = now + WAIT_FOR_MODEL;
-        Some(format!("model 0x{refused:016X} was refused; trying 0x{:016X}", self.key()))
+        Some(format!(
+            "model {refused_name} (0x{refused:016X}) was refused; trying {} (0x{:016X})",
+            self.name(),
+            self.key()
+        ))
     }
 }
 
@@ -2391,7 +2428,11 @@ unsafe extern "system" fn script_main() {
     let Some(hook) = HOOK.get() else { return };
     let Some(shared) = SHARED.get() else { return };
     let cfg = CONFIG.get().cloned().unwrap_or_default();
-    let mut models = Models::new(model_candidates(&cfg.ped_model), Instant::now());
+    let mut models = Models::new(
+        model_candidates(&cfg.ped_model),
+        model_names(&cfg.ped_model),
+        Instant::now(),
+    );
     let mut spawner = create::Spawner::new();
     log_line(
         hook,
@@ -3150,17 +3191,24 @@ mod tests {
         let rising = model_candidates("player_story000_00");
         assert_eq!(rising.first().copied(), Some(model::key("player_story000_00")));
         assert_eq!(rising.len(), 2); // the protagonist, then an ambient ped
-        let ambient = model_candidates("a_m_y_skater_01");
+        let ambient = model_candidates("a_m_y_beach_01");
         assert_eq!(
             ambient,
-            vec![model::key("a_m_y_skater_01"), model::key("player_story000_00")]
+            vec![model::key("a_m_y_beach_01"), model::key("player_story000_00")]
         );
         assert_eq!(model_candidates("").len(), 2); // an empty name still shows someone
+        // The log names the model it is on, so a test in game can tell which
+        // one the game actually streamed.
+        assert_eq!(model_names("a_m_y_beach_01").first().map(String::as_str), Some("a_m_y_beach_01"));
     }
 
     #[test]
     fn a_late_model_is_not_reported_ready() {
-        let models = Models::new(model_candidates("player_story000_00"), Instant::now());
+        let models = Models::new(
+            model_candidates("player_story000_00"),
+            model_names("player_story000_00"),
+            Instant::now(),
+        );
         assert!(!models.ready());
         assert_eq!(models.key(), model::key("player_story000_00"));
     }
