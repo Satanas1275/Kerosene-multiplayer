@@ -62,13 +62,18 @@ pub struct Config {
     /// task, kept alive by a placement that keeps tasks.  `2`: that, and the
     /// locomotion state forced as well.  `3`: the forced state alone.  `4`:
     /// the walk task alone, the ped put back only when it strays.  `5`: as
-    /// `1`, without the velocity the placement is given.
+    /// `1`, without the velocity the placement is given.  `6`, `7`: as `1`,
+    /// with other cells in the walk task.  `8`: the follow order Kerosene's
+    /// bodyguards are given, after a hidden guide that goes ahead of the
+    /// double, which is held on its path.  `9`: the same on its own legs, put
+    /// back when it strays.  `10`: the double in the hidden guide's ped group,
+    /// on its own legs.
     pub gait: u8,
     /// The legs test: a double of the mod's own walks, runs and sprints in
     /// front of the player, with no lobby, while the ways of giving it legs
-    /// are tried in turn.  `1`: the walk orders (`gait` 1, 5, 4) and the
-    /// carried double.  `2`: those, then the two ways that force the ped's
-    /// locomotion state.
+    /// are tried in turn, after a probe of which movement orders the game
+    /// takes.  `1`: the guided ways (`gait` 8, 9, 10), the forced state and
+    /// the carried double.  `2`: those, then the walk orders.
     pub legs_test: u8,
 }
 
@@ -168,7 +173,7 @@ impl Config {
                 }
                 "gait" | "puppet_gait" => {
                     if let Ok(n) = value.parse::<u8>() {
-                        cfg.gait = n.min(7);
+                        cfg.gait = n.min(10);
                     }
                 }
                 "legs_test" => {
@@ -257,12 +262,18 @@ impl Config {
              # forced state alone.  4: the walk task alone, put back when it\n\
              # strays.  5: as 1, without the push.  6: as 1, with the street\n\
              # walk's own task cells.  7: as 1, with the first patches' cells.\n\
+             # 8: it follows a hidden guide that goes ahead of it, on the order\n\
+             # Kerosene's bodyguards follow you on, and is held on its path.\n\
+             # 9: the same on its own legs, put back when it strays.  10: it is\n\
+             # in the hidden guide's ped group, on its own legs.\n\
              gait={}\n\
-             # The legs test, for one player and no lobby: 1 makes a double of\n\
-             # the mod's own walk, run and sprint in front of you while gaits\n\
-             # 1, 6, 7 and 0 are tried in turn, and writes what the engine makes\n\
-             # of each to Multi\\legs-test.log.  2 adds 4, 5, 2 and 3 after them.\n\
-             # Read when the game starts.\n\
+             # The legs test, for one player and no lobby: 1 first tries a few\n\
+             # movement orders on two doubles of the mod's own (and one on a\n\
+             # pedestrian), then makes them walk, run and sprint in front of\n\
+             # you while gaits 8, 9, 10, 3 and 0 are tried in turn, and writes\n\
+             # what the engine makes of each to Multi\\legs-test.log.  2 adds\n\
+             # the walk orders 1, 4, 5, 2 and 6 after them.  Read when the game\n\
+             # starts.\n\
              legs_test={}\n\
 ",
             if c.enabled { 1 } else { 0 },
@@ -414,7 +425,9 @@ mod tests {
         assert_eq!(Config::default().gait, 1);
         assert_eq!(Config::parse("gait=0\n").gait, 0);
         assert_eq!(Config::parse("gait=2\n").gait, 2);
-        assert_eq!(Config::parse("puppet_gait=9\n").gait, 7);
+        assert_eq!(Config::parse("puppet_gait=9\n").gait, 9);
+        assert_eq!(Config::parse("gait=10\n").gait, 10);
+        assert_eq!(Config::parse("gait=99\n").gait, 10);
         // The legs test is off unless the file turns it on.
         assert_eq!(Config::default().legs_test, 0);
         assert_eq!(Config::parse("legs_test=1\n").legs_test, 1);
