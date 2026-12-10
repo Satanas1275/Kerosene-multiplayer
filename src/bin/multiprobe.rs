@@ -41,14 +41,20 @@ use kerosene_multi::share::{Local, Shared};
 /// three metres the ped walks through the player's own capsule, which reads as
 /// the double stuttering inside them, so a test that watches from a distance
 /// asks for more.
-fn orbit(centre: [f32; 3], t: f32, radius: f32) -> ([f32; 3], f32) {
-    const TURN: f32 = 0.6; // rad/s: one lap in about ten seconds.
-    let angle = t * TURN;
+/// Radians per second of the bot's lap: one lap in about ten seconds.
+const TURN: f32 = 0.6;
+
+/// A lap at a given angular speed, so the ped crosses at the pace the caller
+/// wants: a walk, a run or a sprint, for the mod's `gait`.
+fn orbit_at(centre: [f32; 3], t: f32, radius: f32, turn: f32) -> ([f32; 3], f32) {
+    let angle = t * turn;
     let (cos, sin) = (angle.cos(), angle.sin());
     (
         [centre[0] + cos * radius, centre[1] + sin * radius, centre[2]],
-        // Headings are radians from +Y towards +X: `atan2(dx, dy)`.
-        (-cos).atan2(-sin),
+        // Faces the way it walks, not the centre it laps: the velocity of the
+        // lap is `(-sin, cos)` times the radius.  Headings are radians from +Y
+        // towards +X, so it is `atan2(vx, vy)`.
+        (-sin).atan2(cos),
     )
 }
 
@@ -64,6 +70,8 @@ fn main() {
     // How far the bot keeps from the game's player: three metres is the default
     // and walks through them; more is for watching without being walked into.
     let mut away = 3.0f32;
+    // Metres per second along the lap; the default is the old angular speed.
+    let mut speed = 0.0f32;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -97,6 +105,8 @@ fn main() {
                 car = Some(value());
             }
             "--away" => away = value().parse().unwrap_or(away).clamp(1.0, 500.0),
+            // How fast the ped crosses: 1.5 walks, 4.5 runs, 7 sprints.
+            "--speed" => speed = value().parse::<f32>().unwrap_or(0.0).clamp(0.0, 30.0),
             "--name" => name = value(),
             "--seconds" => seconds = value().parse().unwrap_or(seconds),
             "--nodes" => cfg.nodes_url = value(),
@@ -144,6 +154,8 @@ fn main() {
             "probe: bot mode: walking {away} m around the game's player; ctrl-c to stop"
         );
     }
+    // A lap asked for at a speed turns at that speed over its own radius.
+    let turn = if speed > 0.0 { speed / away } else { TURN };
 
     let shared = Arc::new(Shared::new());
     let started = Instant::now();
@@ -170,7 +182,7 @@ fn main() {
             println!("probe: the game's player is in 0x{:016X}, driving one", ride.m);
         }
         let pose = match (bot, fiber.peers().first().map(|(_, peer)| peer.p)) {
-            (true, Some(centre)) => Some(orbit(centre, t, away)),
+            (true, Some(centre)) => Some(orbit_at(centre, t, away, turn)),
             (true, None) => None,
             (false, _) => Some((
                 [100.0 + 5.0 * t.cos(), 200.0 + 5.0 * t.sin(), 30.0],
@@ -280,32 +292,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_bot_keeps_its_distance_and_faces_the_player() {
+    fn the_bot_keeps_its_distance_and_faces_the_way_it_walks() {
         let centre = [10.0, -20.0, 30.0];
         for t in [0.0, 1.0, 2.5, 7.75] {
-            let (p, h) = orbit(centre, t, 3.0);
-            let (dx, dy) = (centre[0] - p[0], centre[1] - p[1]);
-            assert!(((dx * dx + dy * dy).sqrt() - 3.0).abs() < 1e-4);
+            let (p, h) = orbit_at(centre, t, 3.0, TURN);
+            // Out from the centre, and along the lap's tangent: a lap goes
+            // (-sin, cos) where the radial is (cos, sin), so the tangent of a
+            // radial (rx, ry) is (-ry, rx).
+            let (rx, ry) = (p[0] - centre[0], p[1] - centre[1]);
+            let len = (rx * rx + ry * ry).sqrt();
+            assert!((len - 3.0).abs() < 1e-4);
             assert!((p[2] - centre[2]).abs() < f32::EPSILON);
             // A heading of `h` looks along (sin h, cos h).
-            let len = (dx * dx + dy * dy).sqrt();
-            assert!((h.sin() - dx / len).abs() < 1e-4);
-            assert!((h.cos() - dy / len).abs() < 1e-4);
+            assert!((h.sin() - -ry / len).abs() < 1e-4, "t={t} sin");
+            assert!((h.cos() - rx / len).abs() < 1e-4, "t={t} cos");
         }
     }
 
     #[test]
     fn the_bot_is_never_in_the_same_place_twice_in_a_lap() {
-        assert_ne!(orbit([0.0; 3], 0.0, 3.0).0, orbit([0.0; 3], 1.0, 3.0).0);
+        assert_ne!(
+            orbit_at([0.0; 3], 0.0, 3.0, TURN).0,
+            orbit_at([0.0; 3], 1.0, 3.0, TURN).0
+        );
     }
 
     #[test]
     fn the_bot_keeps_the_distance_it_is_given() {
         let centre = [4.0, 5.0, 6.0];
         for t in [0.0, 1.3, 9.0] {
-            let (p, _) = orbit(centre, t, 25.0);
+            let (p, _) = orbit_at(centre, t, 25.0, TURN);
             let (dx, dy) = (p[0] - centre[0], p[1] - centre[1]);
             assert!(((dx * dx + dy * dy).sqrt() - 25.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn a_lap_asked_for_at_a_speed_crosses_at_that_speed() {
+        // `--speed` turns at the speed over the lap's own radius.
+        let centre = [0.0; 3];
+        let (radius, speed) = (25.0f32, 1.6f32);
+        let step = 0.25;
+        let (a, _) = orbit_at(centre, 0.0, radius, speed / radius);
+        let (b, _) = orbit_at(centre, step, radius, speed / radius);
+        let crossed = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt() / step;
+        assert!((crossed - speed).abs() < 0.05, "crossed {crossed}");
     }
 }
