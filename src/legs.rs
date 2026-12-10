@@ -161,19 +161,18 @@ fn step(pace: Option<Pace>, speed: f32) -> Option<Pace> {
 // ---- The legs test ----------------------------------------------------------
 
 /// The ways a double may be given legs (`gait=` in the settings), in the order
-/// the legs test shows them.  The walk order (`1`, `4` to `7`) is refused at
-/// once under larp, on both copies and in every setting tried, while the
-/// bodyguards Kerosene spawns there walk: they are given its follow order
-/// (`TASK_FOLLOW_TO_OFFSET_OF_ENTITY`) and are members of the player's ped
-/// group.  So the tour starts with the double following a hidden guide, on
-/// that order (`8`, `9`) and as the guide's group (`10`), then the automatic
-/// way (which finds one of them by itself), then the forced locomotion state
-/// (a native nothing has called in this game yet, so after the ways that
-/// matter), then the carried double to compare.
-pub const TOUR: [u8; 6] = [8, 9, 10, AUTO, 3, 0];
-/// The same, followed by the walk orders, for a game that takes them
-/// (`legs_test=2`).
-pub const LONG_TOUR: [u8; 11] = [8, 9, 10, AUTO, 3, 0, 1, 4, 5, 2, 6];
+/// the legs test shows them.  Under larp the walk order (`1`, `4` to `7`) does
+/// nothing, while the go-to and follow orders walk; and a ped put somewhere
+/// every frame stops walking (the double held on its path after its guide,
+/// `8`, never showed a walk; the one put back each time it strayed, `9`, lost
+/// its legs at every run).  So the tour starts with the double following its
+/// guide and pushed onto its spot instead of put there (`12`), then the forced
+/// locomotion state pushed the same way (`13`), then `9` to compare, the
+/// automatic way, and the carried double.
+pub const TOUR: [u8; 5] = [12, 13, 9, AUTO, 0];
+/// The same, followed by the ways the first runs under larp gave no legs or
+/// half, and the walk orders, for a game that takes them (`legs_test=2`).
+pub const LONG_TOUR: [u8; 13] = [12, 13, 9, AUTO, 0, 3, 8, 10, 1, 4, 5, 2, 6];
 /// How long the test stays on one way, in seconds: one lap of the line.
 pub const LAP: f32 = 24.0;
 /// The line the test double goes up and down, in metres, and how far in front
@@ -204,6 +203,8 @@ pub fn way_name(mode: u8) -> &'static str {
         8 => "follows a hidden guide (follow order), held on its path",
         9 => "follows a hidden guide (follow order), on its own legs",
         10 => "follows a hidden guide as its group leader, on its own legs",
+        12 => "follows a hidden guide on its own legs, pushed onto its path",
+        13 => "forced leg motion, pushed onto its path",
         AUTO => "automatic: the walk order, or the first guided way that gives legs",
         _ => "unknown",
     }
@@ -211,7 +212,13 @@ pub fn way_name(mode: u8) -> &'static str {
 
 /// Whether `gait=mode` walks the double after a hidden guide.
 pub fn guided(mode: u8) -> bool {
-    matches!(mode, 8..=10)
+    matches!(mode, 8..=10 | 12)
+}
+
+/// Whether `gait=mode` steers the double with pushes rather than putting it
+/// on its spot.
+pub fn pushed(mode: u8) -> bool {
+    matches!(mode, 12 | 13)
 }
 
 // ---- `gait=11`: whichever way gives legs here ----------------------------------
@@ -224,9 +231,10 @@ pub fn guided(mode: u8) -> bool {
 
 /// `gait=` for the automatic way.
 pub const AUTO: u8 = 11;
-/// The ways it tries, in order: the walk order, the guided ways, and the
-/// carried double when none of them gives legs.
-pub const LADDER: [u8; 5] = [1, 8, 9, 10, 0];
+/// The ways it tries, in order: the walk order, the guide pushed along (larp
+/// walks it), the forced state pushed along, the guide on its own, the forced
+/// state held, and the carried double when none of them gives legs.
+pub const LADDER: [u8; 6] = [1, 12, 13, 9, 3, 0];
 /// How long a way is watched, in seconds of the peer moving with the way's
 /// order on the double, before it is given up.
 pub const JUDGE: f32 = 1.5;
@@ -321,6 +329,10 @@ pub enum Trial {
     /// The same after `CLEAR_PED_TASKS_IMMEDIATELY`: what Kerosene does to
     /// every bodyguard it spawns before it gives it anything.
     ClearedStraight,
+    /// The walk order with no time limit (`-1`, never warp): larp ignores it
+    /// with 20 s and with 3 s, and a limit the game's clock misreads would
+    /// end it at once.
+    StraightForever,
     /// `TASK_GO_TO_COORD_ANY_MEANS` to that point, as Kerosene's lab gives it.
     AnyMeans,
     /// `TASK_WANDER_STANDARD`, as Kerosene's lab gives it.
@@ -328,20 +340,31 @@ pub enum Trial {
     /// `TASK_FOLLOW_TO_OFFSET_OF_ENTITY` after the player, with the arguments
     /// Kerosene's bodyguards are given.
     FollowPlayer,
-    /// The walk order given to a pedestrian of the street: whether this game
-    /// takes it at all, or only refuses it from the copies.
+    /// The walk order with no time limit, given to a pedestrian of the
+    /// street: whether this game takes it at all, or only refuses it from the
+    /// copies.
     Street,
 }
 
-/// The probe's trials, in order.
-pub const TRIALS: [Trial; 6] = [
+/// The probe's trials, in order (`legs_test=1`): what the first run left open.
+/// Under larp the go-to and follow orders walk, the walk order with a time
+/// limit does nothing: is it the limit, and is it only the copies?
+pub const SHORT_TRIALS: [Trial; 2] = [Trial::StraightForever, Trial::Street];
+/// All of them (`legs_test=2`).
+pub const ALL_TRIALS: [Trial; 7] = [
     Trial::Straight,
     Trial::ClearedStraight,
+    Trial::StraightForever,
     Trial::AnyMeans,
     Trial::Wander,
     Trial::FollowPlayer,
     Trial::Street,
 ];
+
+/// The trials a legs test level runs.
+pub fn trials(level: u8) -> &'static [Trial] {
+    if level >= 2 { &ALL_TRIALS } else { &SHORT_TRIALS }
+}
 /// How long each trial runs, in seconds.
 pub const TRIAL_SECONDS: f32 = 4.0;
 /// How far along the line the point a copy is sent to is, in metres; the
@@ -358,25 +381,26 @@ impl Trial {
         match self {
             Trial::Straight => "walk order, as the tour gives it",
             Trial::ClearedStraight => "walk order after clearing the ped at once",
+            Trial::StraightForever => "walk order with no time limit",
             Trial::AnyMeans => "go-to order (Kerosene's lab)",
             Trial::Wander => "wander order (Kerosene's lab)",
             Trial::FollowPlayer => "follow order after you (Kerosene's bodyguards)",
-            Trial::Street => "walk order to a pedestrian of the street",
+            Trial::Street => "walk order with no time limit, to a pedestrian of the street",
         }
     }
 }
 
-/// The probe's length, in seconds.
-pub fn probe_seconds() -> f32 {
-    TRIALS.len() as f32 * TRIAL_SECONDS
+/// The length of a probe of `n` trials, in seconds.
+pub fn probe_seconds(n: usize) -> f32 {
+    n as f32 * TRIAL_SECONDS
 }
 
-/// Which trial is on `elapsed` seconds into the probe, and how many seconds
-/// into it; `None` once every trial is over.
-pub fn trial_at(elapsed: f32) -> Option<(usize, f32)> {
+/// Which of `n` trials is on `elapsed` seconds into the probe, and how many
+/// seconds into it; `None` once every trial is over.
+pub fn trial_at(elapsed: f32, n: usize) -> Option<(usize, f32)> {
     let elapsed = elapsed.max(0.0);
     let i = (elapsed / TRIAL_SECONDS).floor() as usize;
-    (i < TRIALS.len()).then_some((i, elapsed - i as f32 * TRIAL_SECONDS))
+    (i < n).then_some((i, elapsed - i as f32 * TRIAL_SECONDS))
 }
 
 /// Where a copy standing at `s` metres along a line is sent in a trial:
@@ -521,11 +545,94 @@ pub const GUIDE_GAP: f32 = 3.0;
 /// Where the guide goes: [`GUIDE_LEAD`] metres ahead of `goal` along the
 /// ground velocity `v` while the peer moves, on `goal` itself while it stands.
 pub fn guide_spot(goal: [f32; 3], v: [f32; 3], moving: bool) -> [f32; 3] {
+    guide_spot_at(goal, v, moving, GUIDE_LEAD)
+}
+
+/// The same, `lead` metres ahead.
+pub fn guide_spot_at(goal: [f32; 3], v: [f32; 3], moving: bool, lead: f32) -> [f32; 3] {
     let speed = (v[0] * v[0] + v[1] * v[1]).sqrt();
-    if !moving || !speed.is_finite() || speed < 0.05 {
+    if !moving || !speed.is_finite() || speed < 0.05 || !lead.is_finite() {
         return goal;
     }
-    [goal[0] + v[0] / speed * GUIDE_LEAD, goal[1] + v[1] / speed * GUIDE_LEAD, goal[2]]
+    [goal[0] + v[0] / speed * lead, goal[1] + v[1] / speed * lead, goal[2]]
+}
+
+// ---- The push (`gait=12`, `13`) ------------------------------------------------
+//
+// This game moves a ped on foot by its animation: a velocity set on it is
+// undone the next frame, and a ped put somewhere every frame stops walking
+// (Kerosene's Run Speed notes, measured in game; the legs test saw the same).
+// What moves a walking ped without stopping it is a relative force of type 1
+// applied every frame: about 0.8 m/s more for each unit of force, while it
+// lasts, and nothing that builds up while the ped is on the ground.  So a
+// double on its own legs is pushed towards its spot, not put there, and its
+// guide's lead adapts until the double's own legs keep the pace and the push
+// is only there to correct.
+
+/// Extra speed per unit of force on the ground, in m/s (Kerosene's measure).
+pub const PUSH_PER_UNIT: f32 = 0.8;
+/// How much faster a double is pushed for each metre it is off, in m/s.
+pub const PUSH_GAIN: f32 = 1.2;
+/// The most extra speed a push gives, in m/s.
+pub const PUSH_MAX: f32 = 3.0;
+/// Closer than this to its spot, a double is not pushed.
+pub const PUSH_DEAD: f32 = 0.15;
+/// Further than this, a moving double is put back after all: it is stuck, or
+/// the peer jumped.  A warp stops its legs, so it is rare.
+pub const PUSH_FAR: f32 = 10.0;
+/// A double standing still this far from its standing peer's spot is put on
+/// it (a warp costs nothing when no legs are moving).
+pub const STAND_GAP: f32 = 1.5;
+
+/// The force that moves a double at `here`, facing `h`, towards `goal`, in its
+/// own frame (x right, y forward), and the extra velocity that gives it in the
+/// world; `None` close enough to the spot.
+pub fn push(here: [f32; 3], goal: [f32; 3], h: f32) -> Option<([f32; 2], [f32; 2])> {
+    let e = [goal[0] - here[0], goal[1] - here[1]];
+    let d = (e[0] * e[0] + e[1] * e[1]).sqrt();
+    if !d.is_finite() || !h.is_finite() || d < PUSH_DEAD {
+        return None;
+    }
+    let speed = (PUSH_GAIN * d).min(PUSH_MAX);
+    let dv = [e[0] / d * speed, e[1] / d * speed];
+    let f = [dv[0] / PUSH_PER_UNIT, dv[1] / PUSH_PER_UNIT];
+    let right = [h.cos(), h.sin()];
+    let forward = [-h.sin(), h.cos()];
+    Some((
+        [f[0] * right[0] + f[1] * right[1], f[0] * forward[0] + f[1] * forward[1]],
+        dv,
+    ))
+}
+
+/// Where a ped following its guide settles behind it at each pace, in metres:
+/// the first lead a double is given.  4.7 m is what the legs test measured at
+/// a walk; the run and the sprint are guesses the lead corrects.
+pub const LEAD_START: [f32; 3] = [4.7, 7.0, 9.0];
+pub const LEAD_MIN: f32 = 1.5;
+pub const LEAD_MAX: f32 = 14.0;
+/// How fast the lead grows while the double has to be pushed forwards along
+/// its way (and shrinks while it is pushed back), in metres per second for
+/// each m/s of push.
+pub const LEAD_GAIN: f32 = 0.6;
+
+/// The index of a pace in [`LEAD_START`].
+pub fn pace_index(pace: Pace) -> usize {
+    match pace {
+        Pace::Walk => 0,
+        Pace::Run => 1,
+        Pace::Sprint => 2,
+    }
+}
+
+/// The lead after `dt` seconds of a push of `dv` (m/s, in the world) on a
+/// double going along `v`.
+pub fn lead_step(lead: f32, dv: [f32; 2], v: [f32; 3], dt: f32) -> f32 {
+    let speed = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    if !speed.is_finite() || speed < 0.05 || !dt.is_finite() {
+        return lead;
+    }
+    let along = (dv[0] * v[0] + dv[1] * v[1]) / speed;
+    (lead + LEAD_GAIN * along * dt.clamp(0.0, 0.1)).clamp(LEAD_MIN, LEAD_MAX)
 }
 
 /// Where the legs test is, `elapsed` seconds after it began.
@@ -800,12 +907,12 @@ mod tests {
             assert_eq!(seen, expect);
             // The round starts again after the last way.
             let again = tour(ways.len() as f32 * LAP + 0.5, ways);
-            assert_eq!((again.way, again.of, again.mode), (0, ways.len(), 8));
+            assert_eq!((again.way, again.of, again.mode), (0, ways.len(), 12));
         }
-        // The short tour starts with the guided ways, the carried double last;
-        // the long one adds the walk orders after it.
-        assert_eq!(TOUR, [8, 9, 10, AUTO, 3, 0]);
-        assert_eq!(LONG_TOUR[..6], TOUR);
+        // The short tour starts with the pushed ways, the carried double last;
+        // the long one adds the ways that gave none or half, and the walk orders.
+        assert_eq!(TOUR, [12, 13, 9, AUTO, 0]);
+        assert_eq!(LONG_TOUR[..5], TOUR);
         let mut all = LONG_TOUR.to_vec();
         all.sort_unstable();
         all.dedup();
@@ -813,8 +920,9 @@ mod tests {
         for mode in all {
             assert_ne!(way_name(mode), "unknown");
         }
-        assert_eq!(way_name(12), "unknown");
-        assert!(TOUR.iter().take(3).all(|&m| guided(m)));
+        assert_eq!(way_name(14), "unknown");
+        assert!(guided(12) && guided(9) && !guided(13));
+        assert!(pushed(12) && pushed(13) && !pushed(9) && !pushed(AUTO) && !pushed(0));
         assert!(!guided(0) && !guided(1) && !guided(3) && !guided(7) && !guided(AUTO));
         // Every way the automatic one may land on is a way of its own.
         for mode in LADDER {
@@ -822,28 +930,39 @@ mod tests {
             assert_ne!(mode, AUTO);
         }
         let step = tour(LAP + 4.0, &TOUR);
-        assert_eq!((step.lap, step.way, step.mode), (1, 1, 9));
+        assert_eq!((step.lap, step.way, step.mode), (1, 1, 13));
         assert!((step.t - 4.0).abs() < 1e-4 && (step.left - (LAP - 4.0)).abs() < 1e-4);
     }
 
     #[test]
     fn the_probe_gives_each_trial_its_turn_then_ends() {
-        assert_eq!(trial_at(0.0), Some((0, 0.0)));
-        assert_eq!(trial_at(-3.0), Some((0, 0.0)));
-        let (i, t) = trial_at(TRIAL_SECONDS * 2.0 + 1.5).unwrap();
-        assert_eq!(i, 2);
-        assert!((t - 1.5).abs() < 1e-4);
-        let last = trial_at(probe_seconds() - 0.01).unwrap();
-        assert_eq!(last.0, TRIALS.len() - 1);
-        assert_eq!(trial_at(probe_seconds()), None);
-        assert_eq!(trial_at(probe_seconds() + 100.0), None);
-        // Every trial has a name; the street's is last, so the copies' come
-        // first and back to back.
-        for trial in TRIALS {
-            assert!(!trial.name().is_empty());
+        for n in [SHORT_TRIALS.len(), ALL_TRIALS.len()] {
+            assert_eq!(trial_at(0.0, n), Some((0, 0.0)));
+            assert_eq!(trial_at(-3.0, n), Some((0, 0.0)));
+            let (i, t) = trial_at(TRIAL_SECONDS + 1.5, n).unwrap();
+            assert_eq!(i, 1);
+            assert!((t - 1.5).abs() < 1e-4);
+            let last = trial_at(probe_seconds(n) - 0.01, n).unwrap();
+            assert_eq!(last.0, n - 1);
+            assert_eq!(trial_at(probe_seconds(n), n), None);
+            assert_eq!(trial_at(probe_seconds(n) + 100.0, n), None);
         }
-        assert_eq!(TRIALS[TRIALS.len() - 1], Trial::Street);
-        assert_eq!(TRIALS[0], Trial::Straight);
+        // Every trial has a name; the street's is last, so the copies' come
+        // first and back to back.  The short probe asks what the first runs
+        // left open; the long one has every trial once.
+        for list in [&SHORT_TRIALS[..], &ALL_TRIALS[..]] {
+            for trial in list {
+                assert!(!trial.name().is_empty());
+            }
+            assert_eq!(list[list.len() - 1], Trial::Street);
+        }
+        assert_eq!(trials(1), &SHORT_TRIALS[..]);
+        assert_eq!(trials(2), &ALL_TRIALS[..]);
+        assert_eq!(SHORT_TRIALS[0], Trial::StraightForever);
+        for (i, a) in ALL_TRIALS.iter().enumerate() {
+            assert!(!ALL_TRIALS[i + 1..].contains(a), "{a:?} twice");
+        }
+        assert!(SHORT_TRIALS.iter().all(|t| ALL_TRIALS.contains(t)));
     }
 
     #[test]
@@ -954,9 +1073,9 @@ mod tests {
         let mut turns = Vec::new();
         let mut on_8_since = None;
         for now in frames(start, 10.0) {
-            // Only the follow order after the guide gives legs, and only a few
-            // frames after it is given.
-            if auto.mode() == 8 && on_8_since.is_none() {
+            // Only the guide pushed along gives legs, and only a few frames
+            // after it is given.
+            if auto.mode() == 12 && on_8_since.is_none() {
                 on_8_since = Some(now);
             }
             let legs = on_8_since.is_some_and(|since| now.duration_since(since) > Duration::from_millis(300));
@@ -966,11 +1085,11 @@ mod tests {
             }
         }
         assert_eq!(turns.len(), 2, "{turns:?}");
-        assert_eq!(turns[0].0, Turn::Next { from: 1, to: 8 });
+        assert_eq!(turns[0].0, Turn::Next { from: 1, to: 12 });
         // Given up after JUDGE seconds of watching, not before.
         assert!((turns[0].1 - JUDGE).abs() < 0.1, "{turns:?}");
-        assert_eq!(turns[1].0, Turn::Keep(8));
-        assert_eq!(auto.mode(), 8);
+        assert_eq!(turns[1].0, Turn::Keep(12));
+        assert_eq!(auto.mode(), 12);
         assert_eq!(auto.rung(), 1);
     }
 
@@ -997,7 +1116,7 @@ mod tests {
             }
         }
         let (from, to, at) = gave_up.expect("given up");
-        assert_eq!((from, to), (1, 8));
+        assert_eq!((from, to), (1, 12));
         assert!(at > 2.0 && at < 3.5, "after about three bursts: {at}");
     }
 
@@ -1020,8 +1139,78 @@ mod tests {
         assert_eq!(next.mode(), 0);
         assert_eq!(Auto::new(99).mode(), 0);
         let mid = Auto::new(2);
-        assert_eq!(mid.mode(), 9);
+        assert_eq!(mid.mode(), 13);
         assert!(!mid.settled());
+    }
+
+    #[test]
+    fn a_push_points_at_the_spot_in_the_doubles_own_frame() {
+        let here = [10.0, 10.0, 1.0];
+        // On its spot, or near enough: no push.
+        assert_eq!(push(here, here, 0.3), None);
+        assert_eq!(push(here, [10.1, 10.05, 1.0], 0.3), None);
+        assert_eq!(push(here, [f32::NAN, 10.0, 1.0], 0.3), None);
+        for h in [0.0f32, 0.7, 2.0, 3.5, 5.9] {
+            let forward = [-h.sin(), h.cos()];
+            let right = [h.cos(), h.sin()];
+            // A spot 2 m straight ahead: all forward, none sideways.
+            let ahead = [here[0] + forward[0] * 2.0, here[1] + forward[1] * 2.0, here[2]];
+            let (f, dv) = push(here, ahead, h).unwrap();
+            assert!(f[0].abs() < 1e-4, "{h}: {f:?}");
+            assert!((f[1] - PUSH_GAIN * 2.0 / PUSH_PER_UNIT).abs() < 1e-3, "{h}: {f:?}");
+            assert!((dv[0] * forward[0] + dv[1] * forward[1] - PUSH_GAIN * 2.0).abs() < 1e-3);
+            // A spot 1 m to its right: all sideways.
+            let side = [here[0] + right[0], here[1] + right[1], here[2]];
+            let (f, _) = push(here, side, h).unwrap();
+            assert!(f[1].abs() < 1e-4 && f[0] > 0.0, "{h}: {f:?}");
+            // Behind it: a push back.
+            let behind = [here[0] - forward[0] * 0.5, here[1] - forward[1] * 0.5, here[2]];
+            assert!(push(here, behind, h).unwrap().0[1] < 0.0);
+        }
+        // Far off, the push is capped: never more than PUSH_MAX of extra speed.
+        let (f, dv) = push(here, [here[0] + 9.0, here[1] + 9.0, here[2]], 1.0).unwrap();
+        let speed = (dv[0] * dv[0] + dv[1] * dv[1]).sqrt();
+        assert!((speed - PUSH_MAX).abs() < 1e-3);
+        assert!(((f[0] * f[0] + f[1] * f[1]).sqrt() - PUSH_MAX / PUSH_PER_UNIT).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_lead_grows_while_the_double_is_pushed_on_and_shrinks_while_held_back() {
+        let v = [1.4, 0.0, 0.0];
+        let mut lead = LEAD_START[pace_index(Pace::Walk)];
+        // A double that keeps falling behind is pushed forwards: its guide goes
+        // further ahead, a second at a time, until the cap.
+        for _ in 0..27 {
+            lead = lead_step(lead, [1.0, 0.0], v, 1.0 / 27.0);
+        }
+        assert!((lead - (4.7 + LEAD_GAIN)).abs() < 1e-3, "{lead}");
+        for _ in 0..2000 {
+            lead = lead_step(lead, [3.0, 0.0], v, 0.05);
+        }
+        assert_eq!(lead, LEAD_MAX);
+        // One ahead of its spot is pushed back: the guide comes closer, down
+        // to the floor.
+        for _ in 0..2000 {
+            lead = lead_step(lead, [-3.0, 0.0], v, 0.05);
+        }
+        assert_eq!(lead, LEAD_MIN);
+        // A push across the way changes nothing; nor does a standing peer, a
+        // long frame counts as a short one, and a reading that is not a number
+        // is no reading.
+        assert_eq!(lead_step(5.0, [0.0, 2.0], v, 0.05), 5.0);
+        assert_eq!(lead_step(5.0, [2.0, 0.0], [0.0, 0.0, 0.0], 0.05), 5.0);
+        assert!((lead_step(5.0, [1.0, 0.0], v, 3.0) - (5.0 + LEAD_GAIN * 0.1)).abs() < 1e-4);
+        assert_eq!(lead_step(5.0, [1.0, 0.0], [f32::NAN, 0.0, 0.0], 0.05), 5.0);
+        // The first leads go up with the pace.
+        assert!(LEAD_START[0] < LEAD_START[1] && LEAD_START[1] < LEAD_START[2]);
+        assert!(LEAD_START.iter().all(|l| (LEAD_MIN..=LEAD_MAX).contains(l)));
+        // And the guide goes that far ahead.
+        let spot = guide_spot_at([0.0, 0.0, 2.0], v, true, 6.5);
+        assert!((spot[0] - 6.5).abs() < 1e-4 && spot[1].abs() < 1e-4 && spot[2] == 2.0);
+        assert_eq!(guide_spot_at([0.0, 0.0, 2.0], v, false, 6.5), [0.0, 0.0, 2.0]);
+        assert_eq!(guide_spot_at([0.0, 0.0, 2.0], v, true, f32::NAN), [0.0, 0.0, 2.0]);
+        // A double this far off when moving is stuck, past anything a push fixes.
+        assert!(PUSH_FAR > LEAD_MAX * 0.5 && PUSH_FAR > STAND_GAP);
     }
 
     #[test]

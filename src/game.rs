@@ -271,6 +271,14 @@ mod id {
     /// `joaat("SCRIPT_TASK_…")` and `joaat("TASK_…")`.
     pub const SCRIPT_TASK_ANY_MEANS_NAME: u64 = 0x9339_9E79;
     pub const TASK_ANY_MEANS_NAME: u64 = 0xF91D_F93B;
+    // The push (`gait=12`, `13`): Kerosene's Run Speed force, and what it
+    // checks before it pushes (never in the air, where a push adds up).
+    pub const APPLY_FORCE_TO_ENTITY: u64 = 0xCCC0_F63B_0EA1_70A2;
+    pub const IS_PED_ON_FOOT: u64 = 0x4C80_A64D_FE01_1982;
+    pub const IS_PED_FALLING: u64 = 0x0E3B_205C_046D_5EFD;
+    pub const IS_PED_JUMPING: u64 = 0xFF5F_4068_3125_43A6;
+    pub const IS_PED_CLIMBING: u64 = 0xB740_19DC_AC17_34B0;
+    pub const IS_PED_VAULTING: u64 = 0x0A8C_F4A1_EE83_8F2E;
     pub const SCRIPT_TASK_WANDER_NAME: u64 = 0xBBA3_B7CA;
     pub const TASK_WANDER_NAME: u64 = 0xAF59_151A;
     pub const SCRIPT_TASK_FOLLOW_NAME: u64 = 0x3EF8_67F4;
@@ -487,6 +495,9 @@ struct WalkCells {
     last: f32,
 }
 
+/// The walk order with no time limit (`-1`, never warp), for the probe.
+const FOREVER: WalkCells = WalkCells { time: 0xFFFF_FFFF, last: 0.5 };
+
 /// What each `gait` passes: `6` is exactly the street walk's own cells.
 fn walk_cells(mode: u8) -> WalkCells {
     match mode {
@@ -594,7 +605,10 @@ fn status_names(mode: u8) -> (u64, u64) {
 /// The names the order a trial of the probe gives is filed by.
 fn trial_names(trial: legs::Trial) -> (u64, u64) {
     match trial {
-        legs::Trial::Straight | legs::Trial::ClearedStraight | legs::Trial::Street => {
+        legs::Trial::Straight
+        | legs::Trial::ClearedStraight
+        | legs::Trial::StraightForever
+        | legs::Trial::Street => {
             (id::SCRIPT_TASK_WALK_NAME, id::TASK_WALK_NAME)
         }
         legs::Trial::AnyMeans => (id::SCRIPT_TASK_ANY_MEANS_NAME, id::TASK_ANY_MEANS_NAME),
@@ -713,6 +727,12 @@ struct Guide {
     /// and since when the peer has been moving without a stop.
     check: Instant,
     moving: Option<Instant>,
+    /// `gait=12`: how far ahead it goes at each pace (it adapts, see
+    /// `legs::lead_step`), the last frame it was led, and since when the
+    /// double has stood short of its standing peer's spot.
+    leads: [f32; 3],
+    last: Option<Instant>,
+    still: Option<Instant>,
 }
 
 /// How often a double following its guide is checked to still be walking,
@@ -772,6 +792,47 @@ unsafe fn in_group(hook: &Hook, ped: Entity, group: Entity) -> bool {
     unsafe { cell(hook, id::IS_PED_GROUP_MEMBER, &[a, b, ga, gb, 0]) & 0xFF != 0 }
 }
 
+/// How long a double has stood short of its standing peer's spot before it is
+/// put on it (`gait=12`).
+const STAND_SETTLE: Duration = Duration::from_secs(1);
+/// How far a pushed double (`gait=13`) may face away from its way before it is
+/// turned: a turn every frame would be a placement every frame.
+const HEADING_SLACK: f32 = 0.25;
+
+/// Pushes a double on its own legs towards its spot (`gait=12`, `13`) the way
+/// Kerosene's Run Speed pushes the player (`player.cpp`, `runBoost`): a force
+/// of type 1 in the ped's own frame, only while it is on foot and on the
+/// ground (in the air a push adds up frame after frame: Kerosene saw one fling
+/// the player 230 m), and not while it falls, jumps, climbs, vaults or lies in
+/// a ragdoll; with `legs`, only while the engine says it walks, runs or
+/// sprints, so that a double with no legs is not slid along.  Returns the
+/// extra velocity it was given.
+unsafe fn push_double(hook: &Hook, ped: Entity, goal: [f32; 3], legs: bool) -> Option<[f32; 2]> {
+    let [a, b] = ped.cells();
+    let yes = |native: u64| (unsafe { cell(hook, native, &[a, b]) }) & 0xFF != 0;
+    if legs && !(yes(id::IS_PED_WALKING) || yes(id::IS_PED_RUNNING) || yes(id::IS_PED_SPRINTING)) {
+        return None;
+    }
+    if !yes(id::IS_PED_ON_FOOT)
+        || yes(id::IS_ENTITY_IN_AIR)
+        || yes(id::IS_PED_FALLING)
+        || yes(id::IS_PED_JUMPING)
+        || yes(id::IS_PED_RAGDOLL)
+        || yes(id::IS_PED_CLIMBING)
+        || yes(id::IS_PED_VAULTING)
+    {
+        return None;
+    }
+    let here = unsafe { coords(hook, ped) };
+    let h = unsafe { heading(hook, ped) };
+    let (force, dv) = legs::push(here, goal, h)?;
+    let [xy, z] = pack([force[0], force[1], 0.0]);
+    // Kerosene's call: type 1, no offset, bone 0, direction and force in the
+    // ped's own frame, the up vector ignored.
+    unsafe { call(hook, id::APPLY_FORCE_TO_ENTITY, &[a, b, 1, xy, z, 0, 0, 0, 1, 1, 1, 0, 1]) };
+    Some(dv)
+}
+
 /// What one frame asks of a guided double: the way (`gait`), the peer's pace
 /// (`None` while it stands), where the double is drawn and which way it
 /// faces, the velocity of the path it is drawn on, the push its spot implies
@@ -824,7 +885,18 @@ unsafe fn guided_frame(
                         (10, None) => format!("guide for {name}: made and hidden, but the game gave no group to put the double in"),
                         _ => format!("guide for {name}: made and hidden (frozen, no collision)"),
                     });
-                    puppet.guide = Some(Guide { ped, group, put: goal, pace: None, at: now, check: now, moving: None });
+                    puppet.guide = Some(Guide {
+                        ped,
+                        group,
+                        put: goal,
+                        pace: None,
+                        at: now,
+                        check: now,
+                        moving: None,
+                        leads: legs::LEAD_START,
+                        last: None,
+                        still: None,
+                    });
                 }
                 Err(why) => say(&format!("no guide for {name}: {why}")),
             }
@@ -845,7 +917,12 @@ unsafe fn guided_frame(
     // Aimed along the path, not this frame's push: a frame on which the drawn
     // spot holds still between two packets must not pull the guide back onto
     // the double, or the double arrives and stops mid-stride.
-    let spot = legs::guide_spot(goal, velocity, going.is_some());
+    let spot = match going {
+        Some(pace) if mode == 12 => {
+            legs::guide_spot_at(goal, velocity, true, guide.leads[legs::pace_index(pace)])
+        }
+        _ => legs::guide_spot(goal, velocity, going.is_some()),
+    };
     if settle || flat(spot, guide.put) > 0.02 || (spot[2] - guide.put[2]).abs() > 0.05 {
         unsafe { put_guide(hook, guide.ped, spot, goal_h) };
         guide.put = spot;
@@ -908,6 +985,42 @@ unsafe fn guided_frame(
             // the gait, the placement keeps the spot.
             carry_walking(hook, puppet.entity, goal, push);
             set_heading(hook, puppet.entity, goal_h);
+        } else if mode == 12 {
+            // On its own legs and never put on its spot while it walks (that
+            // stops them): pushed towards it instead, and its guide's lead
+            // grows while it keeps needing a push forwards.
+            let dt = guide.last.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32());
+            guide.last = Some(now);
+            let here = coords(hook, puppet.entity);
+            let off = apart(here, goal);
+            puppet.pushed = None;
+            if settle || off > legs::PUSH_FAR {
+                carry_walking(hook, puppet.entity, goal, push);
+                set_heading(hook, puppet.entity, goal_h);
+                guide.still = None;
+            } else if let Some(pace) = going {
+                guide.still = None;
+                if let Some(dv) = push_double(hook, puppet.entity, goal, true) {
+                    let i = legs::pace_index(pace);
+                    guide.leads[i] = legs::lead_step(guide.leads[i], dv, velocity, dt);
+                    puppet.pushed = Some(dv);
+                }
+            } else {
+                // The peer stands, and its guide stands on its spot: the
+                // double walks there and stops.  One that has stopped short
+                // of it is put on it (nothing moves to be stopped).
+                let speed = f32::from_bits(cell(hook, id::GET_ENTITY_SPEED, &puppet.entity.cells()) as u32);
+                if off > legs::STAND_GAP && speed < 0.2 {
+                    let since = *guide.still.get_or_insert(now);
+                    if now.duration_since(since) >= STAND_SETTLE {
+                        carry(hook, puppet.entity, goal, [0.0; 3]);
+                        set_heading(hook, puppet.entity, goal_h);
+                        guide.still = None;
+                    }
+                } else {
+                    guide.still = None;
+                }
+            }
         } else if settle || apart(coords(hook, puppet.entity), goal) > legs::GUIDE_GAP {
             carry_walking(hook, puppet.entity, goal, push);
             set_heading(hook, puppet.entity, goal_h);
@@ -952,12 +1065,22 @@ unsafe fn gait_note(
             None => format!(", {:.1} m from its guide", flat(here, guide.put)),
         },
     };
+    // A pushed double says its guide's lead at this pace and its push.
+    let lead = match &puppet.guide {
+        Some(guide) if mode == 12 => format!(", lead {:.1} m", guide.leads[legs::pace_index(pace)]),
+        _ => String::new(),
+    };
+    let pushed = match puppet.pushed {
+        _ if !legs::pushed(mode) => String::new(),
+        Some(dv) => format!(", pushed {:.2} m/s", (dv[0] * dv[0] + dv[1] * dv[1]).sqrt()),
+        None => ", not pushed".to_string(),
+    };
     // The automatic way says which way it has the double on: `11>8`.
     let gait = if asked == legs::AUTO { format!("{asked}>{mode}") } else { mode.to_string() };
     legs_note(
         hook,
         &format!(
-            "double {name} gait={gait} {pace:?} peer {:.2} m/s, {:.2} m off{guide}: {report}",
+            "double {name} gait={gait} {pace:?} peer {:.2} m/s, {:.2} m off{guide}{lead}{pushed}: {report}",
             puppet.pacer.speed(),
             apart(here, goal)
         ),
@@ -2309,7 +2432,7 @@ impl LegsTest {
         LegsTest {
             line: None,
             far: None,
-            probe: Probe::new(0, now),
+            probe: Probe::new(0, now, &legs::SHORT_TRIALS),
             tour_from: None,
             laid: 0,
             began: now,
@@ -2347,7 +2470,7 @@ impl LegsTest {
 
 // ---- The probe ---------------------------------------------------------------
 //
-// Before the tour, each of `legs::TRIALS` is given to the two copies (the last
+// Before the tour, each of the probe's trials is given to the two copies (the last
 // to a pedestrian of the street), which stand at the ends of their lines and
 // are not placed while it runs; what the engine made of each is written to the
 // legs test's log, one line per ped, and the copies are put back on their
@@ -2361,7 +2484,7 @@ const PROBE_SETTLE: Duration = Duration::from_secs(1);
 /// How long it waits for any copy before it gives up and lets the tour run.
 const PROBE_GIVE_UP: Duration = Duration::from_secs(25);
 /// Where the probe looks for a pedestrian of the street, around the player.
-const STREET_REACH: f32 = 30.0;
+const STREET_REACH: f32 = 60.0;
 /// The follow trial's offsets from the player (right, forward), near copy and
 /// far copy: behind them, one on each side, as Kerosene lays out its guards.
 const FOLLOW_OFFSETS: [[f32; 2]; 2] = [[-1.2, -1.5], [1.2, -1.5]];
@@ -2376,8 +2499,9 @@ struct Trialled {
 }
 
 struct Probe {
-    /// The line it is for (`LegsTest::laid`).
+    /// The line it is for (`LegsTest::laid`), and the trials it gives.
     laid: u32,
+    trials: &'static [legs::Trial],
     /// When it began waiting for the copies, when they were all there (or
     /// the wait for the second one ran out), and when it began giving orders.
     since: Instant,
@@ -2392,8 +2516,18 @@ struct Probe {
 }
 
 impl Probe {
-    fn new(laid: u32, now: Instant) -> Probe {
-        Probe { laid, since: now, ready: None, began: None, on: None, peds: Vec::new(), later: false, done: false }
+    fn new(laid: u32, now: Instant, trials: &'static [legs::Trial]) -> Probe {
+        Probe {
+            laid,
+            trials,
+            since: now,
+            ready: None,
+            began: None,
+            on: None,
+            peds: Vec::new(),
+            later: false,
+            done: false,
+        }
     }
 
     /// The trial on and how far into it, for the screen.
@@ -2402,7 +2536,7 @@ impl Probe {
         if self.done {
             return None;
         }
-        legs::trial_at(now.duration_since(began).as_secs_f32())
+        legs::trial_at(now.duration_since(began).as_secs_f32(), self.trials.len())
     }
 }
 
@@ -2466,12 +2600,11 @@ unsafe fn street_ped(hook: &Hook, player: Entity, p: [f32; 3], skip: &[Entity]) 
 /// and, for the last, to a pedestrian of the street; returns who is in it.
 unsafe fn start_trial(
     hook: &Hook,
-    i: usize,
+    trial: legs::Trial,
     spots: &[(String, Entity, [f32; 3], [f32; 3])],
     player: Entity,
     me: Option<([f32; 3], f32)>,
 ) -> Vec<Trialled> {
-    let trial = legs::TRIALS[i];
     let names = trial_names(trial);
     let mut peds = Vec::new();
     if trial == legs::Trial::Street {
@@ -2481,7 +2614,7 @@ unsafe fn start_trial(
             return peds;
         };
         let start = unsafe { coords(hook, ped) };
-        unsafe { task_stride(hook, ped, to, 1.0, walk_cells(1)) };
+        unsafe { task_stride(hook, ped, to, 1.0, FOREVER) };
         let now = unsafe { status_of(hook, ped, names) };
         let state = unsafe { ped_state(hook, ped) };
         peds.push(Trialled {
@@ -2515,6 +2648,7 @@ unsafe fn start_trial(
                     clear_now(hook, *ped);
                     task_stride(hook, *ped, *point, 1.0, walk_cells(1));
                 }
+                legs::Trial::StraightForever => task_stride(hook, *ped, *point, 1.0, FOREVER),
                 legs::Trial::AnyMeans => task_any_means(hook, *ped, *point, 1.0),
                 legs::Trial::Wander => task_wander(hook, *ped),
                 legs::Trial::FollowPlayer => {
@@ -2537,24 +2671,28 @@ unsafe fn start_trial(
 
 /// Writes down what each ped did in trial `i`, and takes the order back: the
 /// copies are put on their spots again, the pedestrian left to the street.
-unsafe fn end_trial(hook: &Hook, i: usize, peds: &mut Vec<Trialled>, spots: &[(String, Entity, [f32; 3], [f32; 3])], headings: &[(String, f32)]) {
-    let trial = legs::TRIALS[i];
+unsafe fn end_trial(
+    hook: &Hook,
+    (i, of, trial): (usize, usize, legs::Trial),
+    peds: &mut Vec<Trialled>,
+    spots: &[(String, Entity, [f32; 3], [f32; 3])],
+    headings: &[(String, f32)],
+) {
     if peds.is_empty() {
         let why = if trial == legs::Trial::Street {
             "no pedestrian of the street near enough, with flat, open ground beside it"
         } else {
             "no copy to give it to"
         };
-        legs_note(hook, &format!("probe {} of {} ({}): skipped, {why}", i + 1, legs::TRIALS.len(), trial.name()));
+        legs_note(hook, &format!("probe {} of {of} ({}): skipped, {why}", i + 1, trial.name()));
         return;
     }
     for one in peds.drain(..) {
         legs_note(
             hook,
             &format!(
-                "probe {} of {} ({}), {}: {}",
+                "probe {} of {of} ({}), {}: {}",
                 i + 1,
-                legs::TRIALS.len(),
                 trial.name(),
                 one.name,
                 one.tally.describe()
@@ -2582,15 +2720,15 @@ unsafe fn probe_frame(
     hook: &Hook,
     test: &mut LegsTest,
     puppets: &HashMap<String, Puppet>,
-    player: Entity,
-    me: Option<([f32; 3], f32)>,
+    (player, me): (Entity, Option<([f32; 3], f32)>),
+    trials: &'static [legs::Trial],
     now: Instant,
 ) {
     if test.line.is_none() || test.tour_from.is_some() {
         return;
     }
-    if test.probe.laid != test.laid {
-        test.probe = Probe::new(test.laid, now);
+    if test.probe.laid != test.laid || test.probe.trials != trials {
+        test.probe = Probe::new(test.laid, now, trials);
     }
     let copies = test.copies();
     let spots: Vec<(String, Entity, [f32; 3], [f32; 3])> = copies
@@ -2613,7 +2751,7 @@ unsafe fn probe_frame(
                 hook,
                 &format!(
                     "probe begins: {} orders, {:.0} s each, on {} cop{} standing still{}",
-                    legs::TRIALS.len(),
+                    probe.trials.len(),
                     legs::TRIAL_SECONDS,
                     spots.len(),
                     if spots.len() == 1 { "y" } else { "ies" },
@@ -2640,16 +2778,17 @@ unsafe fn probe_frame(
         }
         return;
     };
-    let at = legs::trial_at(now.duration_since(began).as_secs_f32());
+    let of = probe.trials.len();
+    let at = legs::trial_at(now.duration_since(began).as_secs_f32(), of);
     if probe.on != at.map(|(i, _)| i) {
         if let Some(i) = probe.on {
-            unsafe { end_trial(hook, i, &mut probe.peds, &spots, &headings) };
+            unsafe { end_trial(hook, (i, of, probe.trials[i]), &mut probe.peds, &spots, &headings) };
         }
         probe.on = at.map(|(i, _)| i);
         probe.later = false;
         match at {
             Some((i, _)) => {
-                probe.peds = unsafe { start_trial(hook, i, &spots, player, me) };
+                probe.peds = unsafe { start_trial(hook, probe.trials[i], &spots, player, me) };
             }
             None => {
                 legs_note(hook, "probe done: the tour begins");
@@ -2660,7 +2799,7 @@ unsafe fn probe_frame(
         return;
     }
     let Some((i, t)) = at else { return };
-    let names = trial_names(legs::TRIALS[i]);
+    let names = trial_names(probe.trials[i]);
     let later = !probe.later && t >= 1.0;
     probe.later |= later;
     for one in &mut probe.peds {
@@ -2811,7 +2950,7 @@ fn legs_step(
                 test.began = now;
                 test.lap = None;
                 // A new line, new copies: the probe runs again before the tour.
-                test.probe = Probe::new(test.laid, now);
+                test.probe = Probe::new(test.laid, now, test.probe.trials);
                 test.tour_from = None;
                 legs_note(
                     hook,
@@ -2880,6 +3019,7 @@ fn legs_step(
 struct Banner<'a> {
     step: Option<legs::Step>,
     trial: Option<(usize, f32)>,
+    trials: &'static [legs::Trial],
     laid: bool,
     drawn: bool,
     refused: Option<&'a str>,
@@ -2889,7 +3029,7 @@ struct Banner<'a> {
 /// which of the probe's orders) is on and for how long, or what it is waiting
 /// for.
 unsafe fn legs_banner(hook: &Hook, banner: &Banner) {
-    let Banner { step, trial, laid, drawn, refused } = *banner;
+    let Banner { step, trial, trials, laid, drawn, refused } = *banner;
     let width = 0.52;
     let left = (1.0 - width) * 0.5;
     let top = 0.056;
@@ -2904,8 +3044,8 @@ unsafe fn legs_banner(hook: &Hook, banner: &Banner) {
         (None, Some((i, _))) => format!(
             "LEGS TEST   order {} of {}: {}",
             i + 1,
-            legs::TRIALS.len(),
-            legs::TRIALS[i].name()
+            trials.len(),
+            trials.get(i).map_or("", |trial| trial.name())
         ),
         (None, None) => "LEGS TEST".to_string(),
     };
@@ -3261,6 +3401,8 @@ struct Puppet {
     guide_retry: Instant,
     /// Which way the automatic way (`gait=11`) has this double on.
     auto: legs::Auto,
+    /// The extra velocity this frame's push gave it (`gait=12`, `13`).
+    pushed: Option<[f32; 2]>,
 }
 
 /// A puppet drawn for one of the host's own peds or vehicles: what it looked
@@ -4006,6 +4148,7 @@ unsafe fn tick(
             guide: None,
             guide_retry: now,
             auto: legs::Auto::new(AUTO_RUNG.load(Ordering::Relaxed)),
+            pushed: None,
         });
         if !puppet.entity.valid() {
             // A guide outlives no double: a new one gets a new guide.
@@ -4175,7 +4318,7 @@ unsafe fn tick(
             // what the last one left on the ped goes first, its guide too.
             unsafe {
                 clear_tasks(hook, puppet.entity);
-                if matches!(puppet.mode, 2 | 3) {
+                if matches!(puppet.mode, 2 | 3 | 13) {
                     force_motion(hook, puppet.entity, id::MOTION_IDLE);
                 }
                 drop_guide(hook, puppet.entity, puppet.guide.take());
@@ -4221,7 +4364,7 @@ unsafe fn tick(
                             if puppet.stride.is_none() {
                                 keep_task(hook, puppet.entity);
                             }
-                            if mode != 3 {
+                            if !matches!(mode, 3 | 13) {
                                 let cells = walk_cells(mode);
                                 task_stride(hook, puppet.entity, ahead, pace.blend(), cells);
                                 if cfg.legs_test != 0 {
@@ -4237,7 +4380,7 @@ unsafe fn tick(
                                     );
                                 }
                             }
-                            if matches!(mode, 2 | 3) {
+                            if matches!(mode, 2 | 3 | 13) {
                                 force_motion(hook, puppet.entity, motion_of(pace));
                             }
                         }
@@ -4248,7 +4391,7 @@ unsafe fn tick(
                     if puppet.stride.take().is_some() {
                         unsafe {
                             clear_tasks(hook, puppet.entity);
-                            if matches!(mode, 2 | 3) {
+                            if matches!(mode, 2 | 3 | 13) {
                                 force_motion(hook, puppet.entity, id::MOTION_IDLE);
                             }
                         }
@@ -4256,7 +4399,29 @@ unsafe fn tick(
                     }
                 }
             }
-            if puppet.stride.is_some() && mode == 4 {
+            if puppet.stride.is_some() && mode == 13 {
+                // Forced into its gait every frame and pushed onto its spot,
+                // never put on it while it moves (that stops the legs): turned
+                // only when it faces well away from its way.
+                let here = unsafe { coords(hook, puppet.entity) };
+                puppet.pushed = None;
+                unsafe {
+                    if let Some(stride) = &puppet.stride {
+                        force_motion(hook, puppet.entity, motion_of(stride.pace));
+                    }
+                    if settle || apart(here, goal) > legs::PUSH_FAR {
+                        carry_walking(hook, puppet.entity, goal, push);
+                        set_heading(hook, puppet.entity, goal_h);
+                    } else {
+                        if shortest_angle(goal_h - heading(hook, puppet.entity)).abs() > HEADING_SLACK {
+                            set_heading(hook, puppet.entity, goal_h);
+                        }
+                        puppet.pushed = push_double(hook, puppet.entity, goal, false);
+                    }
+                }
+                puppet.p = goal;
+                puppet.h = goal_h;
+            } else if puppet.stride.is_some() && mode == 4 {
                 // On its own legs, and left to them: the engine moves the ped, and
                 // it is put back only when it has strayed.
                 let here = unsafe { coords(hook, puppet.entity) };
@@ -4304,13 +4469,14 @@ unsafe fn tick(
         unsafe { gait_note(hook, puppet, &peer.name, asked, mode, going, goal, cfg, now) };
     }
     if cfg.legs_test != 0 {
-        unsafe { probe_frame(hook, legs_test, puppets, ped, on_foot, now) };
+        unsafe { probe_frame(hook, legs_test, puppets, (ped, on_foot), legs::trials(cfg.legs_test), now) };
         let drawn = [legs_test.uid(), legs_test.uid_far()]
             .iter()
             .any(|uid| puppets.get(uid).is_some_and(|puppet| puppet.entity.valid()));
         let banner = Banner {
             step: legs_at,
             trial: legs_test.probe.showing(now),
+            trials: legs_test.probe.trials,
             laid: legs_test.line.is_some(),
             drawn,
             refused: legs_test.refused.as_deref(),
@@ -4744,7 +4910,7 @@ mod tests {
             assert_eq!(u64::from(joaat(&format!("TASK_{name}"))), plain, "{name}");
         }
         // Each order the probe gives reads its status under its own names.
-        for trial in legs::TRIALS {
+        for trial in legs::ALL_TRIALS {
             let (script, plain) = trial_names(trial);
             assert_ne!(script, plain);
         }
