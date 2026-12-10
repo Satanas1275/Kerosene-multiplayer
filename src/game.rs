@@ -709,7 +709,17 @@ struct Guide {
     /// The pace the double was last ordered after it at (`8`, `9`), and when.
     pace: Option<Pace>,
     at: Instant,
+    /// When the order is next checked to still be on (see [`GUIDE_CHECK`]),
+    /// and since when the peer has been moving without a stop.
+    check: Instant,
+    moving: Option<Instant>,
 }
+
+/// How often a double following its guide is checked to still be walking,
+/// while its peer moves: an order the game has dropped is given again.  A peer
+/// that has just set off is not checked: its double has not stepped yet.
+const GUIDE_CHECK: Duration = Duration::from_secs(3);
+const GUIDE_SET_OFF: Duration = Duration::from_secs(1);
 
 /// What makes a guide invisible and keeps it out of the world's way: Kerosene's
 /// own way of hiding a ped (`game.cpp`, `hide`), and nothing it could react to.
@@ -814,7 +824,7 @@ unsafe fn guided_frame(
                         (10, None) => format!("guide for {name}: made and hidden, but the game gave no group to put the double in"),
                         _ => format!("guide for {name}: made and hidden (frozen, no collision)"),
                     });
-                    puppet.guide = Some(Guide { ped, group, put: goal, pace: None, at: now });
+                    puppet.guide = Some(Guide { ped, group, put: goal, pace: None, at: now, check: now, moving: None });
                 }
                 Err(why) => say(&format!("no guide for {name}: {why}")),
             }
@@ -842,10 +852,29 @@ unsafe fn guided_frame(
     }
     // The follow order: given when the peer first moves, and again when its
     // pace changes.  It is never taken back while the way lasts: a peer who
-    // stops has its guide on its spot, and the double stops beside it.
+    // stops has its guide on its spot, and the double stops beside it.  Every
+    // few seconds of walking the engine is asked whether the double still
+    // walks; one that shows nothing at all has had its order dropped.
+    let mut again = false;
+    guide.moving = if going.is_some() { Some(guide.moving.unwrap_or(now)) } else { None };
+    if mode != 10
+        && guide.pace.is_some()
+        && guide.moving.is_some_and(|since| now >= since + GUIDE_SET_OFF)
+        && now >= guide.at + GUIDE_CHECK
+        && now >= guide.check
+    {
+        guide.check = now + GUIDE_CHECK;
+        let (speed, mbr, walk, run, sprint) = unsafe { gait_now(hook, puppet.entity) };
+        // Not the speed: a double held on its path is pushed along it, and
+        // reads as moving whether or not its legs do.
+        again = !(walk || run || sprint) && mbr < 0.1;
+        if again {
+            say(&format!("order to {name} gait={mode} again: the engine reports no walk ({speed:.2} m/s, move blend {mbr:.2})"));
+        }
+    }
     if mode != 10
         && let Some(pace) = going
-        && guide.pace != Some(pace)
+        && (again || guide.pace != Some(pace))
         && now >= guide.at + STRIDE_PAUSE
     {
         unsafe {
