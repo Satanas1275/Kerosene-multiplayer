@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -897,6 +897,7 @@ unsafe fn gait_note(
     hook: &Hook,
     puppet: &mut Puppet,
     name: &str,
+    asked: u8,
     mode: u8,
     going: Option<Pace>,
     goal: [f32; 3],
@@ -922,14 +923,56 @@ unsafe fn gait_note(
             None => format!(", {:.1} m from its guide", flat(here, guide.put)),
         },
     };
+    // The automatic way says which way it has the double on: `11>8`.
+    let gait = if asked == legs::AUTO { format!("{asked}>{mode}") } else { mode.to_string() };
     legs_note(
         hook,
         &format!(
-            "double {name} gait={mode} {pace:?} peer {:.2} m/s, {:.2} m off{guide}: {report}",
+            "double {name} gait={gait} {pace:?} peer {:.2} m/s, {:.2} m off{guide}: {report}",
             puppet.pacer.speed(),
             apart(here, goal)
         ),
     );
+}
+
+/// The rung of the automatic way's ladder the last double had to go down
+/// to: where a new double starts, since a way this game refused once it
+/// refuses again.
+static AUTO_RUNG: AtomicUsize = AtomicUsize::new(0);
+
+/// The automatic way's watch over one double (`gait=11`): whether the way it
+/// is on shows a walk while its peer moves, and the next way down when it
+/// does not (see `legs::Auto`).
+unsafe fn auto_frame(hook: &Hook, puppet: &mut Puppet, name: &str, mode: u8, going: Option<Pace>, note: bool, now: Instant) {
+    if puppet.auto.settled() {
+        return;
+    }
+    let ordered = if legs::guided(mode) {
+        puppet.guide.as_ref().is_some_and(|guide| guide.group.is_some() || guide.pace.is_some())
+    } else {
+        puppet.stride.is_some()
+    };
+    // What the engine reports is read only while it can decide something.
+    let legs_now = ordered && going.is_some() && {
+        let (_, mbr, walk, run, sprint) = unsafe { gait_now(hook, puppet.entity) };
+        walk || run || sprint || mbr >= 0.5
+    };
+    let say = |line: &str| if note { legs_note(hook, line) } else { log_line(hook, line) };
+    match puppet.auto.judge(ordered, going.is_some(), legs_now, now) {
+        legs::Turn::Wait => {}
+        legs::Turn::Keep(kept) => say(&format!(
+            "automatic: gait={kept} gives {name} legs here, and is kept ({})",
+            legs::way_name(kept)
+        )),
+        legs::Turn::Next { from, to } => {
+            AUTO_RUNG.fetch_max(puppet.auto.rung(), Ordering::Relaxed);
+            say(&format!(
+                "automatic: gait={from} gave {name} no legs in {:.1} s of walking; now gait={to} ({})",
+                legs::JUDGE,
+                legs::way_name(to)
+            ));
+        }
+    }
 }
 
 /// Takes a double's guide away, and the group they were in.
@@ -2409,7 +2452,7 @@ unsafe fn start_trial(
         let state = unsafe { ped_state(hook, ped) };
         peds.push(Trialled {
             uid: String::new(),
-            name: "a pedestrian",
+            name: "the pedestrian",
             ped,
             tally: legs::Tally::new(start, Some(to), now),
         });
@@ -2468,14 +2511,14 @@ unsafe fn end_trial(hook: &Hook, i: usize, peds: &mut Vec<Trialled>, spots: &[(S
         } else {
             "no copy to give it to"
         };
-        legs_note(hook, &format!("probe {} of {}: {}: skipped, {why}", i + 1, legs::TRIALS.len(), trial.name()));
+        legs_note(hook, &format!("probe {} of {} ({}): skipped, {why}", i + 1, legs::TRIALS.len(), trial.name()));
         return;
     }
     for one in peds.drain(..) {
         legs_note(
             hook,
             &format!(
-                "probe {} of {}: {} on {}: {}",
+                "probe {} of {} ({}), {}: {}",
                 i + 1,
                 legs::TRIALS.len(),
                 trial.name(),
@@ -3179,6 +3222,8 @@ struct Puppet {
     /// making one again if the game would not.
     guide: Option<Guide>,
     guide_retry: Instant,
+    /// Which way the automatic way (`gait=11`) has this double on.
+    auto: legs::Auto,
 }
 
 /// A puppet drawn for one of the host's own peds or vehicles: what it looked
@@ -3923,6 +3968,7 @@ unsafe fn tick(
             seat_at: now,
             guide: None,
             guide_retry: now,
+            auto: legs::Auto::new(AUTO_RUNG.load(Ordering::Relaxed)),
         });
         if !puppet.entity.valid() {
             // A guide outlives no double: a new one gets a new guide.
@@ -4080,6 +4126,10 @@ unsafe fn tick(
         }
         let going = puppet.pacer.pace(now);
         let velocity = puppet.glide.velocity();
+        // The automatic way (`gait=11`, in the settings or the legs test's
+        // tour) puts each double on the way it has found for it.
+        let asked = mode;
+        let mode = if asked == legs::AUTO { puppet.auto.mode() } else { asked };
         // Set when the ped must be put on its spot whether or not that spot
         // has moved: its legs may have carried it off.
         let mut settle = false;
@@ -4115,104 +4165,106 @@ unsafe fn tick(
                     now,
                 )
             };
-            unsafe { gait_note(hook, puppet, &peer.name, mode, going, goal, cfg, now) };
-            continue;
-        }
-        match going.filter(|_| mode != 0) {
-            Some(pace) => {
-                let way = velocity[1].atan2(velocity[0]);
-                let due = match &puppet.stride {
-                    None => true,
-                    Some(stride) => {
-                        now >= stride.at + STRIDE_PAUSE
-                            && (stride.pace != pace
-                                || shortest_angle(way - stride.way).abs() > STRIDE_TURN
-                                || now >= stride.at + STRIDE_RENEW
-                                || flat(goal, stride.to) < STRIDE_LEFT)
-                    }
-                };
-                if due && let Some(ahead) = puppet.glide.carrot(STRIDE_AHEAD) {
-                    unsafe {
-                        if puppet.stride.is_none() {
-                            keep_task(hook, puppet.entity);
+        } else {
+            match going.filter(|_| mode != 0) {
+                Some(pace) => {
+                    let way = velocity[1].atan2(velocity[0]);
+                    let due = match &puppet.stride {
+                        None => true,
+                        Some(stride) => {
+                            now >= stride.at + STRIDE_PAUSE
+                                && (stride.pace != pace
+                                    || shortest_angle(way - stride.way).abs() > STRIDE_TURN
+                                    || now >= stride.at + STRIDE_RENEW
+                                    || flat(goal, stride.to) < STRIDE_LEFT)
                         }
-                        if mode != 3 {
-                            let cells = walk_cells(mode);
-                            task_stride(hook, puppet.entity, ahead, pace.blend(), cells);
-                            if cfg.legs_test != 0 {
-                                // Whether the engine took it at all, in the
-                                // very frame it was given.
-                                let status = walk_status(hook, puppet.entity);
-                                legs_note(
-                                    hook,
-                                    &format!(
-                                        "order to {} gait={mode} {pace:?} (time {}, last cell {:.1}): status {status} at once",
-                                        peer.name, cells.time, cells.last
-                                    ),
-                                );
+                    };
+                    if due && let Some(ahead) = puppet.glide.carrot(STRIDE_AHEAD) {
+                        unsafe {
+                            if puppet.stride.is_none() {
+                                keep_task(hook, puppet.entity);
+                            }
+                            if mode != 3 {
+                                let cells = walk_cells(mode);
+                                task_stride(hook, puppet.entity, ahead, pace.blend(), cells);
+                                if cfg.legs_test != 0 {
+                                    // Whether the engine took it at all, in the
+                                    // very frame it was given.
+                                    let status = walk_status(hook, puppet.entity);
+                                    legs_note(
+                                        hook,
+                                        &format!(
+                                            "order to {} gait={mode} {pace:?} (time {}, last cell {:.1}): status {status} at once",
+                                            peer.name, cells.time, cells.last
+                                        ),
+                                    );
+                                }
+                            }
+                            if matches!(mode, 2 | 3) {
+                                force_motion(hook, puppet.entity, motion_of(pace));
                             }
                         }
-                        if matches!(mode, 2 | 3) {
-                            force_motion(hook, puppet.entity, motion_of(pace));
-                        }
+                        puppet.stride = Some(Stride { pace, way, at: now, to: ahead });
                     }
-                    puppet.stride = Some(Stride { pace, way, at: now, to: ahead });
+                }
+                None => {
+                    if puppet.stride.take().is_some() {
+                        unsafe {
+                            clear_tasks(hook, puppet.entity);
+                            if matches!(mode, 2 | 3) {
+                                force_motion(hook, puppet.entity, id::MOTION_IDLE);
+                            }
+                        }
+                        settle = true;
+                    }
                 }
             }
-            None => {
-                if puppet.stride.take().is_some() {
+            if puppet.stride.is_some() && mode == 4 {
+                // On its own legs, and left to them: the engine moves the ped, and
+                // it is put back only when it has strayed.
+                let here = unsafe { coords(hook, puppet.entity) };
+                if apart(here, goal) > LOOSE_GAP {
                     unsafe {
-                        clear_tasks(hook, puppet.entity);
-                        if matches!(mode, 2 | 3) {
-                            force_motion(hook, puppet.entity, id::MOTION_IDLE);
+                        carry_walking(hook, puppet.entity, goal, push);
+                        set_heading(hook, puppet.entity, goal_h);
+                    }
+                }
+                puppet.p = goal;
+                puppet.h = goal_h;
+            } else if puppet.stride.is_some() {
+                // Walking on its task and held on the segment, every frame, moved
+                // or not: a double whose peer has just stopped steps on the spot
+                // for a moment instead of walking off towards the far point.
+                puppet.p = goal;
+                puppet.h = goal_h;
+                unsafe {
+                    if mode == 5 {
+                        place_walking(hook, puppet.entity, goal);
+                    } else {
+                        carry_walking(hook, puppet.entity, goal, push);
+                    }
+                    set_heading(hook, puppet.entity, goal_h);
+                    if mode == 3 {
+                        // With no task to keep the state up, it is asked for on
+                        // every frame (without a reset, so the clip runs on).
+                        if let Some(stride) = &puppet.stride {
+                            force_motion(hook, puppet.entity, motion_of(stride.pace));
                         }
                     }
-                    settle = true;
                 }
-            }
-        }
-        if puppet.stride.is_some() && mode == 4 {
-            // On its own legs, and left to them: the engine moves the ped, and
-            // it is put back only when it has strayed.
-            let here = unsafe { coords(hook, puppet.entity) };
-            if apart(here, goal) > LOOSE_GAP {
+            } else if settle || moved {
+                puppet.p = goal;
+                puppet.h = goal_h;
                 unsafe {
-                    carry_walking(hook, puppet.entity, goal, push);
+                    carry(hook, puppet.entity, goal, push);
                     set_heading(hook, puppet.entity, goal_h);
                 }
             }
-            puppet.p = goal;
-            puppet.h = goal_h;
-        } else if puppet.stride.is_some() {
-            // Walking on its task and held on the segment, every frame, moved
-            // or not: a double whose peer has just stopped steps on the spot
-            // for a moment instead of walking off towards the far point.
-            puppet.p = goal;
-            puppet.h = goal_h;
-            unsafe {
-                if mode == 5 {
-                    place_walking(hook, puppet.entity, goal);
-                } else {
-                    carry_walking(hook, puppet.entity, goal, push);
-                }
-                set_heading(hook, puppet.entity, goal_h);
-                if mode == 3 {
-                    // With no task to keep the state up, it is asked for on
-                    // every frame (without a reset, so the clip runs on).
-                    if let Some(stride) = &puppet.stride {
-                        force_motion(hook, puppet.entity, motion_of(stride.pace));
-                    }
-                }
-            }
-        } else if settle || moved {
-            puppet.p = goal;
-            puppet.h = goal_h;
-            unsafe {
-                carry(hook, puppet.entity, goal, push);
-                set_heading(hook, puppet.entity, goal_h);
-            }
         }
-        unsafe { gait_note(hook, puppet, &peer.name, mode, going, goal, cfg, now) };
+        if asked == legs::AUTO {
+            unsafe { auto_frame(hook, puppet, &peer.name, mode, going, cfg.legs_test != 0, now) };
+        }
+        unsafe { gait_note(hook, puppet, &peer.name, asked, mode, going, goal, cfg, now) };
     }
     if cfg.legs_test != 0 {
         unsafe { probe_frame(hook, legs_test, puppets, ped, on_foot, now) };

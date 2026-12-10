@@ -167,11 +167,12 @@ fn step(pace: Option<Pace>, speed: f32) -> Option<Pace> {
 /// (`TASK_FOLLOW_TO_OFFSET_OF_ENTITY`) and are members of the player's ped
 /// group.  So the tour starts with the double following a hidden guide, on
 /// that order (`8`, `9`) and as the guide's group (`10`), then the forced
-/// locomotion state, then the carried double to compare.
-pub const TOUR: [u8; 5] = [8, 9, 10, 3, 0];
+/// locomotion state, then the automatic way (which finds one of them by
+/// itself), then the carried double to compare.
+pub const TOUR: [u8; 6] = [8, 9, 10, 3, AUTO, 0];
 /// The same, followed by the walk orders, for a game that takes them
 /// (`legs_test=2`).
-pub const LONG_TOUR: [u8; 10] = [8, 9, 10, 3, 0, 1, 4, 5, 2, 6];
+pub const LONG_TOUR: [u8; 11] = [8, 9, 10, 3, AUTO, 0, 1, 4, 5, 2, 6];
 /// How long the test stays on one way, in seconds: one lap of the line.
 pub const LAP: f32 = 24.0;
 /// The line the test double goes up and down, in metres, and how far in front
@@ -202,6 +203,7 @@ pub fn way_name(mode: u8) -> &'static str {
         8 => "follows a hidden guide (follow order), held on its path",
         9 => "follows a hidden guide (follow order), on its own legs",
         10 => "follows a hidden guide as its group leader, on its own legs",
+        AUTO => "automatic: the walk order, or the first guided way that gives legs",
         _ => "unknown",
     }
 }
@@ -209,6 +211,96 @@ pub fn way_name(mode: u8) -> &'static str {
 /// Whether `gait=mode` walks the double after a hidden guide.
 pub fn guided(mode: u8) -> bool {
     matches!(mode, 8..=10)
+}
+
+// ---- `gait=11`: whichever way gives legs here ----------------------------------
+//
+// The walk order gives a double legs on one emulator and is refused on another
+// (larp), so the automatic way finds out on the machine it runs on: it gives
+// the walk order, and a double whose engine reports no walk while its peer
+// keeps moving is moved down the ladder to the next way.  The first way that
+// shows a walk is kept, and a new double starts where the last one had to go.
+
+/// `gait=` for the automatic way.
+pub const AUTO: u8 = 11;
+/// The ways it tries, in order: the walk order, the guided ways, and the
+/// carried double when none of them gives legs.
+pub const LADDER: [u8; 5] = [1, 8, 9, 10, 0];
+/// How long a way is watched, in seconds of the peer moving with the way's
+/// order on the double, before it is given up.
+pub const JUDGE: f32 = 1.5;
+
+/// An automatic double: which rung of [`LADDER`] it is on, and how long that
+/// rung has been watched without a walk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Auto {
+    rung: usize,
+    watched: f32,
+    last: Option<Instant>,
+    settled: bool,
+}
+
+/// What [`Auto::judge`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// Nothing yet.
+    Wait,
+    /// This way gives legs: kept.
+    Keep(u8),
+    /// This way gave none in time: the next is tried (the last is kept).
+    Next { from: u8, to: u8 },
+}
+
+impl Auto {
+    /// An automatic double starting on rung `rung` (where the last one had to
+    /// go: a way this machine refused once, it refuses again).
+    pub fn new(rung: usize) -> Auto {
+        let rung = rung.min(LADDER.len() - 1);
+        Auto { rung, watched: 0.0, last: None, settled: rung == LADDER.len() - 1 }
+    }
+
+    /// The way it is on.
+    pub fn mode(&self) -> u8 {
+        LADDER[self.rung]
+    }
+
+    pub fn rung(&self) -> usize {
+        self.rung
+    }
+
+    /// Whether its way is decided (it walks, or nothing below it is left).
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
+
+    /// One frame: whether the way's order is on the double (or its group
+    /// made), whether its peer moves, and whether the engine reports legs (a
+    /// walk, a run or a sprint, or a desired move blend of 0.5 or more).
+    pub fn judge(&mut self, ordered: bool, moving: bool, legs: bool, now: Instant) -> Turn {
+        if self.settled {
+            return Turn::Wait;
+        }
+        // Frames are counted, not a span of time: a peer that walks in short
+        // bursts is watched over all of them.
+        let dt = self.last.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32().min(0.1));
+        self.last = Some(now);
+        if !(ordered && moving) {
+            return Turn::Wait;
+        }
+        if legs {
+            self.settled = true;
+            return Turn::Keep(self.mode());
+        }
+        self.watched += dt;
+        if self.watched < JUDGE {
+            return Turn::Wait;
+        }
+        let from = self.mode();
+        self.rung = (self.rung + 1).min(LADDER.len() - 1);
+        self.watched = 0.0;
+        self.settled = self.rung == LADDER.len() - 1;
+        Turn::Next { from, to: self.mode() }
+    }
 }
 
 // ---- The probe -----------------------------------------------------------------
@@ -283,7 +375,7 @@ pub fn probe_seconds() -> f32 {
 pub fn trial_at(elapsed: f32) -> Option<(usize, f32)> {
     let elapsed = elapsed.max(0.0);
     let i = (elapsed / TRIAL_SECONDS).floor() as usize;
-    (i < TRIALS.len()).then(|| (i, elapsed - i as f32 * TRIAL_SECONDS))
+    (i < TRIALS.len()).then_some((i, elapsed - i as f32 * TRIAL_SECONDS))
 }
 
 /// Where a copy standing at `s` metres along a line is sent in a trial:
@@ -711,8 +803,8 @@ mod tests {
         }
         // The short tour starts with the guided ways, the carried double last;
         // the long one adds the walk orders after it.
-        assert_eq!(TOUR, [8, 9, 10, 3, 0]);
-        assert_eq!(LONG_TOUR[..5], TOUR);
+        assert_eq!(TOUR, [8, 9, 10, 3, AUTO, 0]);
+        assert_eq!(LONG_TOUR[..6], TOUR);
         let mut all = LONG_TOUR.to_vec();
         all.sort_unstable();
         all.dedup();
@@ -720,9 +812,14 @@ mod tests {
         for mode in all {
             assert_ne!(way_name(mode), "unknown");
         }
-        assert_eq!(way_name(11), "unknown");
+        assert_eq!(way_name(12), "unknown");
         assert!(TOUR.iter().take(3).all(|&m| guided(m)));
-        assert!(!guided(0) && !guided(1) && !guided(3) && !guided(7) && !guided(11));
+        assert!(!guided(0) && !guided(1) && !guided(3) && !guided(7) && !guided(AUTO));
+        // Every way the automatic one may land on is a way of its own.
+        for mode in LADDER {
+            assert_ne!(way_name(mode), "unknown");
+            assert_ne!(mode, AUTO);
+        }
         let step = tour(LAP + 4.0, &TOUR);
         assert_eq!((step.lap, step.way, step.mode), (1, 1, 9));
         assert!((step.t - 4.0).abs() < 1e-4 && (step.left - (LAP - 4.0)).abs() < 1e-4);
@@ -824,6 +921,106 @@ mod tests {
         let mut tally = Tally::new(start, to, (7, 7));
         tally.sample([f32::NAN, 0.0, 0.0], f32::NAN, f32::INFINITY, false);
         assert_eq!(tally.verdict(), Verdict::Nothing);
+    }
+
+    /// Frames of 1/27 s from `start`, for `seconds`.
+    fn frames(start: Instant, seconds: f32) -> Vec<Instant> {
+        (0..(seconds * 27.0) as u32).map(|i| start + Duration::from_secs_f32(i as f32 / 27.0)).collect()
+    }
+
+    #[test]
+    fn the_automatic_way_keeps_the_walk_order_where_it_gives_legs() {
+        let start = Instant::now();
+        let mut auto = Auto::new(0);
+        assert_eq!(auto.mode(), 1);
+        let mut turns = Vec::new();
+        for (i, now) in frames(start, 5.0).into_iter().enumerate() {
+            // The engine reports a walk a few frames after the order.
+            let turn = auto.judge(true, true, i > 6, now);
+            if turn != Turn::Wait {
+                turns.push(turn);
+            }
+        }
+        assert_eq!(turns, [Turn::Keep(1)]);
+        assert!(auto.settled());
+        assert_eq!(auto.mode(), 1);
+    }
+
+    #[test]
+    fn the_automatic_way_goes_down_the_ladder_until_a_way_gives_legs() {
+        let start = Instant::now();
+        let mut auto = Auto::new(0);
+        let mut turns = Vec::new();
+        let mut on_8_since = None;
+        for now in frames(start, 10.0) {
+            // Only the follow order after the guide gives legs, and only a few
+            // frames after it is given.
+            if auto.mode() == 8 && on_8_since.is_none() {
+                on_8_since = Some(now);
+            }
+            let legs = on_8_since.is_some_and(|since| now.duration_since(since) > Duration::from_millis(300));
+            let turn = auto.judge(true, true, legs, now);
+            if turn != Turn::Wait {
+                turns.push((turn, now.duration_since(start).as_secs_f32()));
+            }
+        }
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        assert_eq!(turns[0].0, Turn::Next { from: 1, to: 8 });
+        // Given up after JUDGE seconds of watching, not before.
+        assert!((turns[0].1 - JUDGE).abs() < 0.1, "{turns:?}");
+        assert_eq!(turns[1].0, Turn::Keep(8));
+        assert_eq!(auto.mode(), 8);
+        assert_eq!(auto.rung(), 1);
+    }
+
+    #[test]
+    fn the_automatic_way_only_watches_a_moving_peer_with_an_order_on() {
+        let start = Instant::now();
+        let mut auto = Auto::new(0);
+        // A peer standing still, or a double with no order yet, says nothing
+        // about the way, however long it lasts.
+        for (i, now) in frames(start, 6.0).into_iter().enumerate() {
+            let turn = auto.judge(i % 2 == 0, i % 2 == 1, false, now);
+            assert_eq!(turn, Turn::Wait);
+        }
+        assert_eq!(auto.mode(), 1);
+        // A peer walking in bursts of half a second is watched over all of
+        // them: the way is given up after three bursts or so, not never.
+        let later = start + Duration::from_secs(10);
+        let mut gave_up = None;
+        for (i, now) in frames(later, 6.0).into_iter().enumerate() {
+            let moving = (i / 13) % 2 == 0;
+            if let Turn::Next { from, to } = auto.judge(true, moving, false, now) {
+                gave_up = Some((from, to, now.duration_since(later).as_secs_f32()));
+                break;
+            }
+        }
+        let (from, to, at) = gave_up.expect("given up");
+        assert_eq!((from, to), (1, 8));
+        assert!(at > 2.0 && at < 3.5, "after about three bursts: {at}");
+    }
+
+    #[test]
+    fn the_automatic_way_ends_on_the_carried_double_when_nothing_gives_legs() {
+        let start = Instant::now();
+        let mut auto = Auto::new(0);
+        let mut tried = vec![auto.mode()];
+        for now in frames(start, 20.0) {
+            if let Turn::Next { to, .. } = auto.judge(true, true, false, now) {
+                tried.push(to);
+            }
+        }
+        assert_eq!(tried, LADDER);
+        assert!(auto.settled());
+        assert_eq!(auto.mode(), 0);
+        // A double made after that starts where the last one ended up.
+        let next = Auto::new(auto.rung());
+        assert!(next.settled());
+        assert_eq!(next.mode(), 0);
+        assert_eq!(Auto::new(99).mode(), 0);
+        let mid = Auto::new(2);
+        assert_eq!(mid.mode(), 9);
+        assert!(!mid.settled());
     }
 
     #[test]

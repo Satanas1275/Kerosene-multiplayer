@@ -67,7 +67,8 @@ pub struct Config {
     /// bodyguards are given, after a hidden guide that goes ahead of the
     /// double, which is held on its path.  `9`: the same on its own legs, put
     /// back when it strays.  `10`: the double in the hidden guide's ped group,
-    /// on its own legs.
+    /// on its own legs.  `11`: automatic: `1`, or the first of `8`, `9`, `10`
+    /// that shows a walk where the game refuses it, or `0` when none does.
     pub gait: u8,
     /// The legs test: a double of the mod's own walks, runs and sprints in
     /// front of the player, with no lobby, while the ways of giving it legs
@@ -173,7 +174,7 @@ impl Config {
                 }
                 "gait" | "puppet_gait" => {
                     if let Ok(n) = value.parse::<u8>() {
-                        cfg.gait = n.min(10);
+                        cfg.gait = n.min(crate::legs::AUTO);
                     }
                 }
                 "legs_test" => {
@@ -265,15 +266,17 @@ impl Config {
              # 8: it follows a hidden guide that goes ahead of it, on the order\n\
              # Kerosene's bodyguards follow you on, and is held on its path.\n\
              # 9: the same on its own legs, put back when it strays.  10: it is\n\
-             # in the hidden guide's ped group, on its own legs.\n\
+             # in the hidden guide's ped group, on its own legs.  11: automatic:\n\
+             # 1, or where the game refuses its walk order the first of 8, 9\n\
+             # and 10 that shows a walk (0 if none does).\n\
              gait={}\n\
              # The legs test, for one player and no lobby: 1 first tries a few\n\
              # movement orders on two doubles of the mod's own (and one on a\n\
              # pedestrian), then makes them walk, run and sprint in front of\n\
-             # you while gaits 8, 9, 10, 3 and 0 are tried in turn, and writes\n\
-             # what the engine makes of each to Multi\\legs-test.log.  2 adds\n\
-             # the walk orders 1, 4, 5, 2 and 6 after them.  Read when the game\n\
-             # starts.\n\
+             # you while gaits 8, 9, 10, 3, 11 and 0 are tried in turn, and\n\
+             # writes what the engine makes of each to Multi\\legs-test.log.\n\
+             # 2 adds the walk orders 1, 4, 5, 2 and 6 after them.  Read when\n\
+             # the game starts.\n\
              legs_test={}\n\
 ",
             if c.enabled { 1 } else { 0 },
@@ -427,7 +430,8 @@ mod tests {
         assert_eq!(Config::parse("gait=2\n").gait, 2);
         assert_eq!(Config::parse("puppet_gait=9\n").gait, 9);
         assert_eq!(Config::parse("gait=10\n").gait, 10);
-        assert_eq!(Config::parse("gait=99\n").gait, 10);
+        assert_eq!(Config::parse("gait=11\n").gait, 11);
+        assert_eq!(Config::parse("gait=99\n").gait, 11);
         // The legs test is off unless the file turns it on.
         assert_eq!(Config::default().legs_test, 0);
         assert_eq!(Config::parse("legs_test=1\n").legs_test, 1);
