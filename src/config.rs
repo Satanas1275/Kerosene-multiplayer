@@ -57,6 +57,11 @@ pub struct Config {
     /// Seat a driver in every replicated car and let it drive the packet's
     /// route, so the wheels and the engine are the game's.
     pub drivers: bool,
+    /// How a remote player's double is given legs while its peer moves.
+    /// `0`: carried on the segment, no task (it slides).  `1`: a long walk
+    /// task, kept alive by a placement that keeps tasks.  `2`: that, and the
+    /// locomotion state forced as well.  `3`: the forced state alone.
+    pub gait: u8,
 }
 
 impl Default for Config {
@@ -83,6 +88,7 @@ impl Default for Config {
             local_population: false,
             peds_walk: true,
             drivers: true,
+            gait: 1,
         }
     }
 }
@@ -150,6 +156,11 @@ impl Config {
                 }
                 "drivers" | "driver" => {
                     cfg.drivers = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "gait" | "puppet_gait" => {
+                    if let Ok(n) = value.parse::<u8>() {
+                        cfg.gait = n.min(3);
+                    }
                 }
                 _ => {}
             }
@@ -226,10 +237,11 @@ impl Config {
              # carried from packet to packet.  0: carried, no tasks.\n\
              peds_walk={}\n\
              drivers={}\n\
-             # Walk a remote player's double with a task instead of carrying it.\n\
-             # An experiment: 1 asks the engine to move it on its own legs (and a\n\
-             # ped that ignores the task stands while the packets walk away), 0\n\
-             # carries it on the segment, which is smooth but slides.\n\
+             # A remote player's legs.  0: the double is carried and slides.\n\
+             # 1: it is given a long walk task and placed without losing it.\n\
+             # 2: the same, with the locomotion state forced too.  3: the\n\
+             # forced state alone.  ViceHook.log says what the engine makes of it.\n\
+             gait={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -250,6 +262,7 @@ impl Config {
             if c.local_population { 1 } else { 0 },
             if c.peds_walk { 1 } else { 0 },
             if c.drivers { 1 } else { 0 },
+            c.gait,
         )
     }
 }
@@ -374,6 +387,12 @@ mod tests {
         assert!(!c.peds_walk);
         assert!(!c.drivers);
         assert!(Config::parse("walk=1\ndriver=1\n").peds_walk);
+        // A double walks on a task unless the file says otherwise.
+        assert_eq!(Config::default().gait, 1);
+        assert_eq!(Config::parse("gait=0\n").gait, 0);
+        assert_eq!(Config::parse("gait=2\n").gait, 2);
+        assert_eq!(Config::parse("puppet_gait=9\n").gait, 3);
+        assert_eq!(Config::parse("gait=walk\n").gait, 1);
     }
 
     #[test]

@@ -195,6 +195,30 @@ mod id {
     // Making a puppet *do* something: the engine only animates what it moves
     // itself, so a replicated ped is tasked to walk and a car is driven.
     pub const TASK_GO_STRAIGHT_TO_COORD: u64 = 0xB0E1_9074_2894_A84B;
+    // A double's gait: the walk task again, this time left alive between two
+    // placements, and what the engine says the ped is doing with it.
+    pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
+    pub const SET_PED_KEEP_TASK: u64 = 0xF043_FD10_68E2_C789;
+    pub const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
+    pub const IS_PED_WALKING: u64 = 0xD464_F8E5_21B3_E7B4;
+    pub const IS_PED_RUNNING: u64 = 0xE890_D75D_3AD7_9003;
+    pub const IS_PED_SPRINTING: u64 = 0xD3F0_3E97_A81B_A832;
+    pub const GET_PED_DESIRED_MOVE_BLEND_RATIO: u64 = 0x357A_EC12_7AE8_2B59;
+    pub const GET_SCRIPT_TASK_STATUS: u64 = 0x79CD_772A_880E_4147;
+    /// `joaat("SCRIPT_TASK_GO_STRAIGHT_TO_COORD")`: the earlier engines name a
+    /// script task with the `SCRIPT_` prefix when its status is asked for, and
+    /// answer `7` for a name the ped has no task under.  The status asked with
+    /// `joaat("TASK_GO_STRAIGHT_TO_COORD")` was therefore `7` whatever the ped
+    /// was doing.
+    pub const SCRIPT_TASK_WALK_NAME: u64 = 0x7D8F_4411;
+    /// Forces the locomotion clip itself (`gait=2` and `3`), by the names the
+    /// earlier engines use: `joaat("motionstate_walk")` and its siblings.
+    /// Unchecked on this build.
+    pub const FORCE_PED_MOTION_STATE: u64 = 0xB0A8_F235_0D76_9A2F;
+    pub const MOTION_WALK: u64 = 0xD827_C3DB;
+    pub const MOTION_RUN: u64 = 0xFFF7_E7A4;
+    pub const MOTION_SPRINT: u64 = 0xBD88_17DB;
+    pub const MOTION_IDLE: u64 = 0x9072_A713;
     pub const TASK_VEHICLE_DRIVE_TO_COORD: u64 = 0x9A62_8858_1D5D_55D0;
     pub const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
     pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
@@ -320,7 +344,7 @@ unsafe fn place(hook: &Hook, e: Entity, p: [f32; 3]) {
         call(
             hook,
             id::SET_ENTITY_COORDS_NO_OFFSET,
-            &[a, b, xy, zw, 0, 0, 0],
+            &[a, b, xy, zw, 0, 0, 0, NO_RADIUS],
         );
         // `SET_ENTITY_VELOCITY` takes a whole vector: the z cell was missing,
         // so the engine read whatever the previous native left on the stack
@@ -341,8 +365,99 @@ unsafe fn carry(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
     let zw = p[2].to_bits() as u64;
     let vxy = (v[0].to_bits() as u64) | ((v[1].to_bits() as u64) << 32);
     unsafe {
-        call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 0, 0, 0]);
+        call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 0, 0, 0, NO_RADIUS]);
         call(hook, id::SET_ENTITY_VELOCITY, &[a, b, vxy, v[2].to_bits() as u64]);
+    }
+}
+
+/// The last cell of `SET_ENTITY_COORDS_NO_OFFSET`: the native takes three flags
+/// *and a float* after the position (`Entity, Vector3, BOOL, BOOL, BOOL,
+/// float` in ViceHook's `natives.h`), and Kerosene passes `-1.0` there in every
+/// call it makes.  With the cell missing the engine read whatever the previous
+/// native had pushed.
+const NO_RADIUS: u64 = (-1.0f32).to_bits() as u64;
+
+/// [`carry`] for a ped that is walking on a task: the same placement, with the
+/// native's first two flags set.  They are the engine's "keep the tasks" and
+/// "keep the IK" (the order the earlier engines have, and the values Kerosene's
+/// own per-frame placement of a running ped uses: `TRUE, TRUE, FALSE, -1.0`).
+/// With them at `0` every placement throws the ped's tasks away, which is why a
+/// double that was given a walk *and* placed once per frame never took a step.
+unsafe fn carry_walking(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
+    let [a, b] = e.cells();
+    let xy = (p[0].to_bits() as u64) | ((p[1].to_bits() as u64) << 32);
+    let zw = p[2].to_bits() as u64;
+    let vxy = (v[0].to_bits() as u64) | ((v[1].to_bits() as u64) << 32);
+    unsafe {
+        call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 1, 1, 0, NO_RADIUS]);
+        call(hook, id::SET_ENTITY_VELOCITY, &[a, b, vxy, v[2].to_bits() as u64]);
+    }
+}
+
+/// Ends the ped's tasks, so a peer who stopped is left standing.
+unsafe fn clear_tasks(hook: &Hook, ped: Entity) {
+    let [a, b] = ped.cells();
+    unsafe { call(hook, id::CLEAR_PED_TASKS, &[a, b, 0, 0]) };
+}
+
+/// Lets a double keep the task it is given: nothing in the street may replace
+/// it, and the engine does not drop it when the script that gave it moves on.
+unsafe fn keep_task(hook: &Hook, ped: Entity) {
+    let [a, b] = ped.cells();
+    unsafe { call(hook, id::SET_PED_KEEP_TASK, &[a, b, 1]) };
+}
+
+/// The walk a double is given: `TASK_GO_STRAIGHT_TO_COORD` with the very
+/// arguments Kerosene's lab gives an NPC it wants to see run (`lab.cpp`, the
+/// `run` command): the move-blend ratio itself (1 walks, 2 runs, 3 sprints), a
+/// long time limit, and nothing in the cells this build has not named.
+unsafe fn task_stride(hook: &Hook, ped: Entity, to: [f32; 3], blend: f32) {
+    let [a, b] = ped.cells();
+    unsafe {
+        call(
+            hook,
+            id::TASK_GO_STRAIGHT_TO_COORD,
+            &[
+                a,
+                b,
+                u64::from(to[0].to_bits()),
+                u64::from(to[1].to_bits()),
+                u64::from(to[2].to_bits()),
+                u64::from(blend.to_bits()),
+                20_000,
+                0,
+                0,
+                u64::from(0.5f32.to_bits()),
+                u64::from(0.0f32.to_bits()),
+                0,
+            ],
+        );
+    }
+}
+
+/// Forces the ped's locomotion state, for `gait=2` and `3`.
+unsafe fn force_motion(hook: &Hook, ped: Entity, state: u64) {
+    let [a, b] = ped.cells();
+    unsafe { call(hook, id::FORCE_PED_MOTION_STATE, &[a, b, state, 0, 0, 0]) };
+}
+
+/// What the engine says a double is doing, for the log: its own speed, whether
+/// it calls that walking or running, the blend ratio it wants, and the status
+/// of the walk task under the name the engine files it by.
+unsafe fn gait_report(hook: &Hook, ped: Entity) -> String {
+    let [a, b] = ped.cells();
+    unsafe {
+        let speed = f32::from_bits(cell(hook, id::GET_ENTITY_SPEED, &[a, b]) as u32);
+        let walk = cell(hook, id::IS_PED_WALKING, &[a, b]) & 0xFF;
+        let run = cell(hook, id::IS_PED_RUNNING, &[a, b]) & 0xFF;
+        let sprint = cell(hook, id::IS_PED_SPRINTING, &[a, b]) & 0xFF;
+        let want =
+            f32::from_bits(cell(hook, id::GET_PED_DESIRED_MOVE_BLEND_RATIO, &[a, b]) as u32);
+        let task =
+            cell(hook, id::GET_SCRIPT_TASK_STATUS, &[a, b, id::SCRIPT_TASK_WALK_NAME, 0]) as u32;
+        format!(
+            "engine {speed:.2} m/s walk={walk} run={run} sprint={sprint} mbr={want:.2} task={task}"
+        )
     }
 }
 
@@ -1542,6 +1657,67 @@ const WALK_RESYNC: f32 = 8.0;
 const WALK_STEP: f32 = 1.5;
 /// The shortest time between two walk tasks.
 const WALK_COMMAND: Duration = Duration::from_millis(500);
+/// Below this a peer is standing, and its double is left to idle.
+const GAIT_SPEED: f32 = 0.4;
+/// How far past the peer a double's walk is aimed: it must never arrive, or it
+/// stands at the end of a finished task.  Long, too, because a walk of a metre
+/// is one the engine does not start.
+const STRIDE_AHEAD: f32 = 30.0;
+/// The shortest time between two walk tasks: a task given again restarts the
+/// gait, so a double is never re-aimed more often than this.
+const STRIDE_PAUSE: Duration = Duration::from_millis(400);
+/// A peer who has turned this far (radians) is walking somewhere else.
+const STRIDE_TURN: f32 = 0.45;
+/// A walk in a straight line is given again before the far point is reached
+/// and well before the task's own time limit.
+const STRIDE_RENEW: Duration = Duration::from_secs(8);
+
+/// Which of the engine's three gaits a speed is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    Walk,
+    Run,
+    Sprint,
+}
+
+impl Pace {
+    /// A walk is about 1.5 m/s, a run 4 to 5, a sprint 7: the cuts sit between.
+    fn of(speed: f32) -> Pace {
+        if speed < 2.6 {
+            Pace::Walk
+        } else if speed < 5.8 {
+            Pace::Run
+        } else {
+            Pace::Sprint
+        }
+    }
+
+    /// The move-blend ratio the walk task is given.
+    fn blend(self) -> f32 {
+        match self {
+            Pace::Walk => 1.0,
+            Pace::Run => 2.0,
+            Pace::Sprint => 3.0,
+        }
+    }
+
+    fn motion(self) -> u64 {
+        match self {
+            Pace::Walk => id::MOTION_WALK,
+            Pace::Run => id::MOTION_RUN,
+            Pace::Sprint => id::MOTION_SPRINT,
+        }
+    }
+}
+
+/// The walk a double was last given: its gait, the way it goes (the angle of
+/// its velocity on the ground) and when, so it is given again only for cause.
+struct Stride {
+    pace: Pace,
+    way: f32,
+    at: Instant,
+}
+
 /// How long a ped may make no progress before it is put where it should be.
 const WALK_STUCK: Duration = Duration::from_millis(1600);
 /// The same, for a car that is no longer on its way.
@@ -1828,6 +2004,10 @@ struct Puppet {
     gun_at: Instant,
     /// The two packets the puppet is drawn between.
     glide: Glide,
+    /// The walk this double is on, when `gait` asks for one.
+    stride: Option<Stride>,
+    /// When what the engine says the double is doing is next written down.
+    note_at: Instant,
     /// The car this player is sitting in, when one was made for it.
     ride: Option<Entity>,
     /// The model that car was made of, so a different car replaces it.
@@ -2532,6 +2712,8 @@ unsafe fn tick(
             gun: 0,
             gun_at: now,
             glide: Glide::new(peer.p, peer.h, now),
+            stride: None,
+            note_at: now,
             ride: None,
             ride_model: 0,
             to: peer.p,
@@ -2557,6 +2739,7 @@ unsafe fn tick(
                         puppet.p = peer.p;
                         puppet.h = peer.h;
                         puppet.glide = Glide::new(peer.p, peer.h, now);
+                        puppet.stride = None;
                         log_line(
                             hook,
                             &format!(
@@ -2625,6 +2808,8 @@ unsafe fn tick(
                 ride_along(hook, &mut neighbourhood.stream, spawner, puppet, ride, dt, now)
             };
             if along {
+                // Seated: whatever walk it was on ended at the door.
+                puppet.stride = None;
                 continue;
             }
             // The car's model never streamed (a peer's game may name one this
@@ -2651,22 +2836,79 @@ unsafe fn tick(
         // corrected by a placement -- which is a jump.
         let (goal, goal_h) = puppet.glide.sample(now);
         // One placement per frame, on the segment the last two packets
-        // describe: that is what reads as a walk instead of a jump.  A task is
-        // *not* what moves a double on this build, and this is settled: with the
-        // protagonist model and again with an ambient one (`g_m_m_guardia_00`),
-        // `TASK_GO_STRAIGHT_TO_COORD` is answered with status `7` -- finished --
-        // in the frame it is given, and the ped's own speed stays `0.00` while
-        // the packets walk away.  The blend ratio and a forced animation update
-        // changed nothing either, and there is no animation task
-        // (`TASK_PLAY_ANIM`) among this build's natives at all.  So the double
-        // slides, and the placement is the walk.
+        // describe: that is what reads as a walk instead of a jump, and it
+        // stays.  What it lacked is legs.  The two earlier attempts at a walk
+        // task each failed for a reason of their own, and neither was the
+        // task: the first aimed it 25 m ahead and then placed the ped every
+        // frame with the placement's "keep tasks" flag at 0, which threw the
+        // task away again in the same frame; the second left the ped alone but
+        // aimed the task one metre ahead four times a second, a walk too short
+        // to start, and read its status under a name the engine does not file
+        // it by (see `SCRIPT_TASK_WALK_NAME`), so `7` said nothing.  Here the
+        // task is the long one, given once and re-aimed only when the peer
+        // turns or changes pace, and the placement keeps it (`carry_walking`):
+        // the task plays the gait, the placement keeps the spot.
+        let speed = puppet.glide.speed();
+        let velocity = puppet.glide.velocity();
+        let striding = cfg.gait != 0 && speed > GAIT_SPEED;
+        if striding {
+            let pace = Pace::of(speed);
+            let way = velocity[1].atan2(velocity[0]);
+            let due = match &puppet.stride {
+                None => true,
+                Some(stride) => {
+                    now >= stride.at + STRIDE_PAUSE
+                        && (stride.pace != pace
+                            || shortest_angle(way - stride.way).abs() > STRIDE_TURN
+                            || now >= stride.at + STRIDE_RENEW)
+                }
+            };
+            if due {
+                if let Some(ahead) = puppet.glide.carrot(STRIDE_AHEAD) {
+                    unsafe {
+                        if puppet.stride.is_none() {
+                            keep_task(hook, puppet.entity);
+                        }
+                        if cfg.gait != 3 {
+                            task_stride(hook, puppet.entity, ahead, pace.blend());
+                        }
+                        if cfg.gait >= 2 {
+                            force_motion(hook, puppet.entity, pace.motion());
+                        }
+                    }
+                    puppet.stride = Some(Stride { pace, way, at: now });
+                }
+            }
+        } else if puppet.stride.take().is_some() {
+            unsafe {
+                clear_tasks(hook, puppet.entity);
+                if cfg.gait >= 2 {
+                    force_motion(hook, puppet.entity, id::MOTION_IDLE);
+                }
+            }
+        }
         if apart(puppet.p, goal) > 0.001 || shortest_angle(goal_h - puppet.h).abs() > 0.001 {
             puppet.p = goal;
             puppet.h = goal_h;
             unsafe {
-                carry(hook, puppet.entity, puppet.p, puppet.glide.velocity());
+                if puppet.stride.is_some() {
+                    carry_walking(hook, puppet.entity, puppet.p, velocity);
+                } else {
+                    carry(hook, puppet.entity, puppet.p, velocity);
+                }
                 set_heading(hook, puppet.entity, puppet.h);
             }
+        }
+        // The measurement, in `ViceHook.log` every two seconds while a peer
+        // moves: `walk=1` (or `run=1`) with a speed that is not `0.00` is a
+        // double on its own legs; `walk=0 run=0` is one that is still carried.
+        if cfg.gait != 0 && speed > GAIT_SPEED && now >= puppet.note_at {
+            puppet.note_at = now + Duration::from_secs(2);
+            let report = unsafe { gait_report(hook, puppet.entity) };
+            log_line(
+                hook,
+                &format!("double {} (gait={}, peer {speed:.2} m/s): {report}", peer.name, cfg.gait),
+            );
         }
     }
 
