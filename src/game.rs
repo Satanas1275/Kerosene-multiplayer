@@ -49,6 +49,22 @@ unsafe extern "system" {
     fn GetProcAddress(module: Module, name: *const u8) -> *mut c_void;
     fn GetModuleFileNameW(module: Module, out: *mut u16, size: u32) -> u32;
     fn VirtualQuery(address: *const c_void, out: *mut MemoryBasicInformation, size: usize) -> usize;
+    fn GetLocalTime(out: *mut LocalTime);
+}
+
+/// `SYSTEMTIME`, for the clock the legs test's own log is stamped with.
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)]
+struct LocalTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    millis: u16,
 }
 
 #[link(name = "user32")]
@@ -219,6 +235,9 @@ mod id {
     /// earlier engines use: `joaat("motionstate_walk")` and its siblings.
     /// Unchecked on this build.
     pub const FORCE_PED_MOTION_STATE: u64 = 0xB0A8_F235_0D76_9A2F;
+    /// The ground under a point: Kerosene's `groundZ` (teleports, bodyguards,
+    /// parked cars).  The legs test lays its lines only on flat ground.
+    pub const GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD: u64 = 0x9CE6_1954_D5D6_3565;
     pub const MOTION_WALK: u64 = 0xD827_C3DB;
     pub const MOTION_RUN: u64 = 0xFFF7_E7A4;
     pub const MOTION_SPRINT: u64 = 0xBD88_17DB;
@@ -1719,8 +1738,15 @@ struct Stride {
 // through every way of giving a double legs (`legs::TOUR`), one lap each.  The
 // screen says which way is on; `ViceHook.log` says what the engine made of it.
 
-/// How far the player may go from the line before it is laid again.
-const LEGS_REACH: f32 = 30.0;
+/// How far the player may go from the line before it is laid again (where they
+/// next stand still).
+const LEGS_REACH: f32 = 12.0;
+/// How far the ground under the lines may be from the ground under the player:
+/// the copies are drawn at the player's height, so past it they float (off a
+/// deck) or sink (up a slope).
+const LEGS_FLAT: f32 = 0.6;
+/// How often the ground along the lines is sampled, in metres.
+const LEGS_SAMPLE: f32 = 2.0;
 /// The far copy's model: a gang member's, the one Kerosene's own bodyguards
 /// are made of -- and they follow the player on a movement task.  Beside the
 /// near copy (the model other players are drawn with), it tells a model that
@@ -1749,11 +1775,23 @@ struct LegsTest {
     steps: u32,
     /// The lap last written to the log.
     lap: Option<u32>,
+    /// Why the last spot was refused, while the player still stands on it.
+    refused: Option<String>,
 }
 
 impl LegsTest {
     fn new(now: Instant) -> LegsTest {
-        LegsTest { line: None, far: None, laid: 0, began: now, rest: None, rest_since: now, steps: 0, lap: None }
+        LegsTest {
+            line: None,
+            far: None,
+            laid: 0,
+            began: now,
+            rest: None,
+            rest_since: now,
+            steps: 0,
+            lap: None,
+            refused: None,
+        }
     }
 
     /// The ids the two test doubles go by among the peers.
@@ -1776,15 +1814,94 @@ fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
+/// The ground under `at`, from just above it: the first surface below (a
+/// floor, a deck, the street), not a roof or a tree over it.
+unsafe fn ground_z(hook: &Hook, at: [f32; 3]) -> Option<f32> {
+    #[repr(C, align(16))]
+    struct Cells([f32; 4]);
+    let mut found = Cells([0.0; 4]);
+    let mut normal = Cells([0.0; 4]);
+    let [xy, z] = pack([at[0], at[1], at[2] + 1.5]);
+    let ok = unsafe {
+        cell(
+            hook,
+            id::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD,
+            &[xy, z, &mut found as *mut Cells as u64, &mut normal as *mut Cells as u64],
+        )
+    } & 0xFF
+        != 0;
+    (ok && found.0[0].is_finite()).then_some(found.0[0])
+}
+
+/// Why `lines` are no place for the copies, if they are not: ground that is not
+/// within [`LEGS_FLAT`] of the ground under the player at `p`, or something
+/// across the way the copies would walk (a wall, a railing, a car), found with
+/// the synchronous line probe Kerosene checked in game.  A probe that fails
+/// finds nothing, so it can only miss a wall, never refuse open ground.
+unsafe fn no_room(hook: &Hook, p: [f32; 3], lines: &[legs::Anchor], me: Entity) -> Option<String> {
+    let Some(under) = (unsafe { ground_z(hook, p) }) else {
+        return Some("no ground found under you".to_string());
+    };
+    for line in lines {
+        let mut s = 0.0;
+        while s <= legs::LINE + 0.01 {
+            let (at, _) = line.pose(s, 1.0);
+            match unsafe { ground_z(hook, at) } {
+                None => return Some("no ground where the copies would walk".to_string()),
+                Some(z) if (z - under).abs() > LEGS_FLAT => {
+                    return Some(format!(
+                        "the ground where the copies would walk is {:.1} m {} you",
+                        (z - under).abs(),
+                        if z < under { "below" } else { "above" }
+                    ));
+                }
+                Some(_) => {}
+            }
+            s += LEGS_SAMPLE;
+        }
+    }
+    for line in lines {
+        let (from, _) = line.pose(0.0, 1.0);
+        let (to, _) = line.pose(legs::LINE, 1.0);
+        if unsafe { probe(hook, from, to, me) }.is_some() {
+            return Some("something is in the copies' way (a wall, a railing, a car)".to_string());
+        }
+    }
+    None
+}
+
+/// The legs test's own log, beside the settings: `ViceHook.log` starts over
+/// whenever anything loads ViceHook again (a launcher's check after the game
+/// closes does), so what the test measured is kept here as well.
+static LEGS_LOG: OnceLock<PathBuf> = OnceLock::new();
+
+/// A line for the legs test: in `ViceHook.log`, and appended to its own log.
+fn legs_note(hook: &Hook, line: &str) {
+    log_line(hook, line);
+    let Some(path) = LEGS_LOG.get() else { return };
+    let mut t = LocalTime::default();
+    unsafe { GetLocalTime(&mut t) };
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(
+            file,
+            "[{:02}:{:02}:{:02}.{:03}] {line}",
+            t.hour, t.minute, t.second, t.millis
+        );
+    }
+}
+
 /// One frame of the legs test: lays the line when the player has stood still
 /// away from it, puts the test double among `peers`, and says where the test
 /// is.  `me` is the local player on foot (position, heading), when there is
 /// one.  `None`: no line yet.
+#[allow(clippy::too_many_arguments)]
 fn legs_step(
     hook: &Hook,
     test: &mut LegsTest,
     ways: &[u8],
     me: Option<([f32; 3], f32)>,
+    player: Entity,
     peers: &mut Vec<(String, Peer)>,
     now: Instant,
 ) -> Option<legs::Step> {
@@ -1801,25 +1918,39 @@ fn legs_step(
                 test.rest_since = now;
             }
         }
+        if now.duration_since(test.rest_since) < LEGS_REST {
+            // Moving again: a refusal was for the spot just left.
+            test.refused = None;
+        }
         let away = test.line.as_ref().is_none_or(|line| flat(line.centre(), p) > LEGS_REACH);
-        if away && test.steps >= LEGS_STEPS && now.duration_since(test.rest_since) >= LEGS_REST {
-            test.line = Some(legs::Anchor::facing(p, h));
-            test.far = Some(legs::Anchor::facing_at(p, h, legs::AHEAD + legs::FAR));
-            test.laid += 1;
-            test.began = now;
-            test.lap = None;
-            log_line(
-                hook,
-                &format!(
-                    "legs test: line {} laid {:.0} m in front of {:.1},{:.1},{:.1} (heading {:.2})",
-                    test.laid,
-                    legs::AHEAD,
-                    p[0],
-                    p[1],
-                    p[2],
-                    h
-                ),
-            );
+        let waiting = test.refused.is_none();
+        if away && waiting && test.steps >= LEGS_STEPS && now.duration_since(test.rest_since) >= LEGS_REST {
+            let near = legs::Anchor::facing(p, h);
+            let far = legs::Anchor::facing_at(p, h, legs::AHEAD + legs::FAR);
+            if let Some(why) = unsafe { no_room(hook, p, &[near, far], player) } {
+                // Not here: the copies stay where they were (if anywhere) and
+                // the screen says why until the player moves on.
+                legs_note(hook, &format!("legs test: not here: {why}"));
+                test.refused = Some(why);
+            } else {
+                test.line = Some(near);
+                test.far = Some(far);
+                test.laid += 1;
+                test.began = now;
+                test.lap = None;
+                legs_note(
+                    hook,
+                    &format!(
+                        "legs test: line {} laid {:.0} m in front of {:.1},{:.1},{:.1} (heading {:.2})",
+                        test.laid,
+                        legs::AHEAD,
+                        p[0],
+                        p[1],
+                        p[2],
+                        h
+                    ),
+                );
+            }
         }
     }
     let line = test.line.as_ref()?;
@@ -1827,7 +1958,7 @@ fn legs_step(
     let step = legs::tour(elapsed, ways);
     if test.lap != Some(step.lap) {
         test.lap = Some(step.lap);
-        log_line(
+        legs_note(
             hook,
             &format!(
                 "legs test: way {} of {} begins: gait={} ({})",
@@ -1864,38 +1995,44 @@ fn legs_step(
 
 /// What the legs test says on screen, under the status pill: which way is on
 /// and for how long, or what it is waiting for.
-unsafe fn legs_banner(hook: &Hook, step: Option<legs::Step>, drawn: bool) {
+unsafe fn legs_banner(hook: &Hook, step: Option<legs::Step>, drawn: bool, refused: Option<&str>) {
     let width = 0.52;
     let left = (1.0 - width) * 0.5;
     let top = 0.056;
-    let height = 0.064;
-    let (head, foot) = match step {
-        None => (
-            "LEGS TEST".to_string(),
-            "walk a few steps onto flat, open ground, then stand still for 2 seconds".to_string(),
+    let height = 0.088;
+    let head = match step {
+        None => "LEGS TEST".to_string(),
+        Some(step) => format!(
+            "LEGS TEST   way {} of {}: {}",
+            step.way + 1,
+            step.of,
+            legs::way_name(step.mode)
         ),
-        Some(step) => (
-            format!(
-                "LEGS TEST   way {} of {}: {}",
-                step.way + 1,
-                step.of,
-                legs::way_name(step.mode)
-            ),
-            if drawn {
-                format!(
-                    "next way in {:.0} s   -   near copy: player model   -   far copy: bodyguard model",
-                    step.left.ceil()
-                )
-            } else {
-                "the copies are not here yet (ViceHook.log says why if they never come)".to_string()
-            },
+    };
+    let middle = match step {
+        None => "walk a few steps onto flat, open ground, then stand still for 2 seconds".to_string(),
+        Some(_) if !drawn => {
+            "the copies are not here yet (Multi\\legs-test.log says why if they never come)".to_string()
+        }
+        Some(step) => format!(
+            "next way in {:.0} s   -   near copy: player model   -   far copy: bodyguard model",
+            step.left.ceil()
         ),
+    };
+    let (foot, tint) = match refused {
+        Some(why) => (format!("not here: {why} - try a flat, open spot"), ink::WARN),
+        None if step.is_some() => (
+            "to move the test: walk 12 m or more away, then stand still for 2 seconds".to_string(),
+            ink::MUTED,
+        ),
+        None => (String::new(), ink::MUTED),
     };
     unsafe {
         rect(hook, left, top, width, height, ink::GLASS);
         rect(hook, left, top, 0.0032, height, ink::WARN);
         text(hook, &head, 0.5, top + 0.009, 0.0175, ink::TEXT, 1);
-        text(hook, &foot, 0.5, top + 0.037, 0.0145, ink::DIM, 1);
+        text(hook, &middle, 0.5, top + 0.037, 0.0145, ink::DIM, 1);
+        text(hook, &foot, 0.5, top + 0.061, 0.0140, tint, 1);
     }
 }
 
@@ -2720,6 +2857,26 @@ unsafe fn boot(module: Module) {
     log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
     log_line(hook, &format!("settings: lobby_code={:?} sync_hz={} model={}", cfg.lobby_code, cfg.sync_hz, cfg.ped_model));
     log_line(hook, &format!("legs: gait={} legs_test={}", cfg.gait, cfg.legs_test));
+    if cfg.legs_test != 0
+        && let Some((settings, _)) = config_files(module)
+        && let Some(folder) = settings.parent()
+    {
+        let _ = LEGS_LOG.set(folder.join("legs-test.log"));
+        let mut t = LocalTime::default();
+        unsafe { GetLocalTime(&mut t) };
+        legs_note(
+            hook,
+            &format!(
+                "---- legs test, {}-{:02}-{:02}: Kerosene Multi {}, gait={} legs_test={}",
+                t.year,
+                t.month,
+                t.day,
+                crate::VERSION,
+                cfg.gait,
+                cfg.legs_test
+            ),
+        );
+    }
 
     let shared = Arc::new(Shared::new());
     shared.update(|s| s.enabled = cfg.enabled);
@@ -2904,7 +3061,7 @@ unsafe fn tick(
     let mut mode = cfg.gait;
     let mut legs_at = None;
     if cfg.legs_test != 0 {
-        legs_at = legs_step(hook, legs_test, legs::ways(cfg.legs_test), on_foot, &mut peers, now);
+        legs_at = legs_step(hook, legs_test, legs::ways(cfg.legs_test), on_foot, ped, &mut peers, now);
         if let Some(step) = legs_at {
             mode = step.mode;
         }
@@ -2958,19 +3115,20 @@ unsafe fn tick(
                         puppet.h = peer.h;
                         puppet.glide = Glide::new(peer.p, peer.h, now);
                         puppet.stride = None;
-                        log_line(
-                            hook,
-                            &format!(
-                                "remote ped for {} (0x{:016X}) at {:.1},{:.1},{:.1}",
-                                peer.name,
-                                key,
-                                peer.p[0],
-                                peer.p[1],
-                                peer.p[2]
-                            ),
+                        let line = format!(
+                            "remote ped for {} (0x{:016X}) at {:.1},{:.1},{:.1}",
+                            peer.name, key, peer.p[0], peer.p[1], peer.p[2]
                         );
+                        if uid.starts_with("legs-test-") {
+                            legs_note(hook, &line);
+                        } else {
+                            log_line(hook, &line);
+                        }
                     }
                     Err(why) => {
+                        if uid.starts_with("legs-test-") {
+                            legs_note(hook, &format!("no ped for {}: {why}", peer.name));
+                        }
                         spawn_note(hook, &format!("ped for {}: {why}", peer.name));
                         // The far copy's model is not the one other players
                         // are drawn with: its refusal says nothing about that.
@@ -3192,7 +3350,7 @@ unsafe fn tick(
             puppet.note_at = now + Duration::from_secs(1);
             let here = unsafe { coords(hook, puppet.entity) };
             let report = unsafe { gait_report(hook, puppet.entity) };
-            log_line(
+            legs_note(
                 hook,
                 &format!(
                     "double {} gait={mode} {pace:?} peer {:.2} m/s, {:.2} m off: {report}",
@@ -3207,7 +3365,7 @@ unsafe fn tick(
         let drawn = [legs_test.uid(), legs_test.uid_far()]
             .iter()
             .any(|uid| puppets.get(uid).is_some_and(|puppet| puppet.entity.valid()));
-        unsafe { legs_banner(hook, legs_at, drawn) };
+        unsafe { legs_banner(hook, legs_at, drawn, legs_test.refused.as_deref()) };
     }
 
     puppets.retain(|uid, puppet| {
