@@ -441,11 +441,32 @@ unsafe fn keep_task(hook: &Hook, ped: Entity) {
     unsafe { call(hook, id::SET_PED_KEEP_TASK, &[a, b, 1]) };
 }
 
-/// The walk a double is given: `TASK_GO_STRAIGHT_TO_COORD` with the very
-/// arguments Kerosene's lab gives an NPC it wants to see run (`lab.cpp`, the
-/// `run` command): the move-blend ratio itself (1 walks, 2 runs, 3 sprints), a
-/// long time limit, and nothing in the cells this build has not named.
-unsafe fn task_stride(hook: &Hook, ped: Entity, to: [f32; 3], blend: f32) {
+/// The last two cells of a walk task and its time limit, as each way of giving
+/// legs passes them.  The game's own name for the last float is not known; it
+/// is the one Kerosene's lab passes `0.0` in and this mod's own street walk
+/// (`task_walk`, the walk that plays on the host's pedestrians) `0.5`.  With
+/// `0.0` (`gait=7`, the first patches) the task was never seen running on a
+/// double in one game: status 7 from the first frame, blend ratio `0.00`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WalkCells {
+    time: u64,
+    last: f32,
+}
+
+/// What each `gait` passes: `6` is exactly the street walk's own cells.
+fn walk_cells(mode: u8) -> WalkCells {
+    match mode {
+        6 => WalkCells { time: 3_000, last: 0.5 },
+        7 => WalkCells { time: 20_000, last: 0.0 },
+        _ => WalkCells { time: 20_000, last: 0.5 },
+    }
+}
+
+/// The walk a double is given: `TASK_GO_STRAIGHT_TO_COORD`, the move-blend
+/// ratio itself (1 walks, 2 runs, 3 sprints), the time limit and the last cell
+/// of [`walk_cells`], the rest as both Kerosene's lab and the street walk pass
+/// them.
+unsafe fn task_stride(hook: &Hook, ped: Entity, to: [f32; 3], blend: f32, cells: WalkCells) {
     let [a, b] = ped.cells();
     unsafe {
         call(
@@ -458,15 +479,22 @@ unsafe fn task_stride(hook: &Hook, ped: Entity, to: [f32; 3], blend: f32) {
                 u64::from(to[1].to_bits()),
                 u64::from(to[2].to_bits()),
                 u64::from(blend.to_bits()),
-                20_000,
+                cells.time,
                 0,
                 0,
                 u64::from(0.5f32.to_bits()),
-                u64::from(0.0f32.to_bits()),
+                u64::from(cells.last.to_bits()),
                 0,
             ],
         );
     }
+}
+
+/// The walk task's status on `ped` right now, under the name the engine files
+/// script tasks by: `0` or `1` is a walk that runs, `7` none.
+unsafe fn walk_status(hook: &Hook, ped: Entity) -> u32 {
+    let [a, b] = ped.cells();
+    unsafe { cell(hook, id::GET_SCRIPT_TASK_STATUS, &[a, b, id::SCRIPT_TASK_WALK_NAME, 0]) as u32 }
 }
 
 /// Forces the ped's locomotion state, for `gait=2` and `3`.
@@ -3272,7 +3300,20 @@ unsafe fn tick(
                             keep_task(hook, puppet.entity);
                         }
                         if mode != 3 {
-                            task_stride(hook, puppet.entity, ahead, pace.blend());
+                            let cells = walk_cells(mode);
+                            task_stride(hook, puppet.entity, ahead, pace.blend(), cells);
+                            if cfg.legs_test != 0 {
+                                // Whether the engine took it at all, in the
+                                // very frame it was given.
+                                let status = walk_status(hook, puppet.entity);
+                                legs_note(
+                                    hook,
+                                    &format!(
+                                        "order to {} gait={mode} {pace:?} (time {}, last cell {:.1}): status {status} at once",
+                                        peer.name, cells.time, cells.last
+                                    ),
+                                );
+                            }
                         }
                         if matches!(mode, 2 | 3) {
                             force_motion(hook, puppet.entity, motion_of(pace));

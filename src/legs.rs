@@ -161,14 +161,14 @@ fn step(pace: Option<Pace>, speed: f32) -> Option<Pace> {
 // ---- The legs test ----------------------------------------------------------
 
 /// The ways a double may be given legs (`gait=` in the settings), in the order
-/// the legs test shows them: the three walk orders, then the carried double to
-/// compare them with.  Every native these four call is one Kerosene or this
-/// mod has already called in game.
-pub const TOUR: [u8; 4] = [1, 5, 4, 0];
+/// the legs test shows them: the walk order with the street walk's last cell,
+/// the street walk's own cells, the cells of the first patches (to compare),
+/// then the carried double.
+pub const TOUR: [u8; 4] = [1, 6, 7, 0];
 /// The same, followed by the two ways that force the ped's locomotion state:
 /// a native nothing has called in game yet, so they are asked for by name
 /// (`legs_test=2`) and come last.
-pub const LONG_TOUR: [u8; 6] = [1, 5, 4, 0, 2, 3];
+pub const LONG_TOUR: [u8; 8] = [1, 6, 7, 0, 4, 5, 2, 3];
 /// How long the test stays on one way, in seconds: one lap of the line.
 pub const LAP: f32 = 24.0;
 /// The line the test double goes up and down, in metres, and how far in front
@@ -189,11 +189,13 @@ const SPEEDS: [f32; 3] = [1.4, 4.2, 7.0];
 pub fn way_name(mode: u8) -> &'static str {
     match mode {
         0 => "no legs, the old slide (to compare)",
-        1 => "walk order, held on its path",
+        1 => "walk order (setting A), held on its path",
         2 => "walk order + forced leg motion",
         3 => "forced leg motion only",
-        4 => "walk order, left on its own legs",
-        5 => "walk order, held on its path, no push",
+        4 => "walk order (setting A), left on its own legs",
+        5 => "walk order (setting A), held on its path, no push",
+        6 => "walk order (setting B: the street walk's own), held on its path",
+        7 => "walk order (setting C: the first patches'), held on its path",
         _ => "unknown",
     }
 }
@@ -474,16 +476,16 @@ mod tests {
         }
         // The short tour is the ways whose natives have run in game, the walk
         // order first; the forced state is only in the long one, last.
-        assert_eq!(TOUR, [1, 5, 4, 0]);
+        assert_eq!(TOUR, [1, 6, 7, 0]);
         assert_eq!(LONG_TOUR[..4], TOUR);
         let mut all = LONG_TOUR.to_vec();
         all.sort_unstable();
-        assert_eq!(all, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(all, [0, 1, 2, 3, 4, 5, 6, 7]);
         for mode in all {
             assert_ne!(way_name(mode), "unknown");
         }
         let step = tour(LAP + 4.0, &TOUR);
-        assert_eq!((step.lap, step.way, step.mode), (1, 1, 5));
+        assert_eq!((step.lap, step.way, step.mode), (1, 1, 6));
         assert!((step.t - 4.0).abs() < 1e-4 && (step.left - (LAP - 4.0)).abs() < 1e-4);
     }
 

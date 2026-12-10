@@ -168,7 +168,7 @@ impl Config {
                 }
                 "gait" | "puppet_gait" => {
                     if let Ok(n) = value.parse::<u8>() {
-                        cfg.gait = n.min(5);
+                        cfg.gait = n.min(7);
                     }
                 }
                 "legs_test" => {
@@ -255,12 +255,13 @@ impl Config {
              # 1: it is given a long walk task and placed without losing it.\n\
              # 2: the same, with the locomotion state forced too.  3: the\n\
              # forced state alone.  4: the walk task alone, put back when it\n\
-             # strays.  5: as 1, without the push.\n\
+             # strays.  5: as 1, without the push.  6: as 1, with the street\n\
+             # walk's own task cells.  7: as 1, with the first patches' cells.\n\
              gait={}\n\
              # The legs test, for one player and no lobby: 1 makes a double of\n\
              # the mod's own walk, run and sprint in front of you while gaits\n\
-             # 1, 5, 4 and 0 are tried in turn, and writes what the engine makes\n\
-             # of each to ViceHook.log.  2 adds gaits 2 and 3 after them.\n\
+             # 1, 6, 7 and 0 are tried in turn, and writes what the engine makes\n\
+             # of each to Multi\\legs-test.log.  2 adds 4, 5, 2 and 3 after them.\n\
              # Read when the game starts.\n\
              legs_test={}\n\
 ",
@@ -413,7 +414,7 @@ mod tests {
         assert_eq!(Config::default().gait, 1);
         assert_eq!(Config::parse("gait=0\n").gait, 0);
         assert_eq!(Config::parse("gait=2\n").gait, 2);
-        assert_eq!(Config::parse("puppet_gait=9\n").gait, 5);
+        assert_eq!(Config::parse("puppet_gait=9\n").gait, 7);
         // The legs test is off unless the file turns it on.
         assert_eq!(Config::default().legs_test, 0);
         assert_eq!(Config::parse("legs_test=1\n").legs_test, 1);
