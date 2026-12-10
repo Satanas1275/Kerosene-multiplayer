@@ -162,17 +162,19 @@ fn step(pace: Option<Pace>, speed: f32) -> Option<Pace> {
 
 /// The ways a double may be given legs (`gait=` in the settings), in the order
 /// the legs test shows them.  Under larp the walk order (`1`, `4` to `7`) does
-/// nothing, while the go-to and follow orders walk; and a ped put somewhere
-/// every frame stops walking (the double held on its path after its guide,
-/// `8`, never showed a walk; the one put back each time it strayed, `9`, lost
-/// its legs at every run).  So the tour starts with the double following its
-/// guide and pushed onto its spot instead of put there (`12`), then the forced
-/// locomotion state pushed the same way (`13`), then `9` to compare, the
-/// automatic way, and the carried double.
-pub const TOUR: [u8; 5] = [12, 13, 9, AUTO, 0];
-/// The same, followed by the ways the first runs under larp gave no legs or
-/// half, and the walk orders, for a game that takes them (`legs_test=2`).
-pub const LONG_TOUR: [u8; 13] = [12, 13, 9, AUTO, 0, 3, 8, 10, 1, 4, 5, 2, 6];
+/// nothing, and a ped put somewhere every frame stops walking (the double held
+/// on its path after its guide, `8`, never showed a walk; the one put back each
+/// time it strayed, `9`, lost its legs at every run).  The forced locomotion
+/// state is the exception: a double forced into its gait and held on its path
+/// (`3`) walked, ran and sprinted on the recording of the first test, though
+/// the engine's flags said so only half the time.  So the tour shows the forced
+/// state pushed onto its spot instead of put there (`13`), the guide pushed the
+/// same way (`12`), the forced state held (`3`) to compare, and the automatic
+/// way.
+pub const TOUR: [u8; 4] = [13, 12, 3, AUTO];
+/// The same, followed by the guided ways of the first runs, the carried
+/// double, and the walk orders, for a game that takes them (`legs_test=2`).
+pub const LONG_TOUR: [u8; 13] = [13, 12, 3, AUTO, 9, 0, 8, 10, 1, 4, 5, 2, 6];
 /// How long the test stays on one way, in seconds: one lap of the line.
 pub const LAP: f32 = 24.0;
 /// The line the test double goes up and down, in metres, and how far in front
@@ -205,10 +207,13 @@ pub fn way_name(mode: u8) -> &'static str {
         10 => "follows a hidden guide as its group leader, on its own legs",
         12 => "follows a hidden guide on its own legs, pushed onto its path",
         13 => "forced leg motion, pushed onto its path",
-        AUTO => "automatic: the walk order, or the first guided way that gives legs",
+        AUTO => "automatic: the walk order, or the first way that gives legs here",
         _ => "unknown",
     }
 }
+
+/// The highest `gait=` there is; a higher one in the settings means automatic.
+pub const LAST_GAIT: u8 = 13;
 
 /// Whether `gait=mode` walks the double after a hidden guide.
 pub fn guided(mode: u8) -> bool {
@@ -231,10 +236,11 @@ pub fn pushed(mode: u8) -> bool {
 
 /// `gait=` for the automatic way.
 pub const AUTO: u8 = 11;
-/// The ways it tries, in order: the walk order, the guide pushed along (larp
-/// walks it), the forced state pushed along, the guide on its own, the forced
-/// state held, and the carried double when none of them gives legs.
-pub const LADDER: [u8; 6] = [1, 12, 13, 9, 3, 0];
+/// The ways it tries, in order: the walk order, the forced state held on its
+/// path (larp walks, runs and sprints it), the forced state pushed along, the
+/// guide pushed along, the guide on its own, and the carried double when none
+/// of them gives legs.
+pub const LADDER: [u8; 6] = [1, 3, 13, 12, 9, 0];
 /// How long a way is watched, in seconds of the peer moving with the way's
 /// order on the double, before it is given up.
 pub const JUDGE: f32 = 1.5;
@@ -907,12 +913,13 @@ mod tests {
             assert_eq!(seen, expect);
             // The round starts again after the last way.
             let again = tour(ways.len() as f32 * LAP + 0.5, ways);
-            assert_eq!((again.way, again.of, again.mode), (0, ways.len(), 12));
+            assert_eq!((again.way, again.of, again.mode), (0, ways.len(), 13));
         }
-        // The short tour starts with the pushed ways, the carried double last;
-        // the long one adds the ways that gave none or half, and the walk orders.
-        assert_eq!(TOUR, [12, 13, 9, AUTO, 0]);
-        assert_eq!(LONG_TOUR[..5], TOUR);
+        // The short tour starts with the pushed ways, the held forced state to
+        // compare and the automatic way; the long one adds the guided ways of
+        // the first runs, the carried double, and the walk orders.
+        assert_eq!(TOUR, [13, 12, 3, AUTO]);
+        assert_eq!(LONG_TOUR[..TOUR.len()], TOUR);
         let mut all = LONG_TOUR.to_vec();
         all.sort_unstable();
         all.dedup();
@@ -920,7 +927,10 @@ mod tests {
         for mode in all {
             assert_ne!(way_name(mode), "unknown");
         }
-        assert_eq!(way_name(14), "unknown");
+        for mode in 0..=LAST_GAIT {
+            assert_ne!(way_name(mode), "unknown", "gait={mode}");
+        }
+        assert_eq!(way_name(LAST_GAIT + 1), "unknown");
         assert!(guided(12) && guided(9) && !guided(13));
         assert!(pushed(12) && pushed(13) && !pushed(9) && !pushed(AUTO) && !pushed(0));
         assert!(!guided(0) && !guided(1) && !guided(3) && !guided(7) && !guided(AUTO));
@@ -930,7 +940,7 @@ mod tests {
             assert_ne!(mode, AUTO);
         }
         let step = tour(LAP + 4.0, &TOUR);
-        assert_eq!((step.lap, step.way, step.mode), (1, 1, 13));
+        assert_eq!((step.lap, step.way, step.mode), (1, 1, 12));
         assert!((step.t - 4.0).abs() < 1e-4 && (step.left - (LAP - 4.0)).abs() < 1e-4);
     }
 
@@ -1071,25 +1081,25 @@ mod tests {
         let start = Instant::now();
         let mut auto = Auto::new(0);
         let mut turns = Vec::new();
-        let mut on_8_since = None;
+        let mut on_3_since = None;
         for now in frames(start, 10.0) {
-            // Only the guide pushed along gives legs, and only a few frames
-            // after it is given.
-            if auto.mode() == 12 && on_8_since.is_none() {
-                on_8_since = Some(now);
+            // Only the forced state held on its path gives legs, and only a few
+            // frames after it is asked for.
+            if auto.mode() == 3 && on_3_since.is_none() {
+                on_3_since = Some(now);
             }
-            let legs = on_8_since.is_some_and(|since| now.duration_since(since) > Duration::from_millis(300));
+            let legs = on_3_since.is_some_and(|since| now.duration_since(since) > Duration::from_millis(300));
             let turn = auto.judge(true, true, legs, now);
             if turn != Turn::Wait {
                 turns.push((turn, now.duration_since(start).as_secs_f32()));
             }
         }
         assert_eq!(turns.len(), 2, "{turns:?}");
-        assert_eq!(turns[0].0, Turn::Next { from: 1, to: 12 });
+        assert_eq!(turns[0].0, Turn::Next { from: 1, to: 3 });
         // Given up after JUDGE seconds of watching, not before.
         assert!((turns[0].1 - JUDGE).abs() < 0.1, "{turns:?}");
-        assert_eq!(turns[1].0, Turn::Keep(12));
-        assert_eq!(auto.mode(), 12);
+        assert_eq!(turns[1].0, Turn::Keep(3));
+        assert_eq!(auto.mode(), 3);
         assert_eq!(auto.rung(), 1);
     }
 
@@ -1116,7 +1126,7 @@ mod tests {
             }
         }
         let (from, to, at) = gave_up.expect("given up");
-        assert_eq!((from, to), (1, 12));
+        assert_eq!((from, to), (1, 3));
         assert!(at > 2.0 && at < 3.5, "after about three bursts: {at}");
     }
 
