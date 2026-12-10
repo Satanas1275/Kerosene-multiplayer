@@ -51,10 +51,12 @@ fn orbit_at(centre: [f32; 3], t: f32, radius: f32, turn: f32) -> ([f32; 3], f32)
     let (cos, sin) = (angle.cos(), angle.sin());
     (
         [centre[0] + cos * radius, centre[1] + sin * radius, centre[2]],
-        // Faces the way it walks, not the centre it laps: the velocity of the
-        // lap is `(-sin, cos)` times the radius.  Headings are radians from +Y
-        // towards +X, so it is `atan2(vx, vy)`.
-        (-sin).atan2(cos),
+        // The engine's heading, in radians, with forward `(-sin h, cos h)`:
+        // Kerosene's own `headingTo` is `atan2(-dx, dy)`, and `animals.cpp`
+        // pushes a pounce along `(-sin h, cos h)`.  This lap's velocity is
+        // `(-sin, cos)` times the radius, so the heading is the angle itself --
+        // getting the sign wrong is what made the ped turn on the spot.
+        angle.rem_euclid(std::f32::consts::TAU),
     )
 }
 
@@ -196,8 +198,9 @@ fn main() {
             } else {
                 model::key("banshee")
             }),
-            // Four metres ahead of the ped, pointing the way it faces.
-            p: [p[0] + 4.0 * h.sin(), p[1] + 4.0 * h.cos(), p[2]],
+            // Four metres ahead of the ped, along the engine's forward
+            // `(-sin h, cos h)`, pointing the way it faces.
+            p: [p[0] - 4.0 * h.sin(), p[1] + 4.0 * h.cos(), p[2]],
             h,
         });
         fiber.set_local(pose.map(|(p, h)| Local {
@@ -303,9 +306,10 @@ mod tests {
             let len = (rx * rx + ry * ry).sqrt();
             assert!((len - 3.0).abs() < 1e-4);
             assert!((p[2] - centre[2]).abs() < f32::EPSILON);
-            // A heading of `h` looks along (sin h, cos h).
-            assert!((h.sin() - -ry / len).abs() < 1e-4, "t={t} sin");
-            assert!((h.cos() - rx / len).abs() < 1e-4, "t={t} cos");
+            // A heading of `h` looks along `(-sin h, cos h)`: that must be the
+            // lap's tangent, `(-ry, rx)` over the radius.
+            assert!((-h.sin() - -ry / len).abs() < 1e-4, "t={t} forward x");
+            assert!((h.cos() - rx / len).abs() < 1e-4, "t={t} forward y");
         }
     }
 
