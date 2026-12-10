@@ -166,13 +166,14 @@ fn step(pace: Option<Pace>, speed: f32) -> Option<Pace> {
 /// bodyguards Kerosene spawns there walk: they are given its follow order
 /// (`TASK_FOLLOW_TO_OFFSET_OF_ENTITY`) and are members of the player's ped
 /// group.  So the tour starts with the double following a hidden guide, on
-/// that order (`8`, `9`) and as the guide's group (`10`), then the forced
-/// locomotion state, then the automatic way (which finds one of them by
-/// itself), then the carried double to compare.
-pub const TOUR: [u8; 6] = [8, 9, 10, 3, AUTO, 0];
+/// that order (`8`, `9`) and as the guide's group (`10`), then the automatic
+/// way (which finds one of them by itself), then the forced locomotion state
+/// (a native nothing has called in this game yet, so after the ways that
+/// matter), then the carried double to compare.
+pub const TOUR: [u8; 6] = [8, 9, 10, AUTO, 3, 0];
 /// The same, followed by the walk orders, for a game that takes them
 /// (`legs_test=2`).
-pub const LONG_TOUR: [u8; 11] = [8, 9, 10, 3, AUTO, 0, 1, 4, 5, 2, 6];
+pub const LONG_TOUR: [u8; 11] = [8, 9, 10, AUTO, 3, 0, 1, 4, 5, 2, 6];
 /// How long the test stays on one way, in seconds: one lap of the line.
 pub const LAP: f32 = 24.0;
 /// The line the test double goes up and down, in metres, and how far in front
@@ -803,7 +804,7 @@ mod tests {
         }
         // The short tour starts with the guided ways, the carried double last;
         // the long one adds the walk orders after it.
-        assert_eq!(TOUR, [8, 9, 10, 3, AUTO, 0]);
+        assert_eq!(TOUR, [8, 9, 10, AUTO, 3, 0]);
         assert_eq!(LONG_TOUR[..6], TOUR);
         let mut all = LONG_TOUR.to_vec();
         all.sort_unstable();

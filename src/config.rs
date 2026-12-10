@@ -273,7 +273,7 @@ impl Config {
              # The legs test, for one player and no lobby: 1 first tries a few\n\
              # movement orders on two doubles of the mod's own (and one on a\n\
              # pedestrian), then makes them walk, run and sprint in front of\n\
-             # you while gaits 8, 9, 10, 3, 11 and 0 are tried in turn, and\n\
+             # you while gaits 8, 9, 10, 11, 3 and 0 are tried in turn, and\n\
              # writes what the engine makes of each to Multi\\legs-test.log.\n\
              # 2 adds the walk orders 1, 4, 5, 2 and 6 after them.  Read when\n\
              # the game starts.\n\
