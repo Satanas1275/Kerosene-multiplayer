@@ -9,6 +9,7 @@
 //! multiprobe --join ABC123 --bot     # a virtual player walking round you
 //! multiprobe --create --bot --drive  # a fake host that is in a car
 //! multiprobe --room public::... --bot --drive --car infernus   # in that car
+//! multiprobe --room public::... --bot --drive --away 25   # a lap 25 m out
 //! ```
 //!
 //! `--bot` is the one that spares a second game: it joins the lobby the game
@@ -36,13 +37,16 @@ use kerosene_multi::share::{Local, Shared};
 
 /// Where the virtual player walks: a slow circle round `centre`, always facing
 /// it, so the ped is in plain sight from wherever the game's player looks.
-fn orbit(centre: [f32; 3], t: f32) -> ([f32; 3], f32) {
-    const RADIUS: f32 = 3.0;
+/// A lap around `centre` at `radius` metres.  The radius is the caller's: at
+/// three metres the ped walks through the player's own capsule, which reads as
+/// the double stuttering inside them, so a test that watches from a distance
+/// asks for more.
+fn orbit(centre: [f32; 3], t: f32, radius: f32) -> ([f32; 3], f32) {
     const TURN: f32 = 0.6; // rad/s: one lap in about ten seconds.
     let angle = t * TURN;
     let (cos, sin) = (angle.cos(), angle.sin());
     (
-        [centre[0] + cos * RADIUS, centre[1] + sin * RADIUS, centre[2]],
+        [centre[0] + cos * radius, centre[1] + sin * radius, centre[2]],
         // Headings are radians from +Y towards +X: `atan2(dx, dy)`.
         (-cos).atan2(-sin),
     )
@@ -57,6 +61,9 @@ fn main() {
     let mut bot = false;
     let mut drive = false;
     let mut car: Option<String> = None;
+    // How far the bot keeps from the game's player: three metres is the default
+    // and walks through them; more is for watching without being walked into.
+    let mut away = 3.0f32;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -89,6 +96,7 @@ fn main() {
                 drive = true;
                 car = Some(value());
             }
+            "--away" => away = value().parse().unwrap_or(away).clamp(1.0, 500.0),
             "--name" => name = value(),
             "--seconds" => seconds = value().parse().unwrap_or(seconds),
             "--nodes" => cfg.nodes_url = value(),
@@ -132,7 +140,9 @@ fn main() {
         }
     }
     if bot {
-        println!("probe: bot mode: walking around the game's player; ctrl-c to stop");
+        println!(
+            "probe: bot mode: walking {away} m around the game's player; ctrl-c to stop"
+        );
     }
 
     let shared = Arc::new(Shared::new());
@@ -160,7 +170,7 @@ fn main() {
             println!("probe: the game's player is in 0x{:016X}, driving one", ride.m);
         }
         let pose = match (bot, fiber.peers().first().map(|(_, peer)| peer.p)) {
-            (true, Some(centre)) => Some(orbit(centre, t)),
+            (true, Some(centre)) => Some(orbit(centre, t, away)),
             (true, None) => None,
             (false, _) => Some((
                 [100.0 + 5.0 * t.cos(), 200.0 + 5.0 * t.sin(), 30.0],
@@ -273,7 +283,7 @@ mod tests {
     fn the_bot_keeps_its_distance_and_faces_the_player() {
         let centre = [10.0, -20.0, 30.0];
         for t in [0.0, 1.0, 2.5, 7.75] {
-            let (p, h) = orbit(centre, t);
+            let (p, h) = orbit(centre, t, 3.0);
             let (dx, dy) = (centre[0] - p[0], centre[1] - p[1]);
             assert!(((dx * dx + dy * dy).sqrt() - 3.0).abs() < 1e-4);
             assert!((p[2] - centre[2]).abs() < f32::EPSILON);
@@ -286,6 +296,16 @@ mod tests {
 
     #[test]
     fn the_bot_is_never_in_the_same_place_twice_in_a_lap() {
-        assert_ne!(orbit([0.0; 3], 0.0).0, orbit([0.0; 3], 1.0).0);
+        assert_ne!(orbit([0.0; 3], 0.0, 3.0).0, orbit([0.0; 3], 1.0, 3.0).0);
+    }
+
+    #[test]
+    fn the_bot_keeps_the_distance_it_is_given() {
+        let centre = [4.0, 5.0, 6.0];
+        for t in [0.0, 1.3, 9.0] {
+            let (p, _) = orbit(centre, t, 25.0);
+            let (dx, dy) = (p[0] - centre[0], p[1] - centre[1]);
+            assert!(((dx * dx + dy * dy).sqrt() - 25.0).abs() < 1e-3);
+        }
     }
 }

@@ -739,6 +739,27 @@ mod create {
     const MAX_FRAMES: u32 = 300;
 
     type FnStrong = unsafe extern "system" fn(*mut u64, *mut c_void);
+    type FnGameBase = unsafe extern "system" fn() -> *mut c_void;
+
+    /// The game's image base, through ViceHook's own `getGameBase`: the game is
+    /// not this process's main module, so the module list cannot find it.
+    /// 0 when the export is not there.
+    unsafe fn game_base() -> u64 {
+        let name: Vec<u16> = "ViceHook.dll".encode_utf16().chain(Some(0)).collect();
+        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+        if module.is_null() {
+            return 0;
+        }
+        let Ok(symbol) = CString::new("getGameBase") else {
+            return 0;
+        };
+        let found = unsafe { GetProcAddress(module, symbol.as_ptr() as *const u8) };
+        if found.is_null() {
+            return 0;
+        }
+        let ask: FnGameBase = unsafe { std::mem::transmute(found) };
+        (unsafe { ask() }) as u64
+    }
 
     /// Where the game image is, which TLS slot its script program lives on and
     /// the create-task token: learned once, then reused for every spawn.
@@ -932,12 +953,16 @@ mod create {
             token
         }
 
-        /// Where the game image is, read from the main module's PE header.
+        /// Where the game image is, read from its PE header.  The base is
+        /// ViceHook's: this process's main module is the hook host
+        /// (`victory.exe`), whose PE stamp is not the game's, so asking the
+        /// module list what the main module is points at the wrong image and
+        /// every RVA below (and the build gate) would be read there.
         unsafe fn image(&mut self) -> Option<(u64, u64)> {
             if let Some(range) = self.image {
                 return Some(range);
             }
-            let base = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
+            let base = unsafe { game_base() };
             if base == 0 {
                 return None;
             }
@@ -964,8 +989,9 @@ mod create {
                 return Err("the game image was not found".into());
             };
             let pe = unsafe { rd32(lo + 0x3C) } as u64;
-            if unsafe { rd32(lo + pe + 8) } != BUILD {
-                return Err("this build has no create table".into());
+            let stamp = unsafe { rd32(lo + pe + 8) };
+            if stamp != BUILD {
+                return Err(format!("this build has no create table ({stamp:08X})"));
             }
             let program = unsafe { self.program() };
             if program == 0 {
