@@ -3,7 +3,7 @@
 Co-op for America on ViceHook: the players of a lobby see each other in free roam.
 Built as `Multi.asi`, installed beside `ViceHook.dll`.
 
-This repository is **the mod only**. Kerosene, the menu that loads ViceHook and
+This repository is **the mod only**. [Kerosene](https://kerosene.gg), the menu that loads ViceHook and
 carries the mod's page, is a separate project: nothing here needs its sources,
 and nothing here is part of the emulator.
 
@@ -345,6 +345,12 @@ target/x86_64-pc-windows-msvc/release/multiprobe.exe --create --seconds 30
 - A play run inside an isolated network namespace cannot reach the nodes; run it
   on the real network.
 
+## Verification note
+
+- this mod was made by Satanas1275 (me)
+- my discord is satanas1275
+- my fluxer is Satanas1275#1589
+  
 ## Licence
 
 The mod's own code is under the Creative Commons
