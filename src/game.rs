@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::glide::{Glide, shortest_angle};
 use crate::entities;
+use crate::legs::{self, Pace, Pacer};
 use crate::live::Live;
 use crate::model;
 use crate::net;
 use crate::proto::{Gun, Ride, Shot, World};
-use crate::share::{Local, Shared, Status};
+use crate::share::{Local, Peer, Shared, Status};
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -211,6 +212,9 @@ mod id {
     /// `joaat("TASK_GO_STRAIGHT_TO_COORD")` was therefore `7` whatever the ped
     /// was doing.
     pub const SCRIPT_TASK_WALK_NAME: u64 = 0x7D8F_4411;
+    /// `joaat("TASK_GO_STRAIGHT_TO_COORD")`, the name the first measurement
+    /// asked by: logged beside the other, so the log settles which one counts.
+    pub const TASK_WALK_NAME: u64 = 0x80A9_E7A7;
     /// Forces the locomotion clip itself (`gait=2` and `3`), by the names the
     /// earlier engines use: `joaat("motionstate_walk")` and its siblings.
     /// Unchecked on this build.
@@ -394,6 +398,17 @@ unsafe fn carry_walking(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
     }
 }
 
+/// [`carry_walking`] without the velocity: the placement alone (`gait=5`), for
+/// a ped whose own task is what moves it between two frames.
+unsafe fn place_walking(hook: &Hook, e: Entity, p: [f32; 3]) {
+    let [a, b] = e.cells();
+    let xy = (p[0].to_bits() as u64) | ((p[1].to_bits() as u64) << 32);
+    let zw = p[2].to_bits() as u64;
+    unsafe {
+        call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 1, 1, 0, NO_RADIUS]);
+    }
+}
+
 /// Ends the ped's tasks, so a peer who stopped is left standing.
 unsafe fn clear_tasks(hook: &Hook, ped: Entity) {
     let [a, b] = ped.cells();
@@ -455,8 +470,10 @@ unsafe fn gait_report(hook: &Hook, ped: Entity) -> String {
             f32::from_bits(cell(hook, id::GET_PED_DESIRED_MOVE_BLEND_RATIO, &[a, b]) as u32);
         let task =
             cell(hook, id::GET_SCRIPT_TASK_STATUS, &[a, b, id::SCRIPT_TASK_WALK_NAME, 0]) as u32;
+        let plain =
+            cell(hook, id::GET_SCRIPT_TASK_STATUS, &[a, b, id::TASK_WALK_NAME, 0]) as u32;
         format!(
-            "engine {speed:.2} m/s walk={walk} run={run} sprint={sprint} mbr={want:.2} task={task}"
+            "engine {speed:.2} m/s walk={walk} run={run} sprint={sprint} mbr={want:.2} task={task} (plain name {plain})"
         )
     }
 }
@@ -1657,56 +1674,31 @@ const WALK_RESYNC: f32 = 8.0;
 const WALK_STEP: f32 = 1.5;
 /// The shortest time between two walk tasks.
 const WALK_COMMAND: Duration = Duration::from_millis(500);
-/// Below this a peer is standing, and its double is left to idle.
-const GAIT_SPEED: f32 = 0.4;
 /// How far past the peer a double's walk is aimed: it must never arrive, or it
 /// stands at the end of a finished task.  Long, too, because a walk of a metre
 /// is one the engine does not start.
-const STRIDE_AHEAD: f32 = 30.0;
+const STRIDE_AHEAD: f32 = 60.0;
+/// A walk is given again when less than this is left of it: a double that
+/// reaches the far point stands there with its task finished.
+const STRIDE_LEFT: f32 = 24.0;
 /// The shortest time between two walk tasks: a task given again restarts the
 /// gait, so a double is never re-aimed more often than this.
-const STRIDE_PAUSE: Duration = Duration::from_millis(400);
+const STRIDE_PAUSE: Duration = Duration::from_millis(300);
 /// A peer who has turned this far (radians) is walking somewhere else.
 const STRIDE_TURN: f32 = 0.45;
-/// A walk in a straight line is given again before the far point is reached
-/// and well before the task's own time limit.
+/// A walk in a straight line is given again well before the task's own time
+/// limit (`20_000` ms, the time the earlier engines warp a ped to its target
+/// after).
 const STRIDE_RENEW: Duration = Duration::from_secs(8);
+/// `gait=4`: how far a double on its own legs may stray before it is put back.
+const LOOSE_GAP: f32 = 1.0;
 
-/// Which of the engine's three gaits a speed is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pace {
-    Walk,
-    Run,
-    Sprint,
-}
-
-impl Pace {
-    /// A walk is about 1.5 m/s, a run 4 to 5, a sprint 7: the cuts sit between.
-    fn of(speed: f32) -> Pace {
-        if speed < 2.6 {
-            Pace::Walk
-        } else if speed < 5.8 {
-            Pace::Run
-        } else {
-            Pace::Sprint
-        }
-    }
-
-    /// The move-blend ratio the walk task is given.
-    fn blend(self) -> f32 {
-        match self {
-            Pace::Walk => 1.0,
-            Pace::Run => 2.0,
-            Pace::Sprint => 3.0,
-        }
-    }
-
-    fn motion(self) -> u64 {
-        match self {
-            Pace::Walk => id::MOTION_WALK,
-            Pace::Run => id::MOTION_RUN,
-            Pace::Sprint => id::MOTION_SPRINT,
-        }
+/// The locomotion state `gait=2` and `3` force for a pace.
+fn motion_of(pace: Pace) -> u64 {
+    match pace {
+        Pace::Walk => id::MOTION_WALK,
+        Pace::Run => id::MOTION_RUN,
+        Pace::Sprint => id::MOTION_SPRINT,
     }
 }
 
@@ -1716,6 +1708,195 @@ struct Stride {
     pace: Pace,
     way: f32,
     at: Instant,
+    /// The far point it is aimed at.
+    to: [f32; 3],
+}
+
+// ---- The legs test ---------------------------------------------------------
+//
+// `legs_test=1`: a double of our own, with no lobby and nothing dialled, that
+// walks, runs and sprints a line in front of the player while the mod goes
+// through every way of giving a double legs (`legs::TOUR`), one lap each.  The
+// screen says which way is on; `ViceHook.log` says what the engine made of it.
+
+/// How far the player may go from the line before it is laid again.
+const LEGS_REACH: f32 = 30.0;
+/// The far copy's model: a gang member's, the one Kerosene's own bodyguards
+/// are made of -- and they follow the player on a movement task.  Beside the
+/// near copy (the model other players are drawn with), it tells a model that
+/// will not walk from a way of walking it that does not work.
+const LEGS_STREET_MODEL: &str = "g_m_m_guardia_00";
+/// How long the player must have stood still for a line to be laid, and how
+/// many steps they must have taken before the first one.
+const LEGS_REST: Duration = Duration::from_millis(1500);
+const LEGS_STEPS: u32 = 4;
+
+struct LegsTest {
+    line: Option<legs::Anchor>,
+    /// The second line, a little further out, for the far copy.
+    far: Option<legs::Anchor>,
+    /// How many lines have been laid: part of the double's id, so a new line
+    /// is a new double and not the old one dragged across the map.
+    laid: u32,
+    /// When the line in use was laid: the test starts again with each line.
+    began: Instant,
+    /// Where the player last stood, and since when: a line is laid in front of
+    /// a player who is standing, not one running or driving past.
+    rest: Option<[f32; 3]>,
+    rest_since: Instant,
+    /// How many steps the player has been seen to take on foot.  A line waits
+    /// for a few: a ped that has only ever stood still is a loading screen.
+    steps: u32,
+    /// The lap last written to the log.
+    lap: Option<u32>,
+}
+
+impl LegsTest {
+    fn new(now: Instant) -> LegsTest {
+        LegsTest { line: None, far: None, laid: 0, began: now, rest: None, rest_since: now, steps: 0, lap: None }
+    }
+
+    /// The ids the two test doubles go by among the peers.
+    fn uid(&self) -> String {
+        format!("legs-test-{}", self.laid)
+    }
+
+    fn uid_far(&self) -> String {
+        format!("legs-test-{}-b", self.laid)
+    }
+}
+
+/// Whether `uid` is the legs test's far copy, made of [`LEGS_STREET_MODEL`].
+fn is_far_copy(uid: &str) -> bool {
+    uid.starts_with("legs-test-") && uid.ends_with("-b")
+}
+
+/// The distance between two points on the ground, heights aside.
+fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// One frame of the legs test: lays the line when the player has stood still
+/// away from it, puts the test double among `peers`, and says where the test
+/// is.  `me` is the local player on foot (position, heading), when there is
+/// one.  `None`: no line yet.
+fn legs_step(
+    hook: &Hook,
+    test: &mut LegsTest,
+    ways: &[u8],
+    me: Option<([f32; 3], f32)>,
+    peers: &mut Vec<(String, Peer)>,
+    now: Instant,
+) -> Option<legs::Step> {
+    if let Some((p, h)) = me {
+        match test.rest {
+            Some(rest) if flat(p, rest) <= 0.75 => {}
+            was => {
+                // A step is a little way on foot; further in one frame is the
+                // game putting the player somewhere, which is not walking.
+                if was.is_some_and(|rest| flat(p, rest) < 5.0) {
+                    test.steps += 1;
+                }
+                test.rest = Some(p);
+                test.rest_since = now;
+            }
+        }
+        let away = test.line.as_ref().is_none_or(|line| flat(line.centre(), p) > LEGS_REACH);
+        if away && test.steps >= LEGS_STEPS && now.duration_since(test.rest_since) >= LEGS_REST {
+            test.line = Some(legs::Anchor::facing(p, h));
+            test.far = Some(legs::Anchor::facing_at(p, h, legs::AHEAD + legs::FAR));
+            test.laid += 1;
+            test.began = now;
+            test.lap = None;
+            log_line(
+                hook,
+                &format!(
+                    "legs test: line {} laid {:.0} m in front of {:.1},{:.1},{:.1} (heading {:.2})",
+                    test.laid,
+                    legs::AHEAD,
+                    p[0],
+                    p[1],
+                    p[2],
+                    h
+                ),
+            );
+        }
+    }
+    let line = test.line.as_ref()?;
+    let elapsed = now.duration_since(test.began).as_secs_f32();
+    let step = legs::tour(elapsed, ways);
+    if test.lap != Some(step.lap) {
+        test.lap = Some(step.lap);
+        log_line(
+            hook,
+            &format!(
+                "legs test: way {} of {} begins: gait={} ({})",
+                step.way + 1,
+                step.of,
+                step.mode,
+                legs::way_name(step.mode)
+            ),
+        );
+    }
+    let copies = [
+        (test.uid(), "legs-test-near", Some(*line), false),
+        (test.uid_far(), "legs-test-far", test.far, true),
+    ];
+    for (uid, name, anchor, mirror) in copies {
+        let Some(anchor) = anchor else { continue };
+        let (p, h, stamp) = anchor.packet_on(elapsed, mirror);
+        peers.push((
+            uid,
+            Peer {
+                name: name.to_string(),
+                p,
+                h,
+                hp: 200,
+                alive: true,
+                seen: test.began + Duration::from_secs_f32(stamp),
+                vehicle: None,
+                gun: Gun::default(),
+            },
+        ));
+    }
+    Some(step)
+}
+
+/// What the legs test says on screen, under the status pill: which way is on
+/// and for how long, or what it is waiting for.
+unsafe fn legs_banner(hook: &Hook, step: Option<legs::Step>, drawn: bool) {
+    let width = 0.52;
+    let left = (1.0 - width) * 0.5;
+    let top = 0.056;
+    let height = 0.064;
+    let (head, foot) = match step {
+        None => (
+            "LEGS TEST".to_string(),
+            "walk a few steps onto flat, open ground, then stand still for 2 seconds".to_string(),
+        ),
+        Some(step) => (
+            format!(
+                "LEGS TEST   way {} of {}: {}",
+                step.way + 1,
+                step.of,
+                legs::way_name(step.mode)
+            ),
+            if drawn {
+                format!(
+                    "next way in {:.0} s   -   near copy: player model   -   far copy: bodyguard model",
+                    step.left.ceil()
+                )
+            } else {
+                "the copies are not here yet (ViceHook.log says why if they never come)".to_string()
+            },
+        ),
+    };
+    unsafe {
+        rect(hook, left, top, width, height, ink::GLASS);
+        rect(hook, left, top, 0.0032, height, ink::WARN);
+        text(hook, &head, 0.5, top + 0.009, 0.0175, ink::TEXT, 1);
+        text(hook, &foot, 0.5, top + 0.037, 0.0145, ink::DIM, 1);
+    }
 }
 
 /// How long a ped may make no progress before it is put where it should be.
@@ -2006,6 +2187,12 @@ struct Puppet {
     glide: Glide,
     /// The walk this double is on, when `gait` asks for one.
     stride: Option<Stride>,
+    /// How fast the peer is going and on which gait, read off every packet it
+    /// sends, and the packet last read.
+    pacer: Pacer,
+    heard: Instant,
+    /// The way of giving it legs (`gait`) that was last applied.
+    mode: u8,
     /// When what the engine says the double is doing is next written down.
     note_at: Instant,
     /// The car this player is sitting in, when one was made for it.
@@ -2532,6 +2719,7 @@ unsafe fn boot(module: Module) {
 
     log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
     log_line(hook, &format!("settings: lobby_code={:?} sync_hz={} model={}", cfg.lobby_code, cfg.sync_hz, cfg.ped_model));
+    log_line(hook, &format!("legs: gait={} legs_test={}", cfg.gait, cfg.legs_test));
 
     let shared = Arc::new(Shared::new());
     shared.update(|s| s.enabled = cfg.enabled);
@@ -2617,6 +2805,7 @@ unsafe extern "system" fn script_main() {
     let mut applied = Applied::new();
     let mut neighbourhood = Neighbourhood::new();
     let mut combat = Gunplay::new();
+    let mut legs_test = LegsTest::new(Instant::now());
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
@@ -2633,6 +2822,7 @@ unsafe extern "system" fn script_main() {
                 &mut applied,
                 &mut neighbourhood,
                 &mut combat,
+                &mut legs_test,
                 dt,
                 now,
             )
@@ -2652,12 +2842,15 @@ unsafe fn tick(
     applied: &mut Applied,
     neighbourhood: &mut Neighbourhood,
     combat: &mut Gunplay,
+    legs_test: &mut LegsTest,
     dt: f32,
     now: Instant,
 ) {
     // The local player, which only we are authoritative on.
     let ped = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
     let mut gun = Gun::default();
+    // The same player, when alive and on foot: who the legs test is laid for.
+    let mut on_foot = None;
     if ped.valid() {
         let p = unsafe { coords(hook, ped) };
         let h = unsafe { heading(hook, ped) };
@@ -2667,6 +2860,9 @@ unsafe fn tick(
         // the other side drives it instead of watching a ped chase it.
         let vehicle = unsafe { ride_of(hook, ped) };
         gun = unsafe { gun_of(hook, ped) };
+        if vehicle.is_none() && !dead {
+            on_foot = Some((p, h));
+        }
         shared.set_local(Some(Local {
             p,
             h,
@@ -2702,7 +2898,17 @@ unsafe fn tick(
     }
     let ready = models.ready();
 
-    let peers = shared.peers();
+    let mut peers = shared.peers();
+    // How the doubles are given legs: what the settings say, or, in the legs
+    // test, whichever way the test is on -- with a double of its own to watch.
+    let mut mode = cfg.gait;
+    let mut legs_at = None;
+    if cfg.legs_test != 0 {
+        legs_at = legs_step(hook, legs_test, legs::ways(cfg.legs_test), on_foot, &mut peers, now);
+        if let Some(step) = legs_at {
+            mode = step.mode;
+        }
+    }
     for (uid, peer) in &peers {
         let puppet = puppets.entry(uid.clone()).or_insert(Puppet {
             entity: Entity::default(),
@@ -2713,6 +2919,9 @@ unsafe fn tick(
             gun_at: now,
             glide: Glide::new(peer.p, peer.h, now),
             stride: None,
+            pacer: Pacer::new(),
+            heard: peer.seen,
+            mode,
             note_at: now,
             ride: None,
             ride_model: 0,
@@ -2726,9 +2935,18 @@ unsafe fn tick(
             seat_at: now,
         });
         if !puppet.entity.valid() {
-            if ready && now >= puppet.retry {
+            // The legs test's far copy is made of a street model of its own;
+            // every other double of the model remote players are drawn with.
+            let far_copy = is_far_copy(uid);
+            let (key, streamed) = if far_copy {
+                let key = model::key_of(LEGS_STREET_MODEL).unwrap_or(0);
+                (key, unsafe { neighbourhood.stream.ready(hook, key, now) })
+            } else {
+                (models.key(), ready)
+            };
+            if streamed && now >= puppet.retry {
                 puppet.retry = now + Duration::from_secs(3);
-                match spawner.ped(hook, models.key(), peer.p, peer.h) {
+                match spawner.ped(hook, key, peer.p, peer.h) {
                     Ok(entity) => {
                         unsafe {
                             show_ped(hook, entity);
@@ -2745,7 +2963,7 @@ unsafe fn tick(
                             &format!(
                                 "remote ped for {} (0x{:016X}) at {:.1},{:.1},{:.1}",
                                 peer.name,
-                                models.key(),
+                                key,
                                 peer.p[0],
                                 peer.p[1],
                                 peer.p[2]
@@ -2754,7 +2972,11 @@ unsafe fn tick(
                     }
                     Err(why) => {
                         spawn_note(hook, &format!("ped for {}: {why}", peer.name));
-                        if let Some(note) = models.refused(now) {
+                        // The far copy's model is not the one other players
+                        // are drawn with: its refusal says nothing about that.
+                        if !far_copy
+                            && let Some(note) = models.refused(now)
+                        {
                             log_line(hook, &note);
                         }
                     }
@@ -2848,68 +3070,144 @@ unsafe fn tick(
         // task is the long one, given once and re-aimed only when the peer
         // turns or changes pace, and the placement keeps it (`carry_walking`):
         // the task plays the gait, the placement keeps the spot.
-        let speed = puppet.glide.speed();
+        if peer.seen != puppet.heard {
+            // A packet landed, whether or not it moved the peer.  The glide is
+            // only shown the ones that did, so it never learns of a stop: its
+            // last segment stays a walking one.  The pacer is shown them all.
+            puppet.heard = peer.seen;
+            puppet.pacer.heard(peer.p, peer.seen);
+        }
+        let going = puppet.pacer.pace(now);
         let velocity = puppet.glide.velocity();
-        let striding = cfg.gait != 0 && speed > GAIT_SPEED;
-        if striding {
-            let pace = Pace::of(speed);
-            let way = velocity[1].atan2(velocity[0]);
-            let due = match &puppet.stride {
-                None => true,
-                Some(stride) => {
-                    now >= stride.at + STRIDE_PAUSE
-                        && (stride.pace != pace
-                            || shortest_angle(way - stride.way).abs() > STRIDE_TURN
-                            || now >= stride.at + STRIDE_RENEW)
+        // Set when the ped must be put on its spot whether or not that spot
+        // has moved: its legs may have carried it off.
+        let mut settle = false;
+        if puppet.mode != mode {
+            // Another way of giving a double legs (the legs test moves on):
+            // what the last one left on the ped goes first.
+            unsafe {
+                clear_tasks(hook, puppet.entity);
+                if matches!(puppet.mode, 2 | 3) {
+                    force_motion(hook, puppet.entity, id::MOTION_IDLE);
                 }
-            };
-            if due {
-                if let Some(ahead) = puppet.glide.carrot(STRIDE_AHEAD) {
+            }
+            puppet.stride = None;
+            puppet.mode = mode;
+            settle = true;
+        }
+        match going.filter(|_| mode != 0) {
+            Some(pace) => {
+                let way = velocity[1].atan2(velocity[0]);
+                let due = match &puppet.stride {
+                    None => true,
+                    Some(stride) => {
+                        now >= stride.at + STRIDE_PAUSE
+                            && (stride.pace != pace
+                                || shortest_angle(way - stride.way).abs() > STRIDE_TURN
+                                || now >= stride.at + STRIDE_RENEW
+                                || flat(goal, stride.to) < STRIDE_LEFT)
+                    }
+                };
+                if due && let Some(ahead) = puppet.glide.carrot(STRIDE_AHEAD) {
                     unsafe {
                         if puppet.stride.is_none() {
                             keep_task(hook, puppet.entity);
                         }
-                        if cfg.gait != 3 {
+                        if mode != 3 {
                             task_stride(hook, puppet.entity, ahead, pace.blend());
                         }
-                        if cfg.gait >= 2 {
-                            force_motion(hook, puppet.entity, pace.motion());
+                        if matches!(mode, 2 | 3) {
+                            force_motion(hook, puppet.entity, motion_of(pace));
                         }
                     }
-                    puppet.stride = Some(Stride { pace, way, at: now });
+                    puppet.stride = Some(Stride { pace, way, at: now, to: ahead });
                 }
             }
-        } else if puppet.stride.take().is_some() {
-            unsafe {
-                clear_tasks(hook, puppet.entity);
-                if cfg.gait >= 2 {
-                    force_motion(hook, puppet.entity, id::MOTION_IDLE);
+            None => {
+                if puppet.stride.take().is_some() {
+                    unsafe {
+                        clear_tasks(hook, puppet.entity);
+                        if matches!(mode, 2 | 3) {
+                            force_motion(hook, puppet.entity, id::MOTION_IDLE);
+                        }
+                    }
+                    settle = true;
                 }
             }
         }
-        if apart(puppet.p, goal) > 0.001 || shortest_angle(goal_h - puppet.h).abs() > 0.001 {
+        let moved =
+            apart(puppet.p, goal) > 0.001 || shortest_angle(goal_h - puppet.h).abs() > 0.001;
+        // A spot that has stopped moving is a peer standing (or a late
+        // packet): no push along a way nobody is going any more.
+        let push = if moved { velocity } else { [0.0; 3] };
+        if puppet.stride.is_some() && mode == 4 {
+            // On its own legs, and left to them: the engine moves the ped, and
+            // it is put back only when it has strayed.
+            let here = unsafe { coords(hook, puppet.entity) };
+            if apart(here, goal) > LOOSE_GAP {
+                unsafe {
+                    carry_walking(hook, puppet.entity, goal, push);
+                    set_heading(hook, puppet.entity, goal_h);
+                }
+            }
+            puppet.p = goal;
+            puppet.h = goal_h;
+        } else if puppet.stride.is_some() {
+            // Walking on its task and held on the segment, every frame, moved
+            // or not: a double whose peer has just stopped steps on the spot
+            // for a moment instead of walking off towards the far point.
             puppet.p = goal;
             puppet.h = goal_h;
             unsafe {
-                if puppet.stride.is_some() {
-                    carry_walking(hook, puppet.entity, puppet.p, velocity);
+                if mode == 5 {
+                    place_walking(hook, puppet.entity, goal);
                 } else {
-                    carry(hook, puppet.entity, puppet.p, velocity);
+                    carry_walking(hook, puppet.entity, goal, push);
                 }
-                set_heading(hook, puppet.entity, puppet.h);
+                set_heading(hook, puppet.entity, goal_h);
+                if mode == 3 {
+                    // With no task to keep the state up, it is asked for on
+                    // every frame (without a reset, so the clip runs on).
+                    if let Some(stride) = &puppet.stride {
+                        force_motion(hook, puppet.entity, motion_of(stride.pace));
+                    }
+                }
+            }
+        } else if settle || moved {
+            puppet.p = goal;
+            puppet.h = goal_h;
+            unsafe {
+                carry(hook, puppet.entity, goal, push);
+                set_heading(hook, puppet.entity, goal_h);
             }
         }
-        // The measurement, in `ViceHook.log` every two seconds while a peer
-        // moves: `walk=1` (or `run=1`) with a speed that is not `0.00` is a
-        // double on its own legs; `walk=0 run=0` is one that is still carried.
-        if cfg.gait != 0 && speed > GAIT_SPEED && now >= puppet.note_at {
-            puppet.note_at = now + Duration::from_secs(2);
+        // The measurement, in `ViceHook.log` once a second while the legs
+        // test runs and a peer moves: `walk=1` (or `run=1`, `sprint=1`) is a
+        // double on its own legs, `walk=0 run=0 sprint=0` one that is only
+        // carried; `off` is how far the ped is from where it is drawn.
+        if cfg.legs_test != 0
+            && now >= puppet.note_at
+            && let Some(pace) = going
+        {
+            puppet.note_at = now + Duration::from_secs(1);
+            let here = unsafe { coords(hook, puppet.entity) };
             let report = unsafe { gait_report(hook, puppet.entity) };
             log_line(
                 hook,
-                &format!("double {} (gait={}, peer {speed:.2} m/s): {report}", peer.name, cfg.gait),
+                &format!(
+                    "double {} gait={mode} {pace:?} peer {:.2} m/s, {:.2} m off: {report}",
+                    peer.name,
+                    puppet.pacer.speed(),
+                    apart(here, goal)
+                ),
             );
         }
+    }
+    if cfg.legs_test != 0 {
+        let drawn = [legs_test.uid(), legs_test.uid_far()]
+            .iter()
+            .any(|uid| puppets.get(uid).is_some_and(|puppet| puppet.entity.valid()));
+        unsafe { legs_banner(hook, legs_at, drawn) };
     }
 
     puppets.retain(|uid, puppet| {

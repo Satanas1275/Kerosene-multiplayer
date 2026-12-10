@@ -60,8 +60,16 @@ pub struct Config {
     /// How a remote player's double is given legs while its peer moves.
     /// `0`: carried on the segment, no task (it slides).  `1`: a long walk
     /// task, kept alive by a placement that keeps tasks.  `2`: that, and the
-    /// locomotion state forced as well.  `3`: the forced state alone.
+    /// locomotion state forced as well.  `3`: the forced state alone.  `4`:
+    /// the walk task alone, the ped put back only when it strays.  `5`: as
+    /// `1`, without the velocity the placement is given.
     pub gait: u8,
+    /// The legs test: a double of the mod's own walks, runs and sprints in
+    /// front of the player, with no lobby, while the ways of giving it legs
+    /// are tried in turn.  `1`: the walk orders (`gait` 1, 5, 4) and the
+    /// carried double.  `2`: those, then the two ways that force the ped's
+    /// locomotion state.
+    pub legs_test: u8,
 }
 
 impl Default for Config {
@@ -89,6 +97,7 @@ impl Default for Config {
             peds_walk: true,
             drivers: true,
             gait: 1,
+            legs_test: 0,
         }
     }
 }
@@ -159,7 +168,12 @@ impl Config {
                 }
                 "gait" | "puppet_gait" => {
                     if let Ok(n) = value.parse::<u8>() {
-                        cfg.gait = n.min(3);
+                        cfg.gait = n.min(5);
+                    }
+                }
+                "legs_test" => {
+                    if let Ok(n) = value.parse::<u8>() {
+                        cfg.legs_test = n.min(2);
                     }
                 }
                 _ => {}
@@ -240,8 +254,15 @@ impl Config {
              # A remote player's legs.  0: the double is carried and slides.\n\
              # 1: it is given a long walk task and placed without losing it.\n\
              # 2: the same, with the locomotion state forced too.  3: the\n\
-             # forced state alone.  ViceHook.log says what the engine makes of it.\n\
+             # forced state alone.  4: the walk task alone, put back when it\n\
+             # strays.  5: as 1, without the push.\n\
              gait={}\n\
+             # The legs test, for one player and no lobby: 1 makes a double of\n\
+             # the mod's own walk, run and sprint in front of you while gaits\n\
+             # 1, 5, 4 and 0 are tried in turn, and writes what the engine makes\n\
+             # of each to ViceHook.log.  2 adds gaits 2 and 3 after them.\n\
+             # Read when the game starts.\n\
+             legs_test={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -263,6 +284,7 @@ impl Config {
             if c.peds_walk { 1 } else { 0 },
             if c.drivers { 1 } else { 0 },
             c.gait,
+            c.legs_test,
         )
     }
 }
@@ -391,7 +413,15 @@ mod tests {
         assert_eq!(Config::default().gait, 1);
         assert_eq!(Config::parse("gait=0\n").gait, 0);
         assert_eq!(Config::parse("gait=2\n").gait, 2);
-        assert_eq!(Config::parse("puppet_gait=9\n").gait, 3);
+        assert_eq!(Config::parse("puppet_gait=9\n").gait, 5);
+        // The legs test is off unless the file turns it on.
+        assert_eq!(Config::default().legs_test, 0);
+        assert_eq!(Config::parse("legs_test=1\n").legs_test, 1);
+        assert_eq!(Config::parse("legs_test=7\n").legs_test, 2);
+        assert_eq!(Config::parse("legs_test=0\n").legs_test, 0);
+        // What the Addons page writes back keeps both.
+        let kept = Config::parse(&Config::parse("gait=4\nlegs_test=2\n").to_text());
+        assert_eq!((kept.gait, kept.legs_test), (4, 2));
         assert_eq!(Config::parse("gait=walk\n").gait, 1);
     }
 
