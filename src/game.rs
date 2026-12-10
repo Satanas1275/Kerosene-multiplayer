@@ -2326,6 +2326,9 @@ impl LegsTest {
 
 /// How long the probe waits for both copies before it runs with one.
 const PROBE_WAIT: Duration = Duration::from_secs(8);
+/// How long the copies stand before the first order: a ped is not given an
+/// order in the frames it is being made in.
+const PROBE_SETTLE: Duration = Duration::from_secs(1);
 /// How long it waits for any copy before it gives up and lets the tour run.
 const PROBE_GIVE_UP: Duration = Duration::from_secs(25);
 /// Where the probe looks for a pedestrian of the street, around the player.
@@ -2346,8 +2349,10 @@ struct Trialled {
 struct Probe {
     /// The line it is for (`LegsTest::laid`).
     laid: u32,
-    /// When it began waiting for the copies, and when it began giving orders.
+    /// When it began waiting for the copies, when they were all there (or
+    /// the wait for the second one ran out), and when it began giving orders.
     since: Instant,
+    ready: Option<Instant>,
     began: Option<Instant>,
     /// The trial on, by index, and the peds in it.
     on: Option<usize>,
@@ -2359,7 +2364,7 @@ struct Probe {
 
 impl Probe {
     fn new(laid: u32, now: Instant) -> Probe {
-        Probe { laid, since: now, began: None, on: None, peds: Vec::new(), later: false, done: false }
+        Probe { laid, since: now, ready: None, began: None, on: None, peds: Vec::new(), later: false, done: false }
     }
 
     /// The trial on and how far into it, for the screen.
@@ -2570,7 +2575,10 @@ unsafe fn probe_frame(
     let probe = &mut test.probe;
     let Some(began) = probe.began else {
         let waited = now.duration_since(probe.since);
-        if spots.len() >= copies.len() || (!spots.is_empty() && waited >= PROBE_WAIT) {
+        if probe.ready.is_none() && (spots.len() >= copies.len() || (!spots.is_empty() && waited >= PROBE_WAIT)) {
+            probe.ready = Some(now);
+        }
+        if probe.ready.is_some_and(|ready| now.duration_since(ready) >= PROBE_SETTLE) {
             probe.began = Some(now);
             legs_note(
                 hook,
@@ -2596,7 +2604,7 @@ unsafe fn probe_frame(
                 let state = unsafe { ped_state(hook, *ped) };
                 legs_note(hook, &format!("probe: {} as made: {state}", if is_far_copy(uid) { "the far copy" } else { "the near copy" }));
             }
-        } else if waited >= PROBE_GIVE_UP {
+        } else if probe.ready.is_none() && waited >= PROBE_GIVE_UP {
             legs_note(hook, "probe: no copy came to give the orders to; the tour runs without it");
             probe.done = true;
             test.tour_from = Some(now);
