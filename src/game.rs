@@ -807,7 +807,13 @@ const HEADING_SLACK: f32 = 0.25;
 /// a ragdoll; with `legs`, only while the engine says it walks, runs or
 /// sprints, so that a double with no legs is not slid along.  Returns the
 /// extra velocity it was given.
-unsafe fn push_double(hook: &Hook, ped: Entity, goal: [f32; 3], legs: bool) -> Option<[f32; 2]> {
+unsafe fn push_double(
+    hook: &Hook,
+    ped: Entity,
+    goal: [f32; 3],
+    legs: bool,
+    way: Option<[f32; 3]>,
+) -> Option<[f32; 2]> {
     let [a, b] = ped.cells();
     let yes = |native: u64| (unsafe { cell(hook, native, &[a, b]) }) & 0xFF != 0;
     if legs && !(yes(id::IS_PED_WALKING) || yes(id::IS_PED_RUNNING) || yes(id::IS_PED_SPRINTING)) {
@@ -825,7 +831,15 @@ unsafe fn push_double(hook: &Hook, ped: Entity, goal: [f32; 3], legs: bool) -> O
     }
     let here = unsafe { coords(hook, ped) };
     let h = unsafe { heading(hook, ped) };
-    let (force, dv) = legs::push(here, goal, h)?;
+    // With the velocity of its spot given, a double not yet up to that speed
+    // (a forced gait takes a moment to set off) is pushed up to it as well.
+    let (force, dv) = match way {
+        Some(v) => {
+            let speed = f32::from_bits(unsafe { cell(hook, id::GET_ENTITY_SPEED, &[a, b]) } as u32);
+            legs::push_with(here, goal, h, legs::feed(v, speed), legs::PUSH_MAX_FED)?
+        }
+        None => legs::push(here, goal, h)?,
+    };
     let [xy, z] = pack([force[0], force[1], 0.0]);
     // Kerosene's call: type 1, no offset, bone 0, direction and force in the
     // ped's own frame, the up vector ignored.
@@ -1000,7 +1014,7 @@ unsafe fn guided_frame(
                 guide.still = None;
             } else if let Some(pace) = going {
                 guide.still = None;
-                if let Some(dv) = push_double(hook, puppet.entity, goal, true) {
+                if let Some(dv) = push_double(hook, puppet.entity, goal, true, None) {
                     let i = legs::pace_index(pace);
                     guide.leads[i] = legs::lead_step(guide.leads[i], dv, velocity, dt);
                     puppet.pushed = Some(dv);
@@ -4416,7 +4430,7 @@ unsafe fn tick(
                         if shortest_angle(goal_h - heading(hook, puppet.entity)).abs() > HEADING_SLACK {
                             set_heading(hook, puppet.entity, goal_h);
                         }
-                        puppet.pushed = push_double(hook, puppet.entity, goal, false);
+                        puppet.pushed = push_double(hook, puppet.entity, goal, false, Some(push));
                     }
                 }
                 puppet.p = goal;

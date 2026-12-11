@@ -68,7 +68,7 @@ pub struct Config {
     /// double, which is held on its path.  `9`: the same on its own legs, put
     /// back when it strays.  `10`: the double in the hidden guide's ped group,
     /// on its own legs.  `11`: automatic: `1`, or where the game refuses it the
-    /// first of `3`, `13`, `12`, `9` that shows a walk, or `0` when none does.
+    /// first of `13`, `3`, `12`, `9` that shows a walk, or `0` when none does.
     /// `12`: as `9`, pushed onto its path instead of put back.  `13`: the
     /// forced state, pushed onto its path instead of held on it.
     pub gait: u8,
@@ -270,7 +270,7 @@ impl Config {
              # Kerosene's bodyguards follow you on, and is held on its path.\n\
              # 9: the same on its own legs, put back when it strays.  10: it is\n\
              # in the hidden guide's ped group, on its own legs.  11: automatic:\n\
-             # 1, or where the game refuses its walk order the first of 3, 13,\n\
+             # 1, or where the game refuses its walk order the first of 13, 3,\n\
              # 12 and 9 that shows a walk (0 if none does).  12: as 9, pushed\n\
              # onto its path instead of put back.  13: the forced state, pushed\n\
              # onto its path instead of held on it.\n\

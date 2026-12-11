@@ -236,11 +236,11 @@ pub fn pushed(mode: u8) -> bool {
 
 /// `gait=` for the automatic way.
 pub const AUTO: u8 = 11;
-/// The ways it tries, in order: the walk order, the forced state held on its
-/// path (larp walks, runs and sprints it), the forced state pushed along, the
-/// guide pushed along, the guide on its own, and the carried double when none
-/// of them gives legs.
-pub const LADDER: [u8; 6] = [1, 3, 13, 12, 9, 0];
+/// The ways it tries, in order: the walk order, the forced state pushed along
+/// its path (larp walks, runs and sprints it; held on the path instead it does
+/// too, but moves in jerks), the forced state held, the guide pushed along, the
+/// guide on its own, and the carried double when none of them gives legs.
+pub const LADDER: [u8; 6] = [1, 13, 3, 12, 9, 0];
 /// How long a way is watched, in seconds of the peer moving with the way's
 /// order on the double, before it is given up.
 pub const JUDGE: f32 = 1.5;
@@ -594,13 +594,59 @@ pub const STAND_GAP: f32 = 1.5;
 /// own frame (x right, y forward), and the extra velocity that gives it in the
 /// world; `None` close enough to the spot.
 pub fn push(here: [f32; 3], goal: [f32; 3], h: f32) -> Option<([f32; 2], [f32; 2])> {
+    push_with(here, goal, h, [0.0; 2], PUSH_MAX)
+}
+
+/// The most a double that is not up to its peer's speed is pushed, in m/s:
+/// a sprint's worth, for the moment before its legs have set off.
+pub const FEED_MAX: f32 = 6.0;
+/// The share of the missing speed that is pushed in (less than all of it: the
+/// engine's speed is read a frame late, and the push would swing).
+pub const FEED_GAIN: f32 = 0.7;
+/// The most a double faster than its peer is held back, in m/s.
+pub const FEED_BACK: f32 = 2.0;
+/// The most a double pushed up to its peer's speed is pushed in all, in m/s.
+pub const PUSH_MAX_FED: f32 = 7.0;
+
+/// The push that brings a double going at `speed` up (or down) to the speed
+/// its spot moves at, `v`, along the spot's way, in m/s: what the forced gait
+/// lacks while it sets off, when the double would otherwise fall metres
+/// behind a sprint before the push of [`push`] has caught it up.
+pub fn feed(v: [f32; 3], speed: f32) -> [f32; 2] {
+    let pace = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    if !pace.is_finite() || !speed.is_finite() || pace < 0.5 {
+        return [0.0; 2];
+    }
+    let lack = (FEED_GAIN * (pace - speed)).clamp(-FEED_BACK, FEED_MAX);
+    [v[0] / pace * lack, v[1] / pace * lack]
+}
+
+/// [`push`], with `feed` (m/s, world frame) added to it and the whole capped
+/// at `most`.
+pub fn push_with(
+    here: [f32; 3],
+    goal: [f32; 3],
+    h: f32,
+    feed: [f32; 2],
+    most: f32,
+) -> Option<([f32; 2], [f32; 2])> {
     let e = [goal[0] - here[0], goal[1] - here[1]];
     let d = (e[0] * e[0] + e[1] * e[1]).sqrt();
-    if !d.is_finite() || !h.is_finite() || d < PUSH_DEAD {
+    if !d.is_finite() || !h.is_finite() || !feed[0].is_finite() || !feed[1].is_finite() {
         return None;
     }
-    let speed = (PUSH_GAIN * d).min(PUSH_MAX);
-    let dv = [e[0] / d * speed, e[1] / d * speed];
+    let mut dv = feed;
+    if d >= PUSH_DEAD {
+        let speed = (PUSH_GAIN * d).min(PUSH_MAX);
+        dv = [dv[0] + e[0] / d * speed, dv[1] + e[1] / d * speed];
+    }
+    let total = (dv[0] * dv[0] + dv[1] * dv[1]).sqrt();
+    if total < PUSH_GAIN * PUSH_DEAD {
+        return None;
+    }
+    if total > most {
+        dv = [dv[0] / total * most, dv[1] / total * most];
+    }
     let f = [dv[0] / PUSH_PER_UNIT, dv[1] / PUSH_PER_UNIT];
     let right = [h.cos(), h.sin()];
     let forward = [-h.sin(), h.cos()];
@@ -1085,7 +1131,7 @@ mod tests {
         for now in frames(start, 10.0) {
             // Only the forced state held on its path gives legs, and only a few
             // frames after it is asked for.
-            if auto.mode() == 3 && on_3_since.is_none() {
+            if auto.mode() == 13 && on_3_since.is_none() {
                 on_3_since = Some(now);
             }
             let legs = on_3_since.is_some_and(|since| now.duration_since(since) > Duration::from_millis(300));
@@ -1095,11 +1141,11 @@ mod tests {
             }
         }
         assert_eq!(turns.len(), 2, "{turns:?}");
-        assert_eq!(turns[0].0, Turn::Next { from: 1, to: 3 });
+        assert_eq!(turns[0].0, Turn::Next { from: 1, to: 13 });
         // Given up after JUDGE seconds of watching, not before.
         assert!((turns[0].1 - JUDGE).abs() < 0.1, "{turns:?}");
-        assert_eq!(turns[1].0, Turn::Keep(3));
-        assert_eq!(auto.mode(), 3);
+        assert_eq!(turns[1].0, Turn::Keep(13));
+        assert_eq!(auto.mode(), 13);
         assert_eq!(auto.rung(), 1);
     }
 
@@ -1126,7 +1172,7 @@ mod tests {
             }
         }
         let (from, to, at) = gave_up.expect("given up");
-        assert_eq!((from, to), (1, 3));
+        assert_eq!((from, to), (1, 13));
         assert!(at > 2.0 && at < 3.5, "after about three bursts: {at}");
     }
 
@@ -1149,7 +1195,7 @@ mod tests {
         assert_eq!(next.mode(), 0);
         assert_eq!(Auto::new(99).mode(), 0);
         let mid = Auto::new(2);
-        assert_eq!(mid.mode(), 13);
+        assert_eq!(mid.mode(), 3);
         assert!(!mid.settled());
     }
 
@@ -1182,6 +1228,33 @@ mod tests {
         let speed = (dv[0] * dv[0] + dv[1] * dv[1]).sqrt();
         assert!((speed - PUSH_MAX).abs() < 1e-3);
         assert!(((f[0] * f[0] + f[1] * f[1]).sqrt() - PUSH_MAX / PUSH_PER_UNIT).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_double_short_of_its_peers_speed_is_pushed_up_to_it() {
+        let v = [0.0, 7.0, 0.0];
+        // Not set off yet: most of a sprint, along the way, capped.
+        let f = feed(v, 0.0);
+        assert!(f[0].abs() < 1e-4 && (f[1] - (FEED_GAIN * 7.0).min(FEED_MAX)).abs() < 1e-3, "{f:?}");
+        // At the peer's speed: nothing.  Faster: held back, within bounds.
+        assert_eq!(feed(v, 7.0), [0.0, 0.0]);
+        assert!((feed(v, 8.0)[1] + FEED_GAIN).abs() < 1e-3);
+        assert!((feed(v, 30.0)[1] + FEED_BACK).abs() < 1e-3);
+        // A spot that barely moves, or a reading that is no number: nothing.
+        assert_eq!(feed([0.1, 0.2, 0.0], 0.0), [0.0, 0.0]);
+        assert_eq!(feed(v, f32::NAN), [0.0, 0.0]);
+        // On its spot but too slow: pushed all the same, forwards.
+        let here = [10.0, 10.0, 1.0];
+        let (force, dv) = push_with(here, here, 0.0, f, PUSH_MAX_FED).unwrap();
+        assert!(force[1] > 0.0 && force[0].abs() < 1e-4);
+        assert!((dv[1] - f[1]).abs() < 1e-4);
+        // Behind and too slow: both, capped in all.
+        let (_, dv) = push_with(here, [10.0, 19.0, 1.0], 0.0, f, PUSH_MAX_FED).unwrap();
+        assert!(((dv[0] * dv[0] + dv[1] * dv[1]).sqrt() - PUSH_MAX_FED).abs() < 1e-3);
+        // With nothing fed in it is `push`.
+        let spot = [11.0, 12.0, 1.0];
+        assert_eq!(push_with(here, spot, 0.4, [0.0; 2], PUSH_MAX), push(here, spot, 0.4));
+        assert_eq!(push_with(here, here, 0.4, [0.0; 2], PUSH_MAX), None);
     }
 
     #[test]
