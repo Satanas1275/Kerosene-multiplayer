@@ -191,6 +191,8 @@ mod id {
     pub const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
     pub const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
     pub const DELETE_ENTITY: u64 = 0x42E6_5B68_B32C_7387;
+    pub const DELETE_PED: u64 = 0x066C_9A3A_33F1_0EBF;
+    pub const DELETE_VEHICLE: u64 = 0x73B5_8F07_1DF5_6F62;
     pub const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E;
     pub const IS_ENTITY_A_VEHICLE: u64 = 0xA033_13B3_3C26_950B;
     pub const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB;
@@ -1172,6 +1174,90 @@ unsafe fn gait_note(
     );
 }
 
+/// How often a peer is looked at for being off the ground, and how often the
+/// local player's ground is read while that reading is being checked.
+const ALOFT_EVERY: Duration = Duration::from_millis(100);
+const GAUGE_EVERY: Duration = Duration::from_millis(500);
+/// How many times in how long the log is told that one peer left the ground
+/// or landed: a flight is two lines, a peer hopping from roof to roof for
+/// minutes is not a line for every hop.
+const ALOFT_LINES: u8 = 6;
+const ALOFT_WINDOW: Duration = Duration::from_secs(10);
+
+/// The watch on whether a double's peer, last heard at `at`, is on the ground
+/// (see `legs::Aloft`): whether it is off it, and whether it landed on this
+/// frame.  A peer that leaves the ground takes its double off its legs: the
+/// order the double was on goes, and what its way kept of that order, so the
+/// way starts afresh when the peer lands.
+#[allow(clippy::too_many_arguments)]
+unsafe fn aloft_frame(
+    hook: &Hook,
+    puppet: &mut Puppet,
+    name: &str,
+    at: [f32; 3],
+    mode: u8,
+    going: Option<Pace>,
+    checked: bool,
+    now: Instant,
+) -> (bool, bool) {
+    if now < puppet.aloft_at {
+        return (puppet.aloft.up(), false);
+    }
+    puppet.aloft_at = now + ALOFT_EVERY;
+    let gap = unsafe { over_ground(hook, at, checked) };
+    // A peer whose packets no longer move it stands, however fast it went.
+    let speed = if going.is_some() { puppet.pacer.speed() } else { 0.0 };
+    let Some(up) = puppet.aloft.look(gap, speed, at[2], now) else {
+        return (puppet.aloft.up(), false);
+    };
+    if up {
+        unsafe {
+            clear_tasks(hook, puppet.entity);
+            if matches!(mode, 2 | 3 | 13 | 16) {
+                force_motion(hook, puppet.entity, id::MOTION_IDLE);
+            }
+        }
+        puppet.stride = None;
+        puppet.pushed = None;
+        if let Some(guide) = puppet.guide.as_mut() {
+            guide.pace = None;
+            guide.moving = None;
+            guide.steady = None;
+            guide.started = None;
+            guide.still = None;
+            guide.last = None;
+        }
+    }
+    if now >= puppet.aloft_said + ALOFT_WINDOW {
+        puppet.aloft_said = now;
+        puppet.aloft_lines = 0;
+    }
+    if puppet.aloft_lines < ALOFT_LINES {
+        let reading = match gap {
+            Some(gap) if gap.is_finite() => format!("{gap:.1} m over the ground"),
+            Some(_) => "no floor under it".to_string(),
+            None => "no ground known under it".to_string(),
+        };
+        let unsaid = match puppet.aloft_unsaid {
+            0 => String::new(),
+            n => format!(" ({n} changes were not said)"),
+        };
+        log_line(
+            hook,
+            &if up {
+                format!("{name} is off the ground ({reading}, {speed:.1} m/s): its double is placed where it is{unsaid}")
+            } else {
+                format!("{name} is back on the ground ({reading}, {speed:.1} m/s): its double is on its legs again{unsaid}")
+            },
+        );
+        puppet.aloft_lines += 1;
+        puppet.aloft_unsaid = 0;
+    } else {
+        puppet.aloft_unsaid += 1;
+    }
+    (up, !up)
+}
+
 /// The rung of the automatic way's ladder the last double had to go down
 /// to: where a new double starts, since a way this game refused once it
 /// refuses again.
@@ -1182,6 +1268,15 @@ static AUTO_RUNG: AtomicUsize = AtomicUsize::new(0);
 /// does not (see `legs::Auto`).
 unsafe fn auto_frame(hook: &Hook, puppet: &mut Puppet, name: &str, mode: u8, going: Option<Pace>, note: bool, now: Instant) {
     if puppet.auto.settled() {
+        return;
+    }
+    // A double in the air or off its feet shows no walk whatever it was
+    // ordered, which says nothing about the way it is on.
+    let [a, b] = puppet.entity.cells();
+    let afoot = unsafe { cell(hook, id::IS_PED_ON_FOOT, &[a, b]) } & 0xFF != 0
+        && unsafe { cell(hook, id::IS_ENTITY_IN_AIR, &[a, b]) } & 0xFF == 0;
+    if !afoot {
+        puppet.auto.pause(now);
         return;
     }
     let ordered = if legs::guided(mode) {
@@ -1572,6 +1667,131 @@ unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config, skip: &[Entity]) -> Vec
 /// The most entities one neighbourhood can carry: the packet has to stay
 /// small, and a client has to be able to draw them.
 const MAX_REMOTE: usize = 24;
+
+/// How often a client's own street is swept, and the most taken at once (a
+/// deletion is not free, and a whole street at once is a hitch).
+const SWEEP_EVERY: Duration = Duration::from_millis(500);
+const SWEEP_MOST: usize = 6;
+/// How often the log says what the sweeps found.
+const SWEEP_NOTE: Duration = Duration::from_secs(10);
+/// How many cars the player has driven are remembered as the player's own.
+const MINE_MOST: usize = 8;
+/// The host's street as drawn here reaches this far past the outermost thing
+/// the host sent, and is never less than [`STREET_LEAST`] in radius, in metres.
+const STREET_MARGIN: f32 = 15.0;
+const STREET_LEAST: f32 = 40.0;
+
+/// Where the host's street is drawn on a client: the circle (centre and
+/// radius, on the ground plane) around what the host last sent.  Only there
+/// is the client's own street taken away: anywhere else nothing of the host's
+/// would stand in its place, and the client would be left an empty city.
+fn host_street(spots: &[[f32; 3]]) -> Option<([f32; 2], f32)> {
+    if spots.is_empty() || spots.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let n = spots.len() as f32;
+    let centre = [spots.iter().map(|p| p[0]).sum::<f32>() / n, spots.iter().map(|p| p[1]).sum::<f32>() / n];
+    let reach = spots
+        .iter()
+        .map(|p| ((p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2)).sqrt())
+        .fold(0.0f32, f32::max);
+    Some((centre, (reach + STREET_MARGIN).max(STREET_LEAST)))
+}
+
+/// Whether `p` is on that street.
+fn on_street(street: ([f32; 2], f32), p: [f32; 3]) -> bool {
+    let (centre, radius) = street;
+    ((p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2)).sqrt() <= radius
+}
+
+/// The engine's population types that are its own random street life: GTA V's
+/// permanent, parked, patrol, scenario and ambient kinds.  7 is a mission's
+/// own, which is also what anything a script made reads as: this mod's
+/// puppets, Kerosene's bodyguards and spawns, a story mission's cast.
+const RANDOM_POPULATION: std::ops::RangeInclusive<u32> = 1..=5;
+
+/// Takes the game's own pedestrians and traffic off a client's street, a few
+/// at a time: the per-frame density natives of [`quiet_city`] only hold on the
+/// frames the mod runs on, which under larp and VIctory is not all of them, so
+/// the client's city kept filling in beside the host's and it drew both.
+/// Only the engine's random population goes, and only on `street`, where the
+/// host's is drawn in its place (see [`host_street`]); `keep` (what this mod
+/// made, and the cars the player has driven), the player, the car the player
+/// is in, whoever rides in a car that stays, other players, and anything a
+/// script or a mission owns are left alone.  Returns how many it took, and
+/// the census by population type of what is around the player.
+unsafe fn sweep_city(
+    hook: &Hook,
+    ped: Entity,
+    radius: f32,
+    keep: &[Entity],
+    street: ([f32; 2], f32),
+) -> (usize, [u16; 9]) {
+    let mut census = [0u16; 9];
+    if !ped.valid() {
+        return (0, census);
+    }
+    let here = unsafe { coords(hook, ped) };
+    let own = unsafe { vehicle_in(hook, ped) };
+    let mut found: Vec<Entity> = Vec::new();
+    for (native, third) in [
+        (id::GET_PED_NEARBY_PEDS, Some((-1i64) as u64)),
+        (id::GET_PED_NEARBY_VEHICLES, None),
+    ] {
+        match unsafe { scan_managed(hook, native, ped, third) } {
+            Some(list) => found.extend(list),
+            None if native == id::GET_PED_NEARBY_PEDS => unsafe { closest_peds(hook, here, radius, &mut found) },
+            None => unsafe { closest_vehicles(hook, here, radius, &mut found) },
+        }
+    }
+    let mut taken = 0;
+    let mut seen: Vec<Entity> = Vec::new();
+    for e in found {
+        if e == ped || Some(e) == own || keep.contains(&e) || seen.contains(&e) || !unsafe { exists(hook, e) } {
+            continue;
+        }
+        seen.push(e);
+        let cells = e.cells();
+        let a_ped = unsafe { cell(hook, id::IS_ENTITY_A_PED, &cells) } & 0xFF != 0;
+        let a_vehicle = unsafe { cell(hook, id::IS_ENTITY_A_VEHICLE, &cells) } & 0xFF != 0;
+        if !a_ped && !a_vehicle {
+            continue;
+        }
+        if a_ped && unsafe { cell(hook, id::IS_PED_A_PLAYER, &cells) } & 0xFF != 0 {
+            continue;
+        }
+        // Whoever rides with the player stays, and so does whoever rides in
+        // a car that is kept.
+        if a_ped
+            && let Some(car) = unsafe { vehicle_in(hook, e) }
+            && (Some(car) == own || keep.contains(&car))
+        {
+            continue;
+        }
+        let at = unsafe { coords(hook, e) };
+        if apart(here, at) > radius {
+            continue;
+        }
+        let kind = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &cells) } as u32;
+        census[(kind as usize).min(8)] += 1;
+        if !RANDOM_POPULATION.contains(&kind) || !on_street(street, at) || taken >= SWEEP_MOST {
+            continue;
+        }
+        // As Kerosene deletes one (tested there): ours first, then gone by
+        // its own native, and by the generic one if that left it standing.
+        let mut reference = e;
+        unsafe {
+            call(hook, id::SET_ENTITY_AS_MISSION_ENTITY, &[cells[0], cells[1], 1, 1]);
+            let native = if a_ped { id::DELETE_PED } else { id::DELETE_VEHICLE };
+            call(hook, native, &[&mut reference as *mut Entity as u64]);
+            if exists(hook, e) {
+                delete(hook, e);
+            }
+        }
+        taken += 1;
+    }
+    (taken, census)
+}
 
 /// Holds the game's own pedestrians and traffic at zero for this frame, so a
 /// client draws the host's street instead of a second copy of its own.  The
@@ -2913,11 +3133,26 @@ fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// The ground under `at`, from just above it: the first surface below (a
 /// floor, a deck, the street), not a roof or a tree over it.
 unsafe fn ground_z(hook: &Hook, at: [f32; 3]) -> Option<f32> {
+    unsafe { ground_from(hook, at, at[2] + HEAD_ROOM) }
+}
+
+/// How far over a ped's position the ground under it is asked for from: over
+/// its head, under the ceiling of a room.
+const HEAD_ROOM: f32 = 1.5;
+/// The height Kerosene asks for the ground from (`game.cpp`, `groundZ`, the
+/// call it checked in game): over everything, so the answer is the topmost
+/// surface of the place.
+const SKY: f32 = 1000.0;
+
+/// The first surface under the point `from` metres up over `at`.  The cell is
+/// handed over holding no number, so one the game says it filled and did not
+/// is no ground either.
+unsafe fn ground_from(hook: &Hook, at: [f32; 3], from: f32) -> Option<f32> {
     #[repr(C, align(16))]
     struct Cells([f32; 4]);
-    let mut found = Cells([0.0; 4]);
+    let mut found = Cells([f32::NAN, 0.0, 0.0, 0.0]);
     let mut normal = Cells([0.0; 4]);
-    let [xy, z] = pack([at[0], at[1], at[2] + 1.5]);
+    let [xy, z] = pack([at[0], at[1], from]);
     let ok = unsafe {
         cell(
             hook,
@@ -2927,6 +3162,41 @@ unsafe fn ground_z(hook: &Hook, at: [f32; 3]) -> Option<f32> {
     } & 0xFF
         != 0;
     (ok && found.0[0].is_finite()).then_some(found.0[0])
+}
+
+/// How far over the ground a peer at `at` is, as far as this game knows: `None`
+/// where it has no ground (too far from the player for the street to be
+/// there).  Asked from the sky first, as Kerosene asks: with nothing over the
+/// peer that is the ground under it.  Under a roof, a bridge or the ground
+/// itself the floor is asked for from over the peer's head instead, a reading
+/// used only once `checked` (see `legs::Gauge`); with something over a peer
+/// and nothing under it there is no floor to walk on, which is as good as
+/// the air.
+unsafe fn over_ground(hook: &Hook, at: [f32; 3], checked: bool) -> Option<f32> {
+    let top = unsafe { ground_from(hook, at, SKY) }?;
+    if top <= at[2] + HEAD_ROOM {
+        return Some(at[2] - top);
+    }
+    if !checked {
+        return None;
+    }
+    Some(match unsafe { ground_z(hook, at) } {
+        Some(floor) => at[2] - floor,
+        None => f32::INFINITY,
+    })
+}
+
+/// Whether `ped` stands or walks on the ground: on foot, and not in the air,
+/// falling, jumping, climbing or lying in a ragdoll.
+unsafe fn standing(hook: &Hook, ped: Entity) -> bool {
+    let [a, b] = ped.cells();
+    let yes = |native: u64| (unsafe { cell(hook, native, &[a, b]) }) & 0xFF != 0;
+    yes(id::IS_PED_ON_FOOT)
+        && !(yes(id::IS_ENTITY_IN_AIR)
+            || yes(id::IS_PED_FALLING)
+            || yes(id::IS_PED_JUMPING)
+            || yes(id::IS_PED_RAGDOLL)
+            || yes(id::IS_PED_CLIMBING))
 }
 
 /// Why `lines` are no place for the copies, if they are not: ground that is not
@@ -3488,6 +3758,14 @@ struct Puppet {
     auto: legs::Auto,
     /// The extra velocity this frame's push gave it (`gait=12`, `13`).
     pushed: Option<[f32; 2]>,
+    /// Whether its peer is off the ground (see `legs::Aloft`) and when that
+    /// is next looked at; since when the log's lines about it are counted,
+    /// how many it has had since, and how many changes it was not told of.
+    aloft: legs::Aloft,
+    aloft_at: Instant,
+    aloft_said: Instant,
+    aloft_lines: u8,
+    aloft_unsaid: u32,
 }
 
 /// A puppet drawn for one of the host's own peds or vehicles: what it looked
@@ -3576,6 +3854,21 @@ struct Neighbourhood {
     last_packet: Option<Instant>,
     /// When we last read our own neighbourhood.
     next_read: Instant,
+    /// A client: when its own street is next swept; what the sweeps took and
+    /// which population types they saw since the log last said so, when that
+    /// was, and what it said.
+    next_sweep: Instant,
+    taken: usize,
+    kinds: u16,
+    noted: Instant,
+    swept: String,
+    /// The cars the local player has driven, newest last: the player's own,
+    /// which no sweep takes.
+    mine: Vec<Entity>,
+    /// The check of the game's reading of the ground just under a ped (see
+    /// `legs::Gauge`), and when the local player's ground is next read for it.
+    gauge: legs::Gauge,
+    gauge_at: Instant,
 }
 
 impl Neighbourhood {
@@ -3587,6 +3880,14 @@ impl Neighbourhood {
             heard: None,
             last_packet: None,
             next_read: Instant::now(),
+            next_sweep: Instant::now(),
+            taken: 0,
+            kinds: 0,
+            noted: Instant::now(),
+            swept: String::new(),
+            mine: Vec::new(),
+            gauge: legs::Gauge::new(),
+            gauge_at: Instant::now(),
         }
     }
 
@@ -3614,6 +3915,66 @@ impl Neighbourhood {
             ),
         );
         shared.set_local_remotes(Some(list));
+    }
+
+    /// A client's own street, swept of the game's random peds and traffic
+    /// while the host's is coming in (see [`sweep_city`]).
+    unsafe fn sweep(&mut self, hook: &Hook, cfg: &Config, ped: Entity, made: &[Entity], now: Instant) {
+        // A car the player has driven is the player's, in it or out of it,
+        // in a lobby or before one: a stolen car is still the street's by its
+        // population type, and would go the moment the player stepped out.
+        if ped.valid()
+            && let Some(car) = unsafe { vehicle_in(hook, ped) }
+            && !self.mine.contains(&car)
+        {
+            self.mine.push(car);
+            if self.mine.len() > MINE_MOST {
+                self.mine.remove(0);
+            }
+        }
+        let hearing = self.heard.map(|at| now.duration_since(at) < HEARD_EVERY).unwrap_or(false);
+        if !cfg.entities || cfg.local_population || !hearing || now < self.next_sweep {
+            return;
+        }
+        self.next_sweep = now + SWEEP_EVERY;
+        self.mine.retain(|car| unsafe { exists(hook, *car) });
+        // Only where the host's street is drawn in its place.
+        let spots: Vec<[f32; 3]> = self.puppets.values().map(|remote| remote.seen.p).collect();
+        let Some(street) = host_street(&spots) else {
+            return;
+        };
+        // The host's street as drawn here is ours to keep too.
+        let mut keep: Vec<Entity> = made.to_vec();
+        keep.extend(self.mine.iter().copied());
+        for remote in self.puppets.values() {
+            keep.push(remote.entity);
+            keep.extend(remote.driver);
+        }
+        let (taken, census) =
+            unsafe { sweep_city(hook, ped, cfg.ent_radius.clamp(20.0, 300.0), &keep, street) };
+        self.taken += taken;
+        for (kind, n) in census.iter().enumerate() {
+            if *n > 0 {
+                self.kinds |= 1 << kind;
+            }
+        }
+        // One line every ten seconds, and only when it says something new.
+        if now.saturating_duration_since(self.noted) >= SWEEP_NOTE {
+            let kinds: Vec<String> = (0..9).filter(|kind| self.kinds & (1 << kind) != 0).map(|kind| kind.to_string()).collect();
+            let line = format!(
+                "entities: own street, where the host's is drawn: {} of the game's own taken off in {} s; population types around the player: {}",
+                self.taken,
+                SWEEP_NOTE.as_secs(),
+                if kinds.is_empty() { "none".to_string() } else { kinds.join(" ") }
+            );
+            if self.swept != line {
+                log_line(hook, &line);
+                self.swept = line;
+            }
+            self.taken = 0;
+            self.kinds = 0;
+            self.noted = now;
+        }
     }
 
     /// The client's half: the host's peds and vehicles, spawned and moved.
@@ -4080,6 +4441,45 @@ unsafe extern "system" fn on_key(key: u32, _repeats: u16, _scan: u8, _extended: 
     }
 }
 
+/// How often a lobby's log says what the mod's own pass costs.
+const LOAD_EVERY: Duration = Duration::from_secs(10);
+
+/// What the mod's own pass costs the game: how many passes a second, how long
+/// one takes and the longest of them.  A stutter that is the mod's shows here;
+/// one that is the game's own (or the emulator's) does not.
+struct Load {
+    since: Instant,
+    passes: u32,
+    total: Duration,
+    worst: Duration,
+}
+
+impl Load {
+    fn new(now: Instant) -> Load {
+        Load { since: now, passes: 0, total: Duration::ZERO, worst: Duration::ZERO }
+    }
+
+    /// Counts one pass that took `spent`; every [`LOAD_EVERY`] it returns the
+    /// line for the log and starts over.
+    fn add(&mut self, spent: Duration, now: Instant) -> Option<String> {
+        self.passes += 1;
+        self.total += spent;
+        self.worst = self.worst.max(spent);
+        let over = now.saturating_duration_since(self.since);
+        if over < LOAD_EVERY {
+            return None;
+        }
+        let line = format!(
+            "load: {:.0} passes a second, {:.2} ms each, the longest {:.1} ms",
+            self.passes as f32 / over.as_secs_f32(),
+            self.total.as_secs_f32() * 1000.0 / self.passes as f32,
+            self.worst.as_secs_f32() * 1000.0
+        );
+        *self = Load::new(now);
+        Some(line)
+    }
+}
+
 /// The script fiber: never returns, gives the frame back every pass.
 unsafe extern "system" fn script_main() {
     let Some(hook) = HOOK.get() else { return };
@@ -4101,6 +4501,7 @@ unsafe extern "system" fn script_main() {
     let mut neighbourhood = Neighbourhood::new();
     let mut combat = Gunplay::new();
     let mut legs_test = LegsTest::new(Instant::now());
+    let mut load = Load::new(Instant::now());
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
@@ -4122,6 +4523,12 @@ unsafe extern "system" fn script_main() {
                 now,
             )
         };
+        // Said only in a lobby: alone there is nothing of ours to weigh.
+        if let Some(line) = load.add(now.elapsed(), Instant::now())
+            && shared.status().connected
+        {
+            log_line(hook, &line);
+        }
         unsafe { (hook.script_wait)(0) };
     }
 }
@@ -4181,17 +4588,45 @@ unsafe fn tick(
     // The puppets this mod drew are ours, not the world's to read back.
     let made: Vec<Entity> = puppets
         .values()
-        .flat_map(|puppet| [puppet.entity, puppet.ride.unwrap_or_default()])
+        .flat_map(|puppet| {
+            [
+                puppet.entity,
+                puppet.ride.unwrap_or_default(),
+                puppet.guide.as_ref().map(|guide| guide.ped).unwrap_or_default(),
+            ]
+        })
         .collect();
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
+    unsafe { neighbourhood.sweep(hook, cfg, ped, &made, now) };
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
         log_line(hook, &note);
     }
     let ready = models.ready();
+    // The reading of the ground just under a ped is tried on the local player,
+    // who stands on it, before it says anything of another (`legs::Gauge`).
+    if cfg.in_air
+        && !puppets.is_empty()
+        && !neighbourhood.gauge.trusted()
+        && now >= neighbourhood.gauge_at
+        && let Some((p, _)) = on_foot
+    {
+        neighbourhood.gauge_at = now + GAUGE_EVERY;
+        if unsafe { standing(hook, ped) }
+            && let Some(line) = neighbourhood.gauge.sample(p[2], unsafe { ground_z(hook, p) })
+        {
+            // And what the same place reads asked from the sky, the way a
+            // player in the open is looked at: for whoever reads the log.
+            let sky = match unsafe { ground_from(hook, p, SKY) } {
+                Some(top) => format!("the topmost surface is {:.2} m under you", p[2] - top),
+                None => "nothing is found".to_string(),
+            };
+            log_line(hook, &format!("{line}; asked from the sky, {sky}"));
+        }
+    }
 
     let mut peers = shared.peers();
     // How the doubles are given legs: what the settings say, or, in the legs
@@ -4234,6 +4669,11 @@ unsafe fn tick(
             guide_retry: now,
             auto: legs::Auto::new(AUTO_RUNG.load(Ordering::Relaxed)),
             pushed: None,
+            aloft: legs::Aloft::new(),
+            aloft_at: now,
+            aloft_said: now,
+            aloft_lines: 0,
+            aloft_unsaid: 0,
         });
         if !puppet.entity.valid() {
             // A guide outlives no double: a new one gets a new guide.
@@ -4417,7 +4857,27 @@ unsafe fn tick(
         // A spot that has stopped moving is a peer standing (or a late
         // packet): no push along a way nobody is going any more.
         let push = if moved { velocity } else { [0.0; 3] };
-        if legs::guided(mode) {
+        // A peer off the ground (flying in Kerosene's noclip, on a ladder,
+        // swimming, or where this game has no floor) cannot be walked after:
+        // its double is placed where its packets say on every frame, moved or
+        // not, as a double with no legs is (and so that one hanging in the air
+        // does not drop), and is back on its legs when the peer lands.  A
+        // peer that falls is left alone: its double falls after it.
+        let flying = cfg.in_air && {
+            let (up, landed) = unsafe {
+                aloft_frame(hook, puppet, &peer.name, peer.p, mode, going, neighbourhood.gauge.trusted(), now)
+            };
+            settle |= landed;
+            up
+        };
+        if flying {
+            unsafe {
+                carry(hook, puppet.entity, goal, push);
+                set_heading(hook, puppet.entity, goal_h);
+            }
+            puppet.p = goal;
+            puppet.h = goal_h;
+        } else if legs::guided(mode) {
             unsafe {
                 guided_frame(
                     hook,
@@ -4549,7 +5009,22 @@ unsafe fn tick(
             }
         }
         if asked == legs::AUTO {
-            unsafe { auto_frame(hook, puppet, &peer.name, mode, going, cfg.legs_test != 0, now) };
+            // Judged only where the player can see it walk.
+            let near = unsafe { coords(hook, ped) }
+                .iter()
+                .zip(unsafe { coords(hook, puppet.entity) })
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                < legs::JUDGE_REACH * legs::JUDGE_REACH;
+            // A double far from the player is not animated at all.  (In a
+            // lobby a way that walks was given up for a peer who was only
+            // ever moving a long way off.)
+            // Nor is one that is placed for a peer off the ground.
+            if near && !flying {
+                unsafe { auto_frame(hook, puppet, &peer.name, mode, going, cfg.legs_test != 0, now) };
+            } else {
+                puppet.auto.pause(now);
+            }
         }
         unsafe { gait_note(hook, puppet, &peer.name, asked, mode, going, goal, cfg, now) };
     }
@@ -4967,6 +5442,46 @@ fn module_dir(module: Module) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hosts_street_is_the_circle_around_what_it_sent() {
+        // Nothing sent: no street, and nothing of the client's is taken.
+        assert_eq!(host_street(&[]), None);
+        assert_eq!(host_street(&[[f32::NAN, 0.0, 0.0]]), None);
+        // One thing: a circle of the least radius around it.
+        let (centre, radius) = host_street(&[[100.0, 200.0, 5.0]]).unwrap();
+        assert_eq!((centre, radius), ([100.0, 200.0], STREET_LEAST));
+        // A street's worth: centred on them, reaching past the outermost.
+        let spots = [[0.0, 0.0, 0.0], [100.0, 0.0, 3.0], [50.0, 60.0, 9.0], [50.0, -60.0, 1.0]];
+        let street = host_street(&spots).unwrap();
+        assert_eq!(street.0, [50.0, 0.0]);
+        assert!((street.1 - (60.0 + STREET_MARGIN)).abs() < 1e-3, "{street:?}");
+        for spot in spots {
+            assert!(on_street(street, spot));
+        }
+        // Height is no part of it; a block away is off it, and so is a
+        // client's own street on the far side of the map.
+        assert!(on_street(street, [50.0, 0.0, 400.0]));
+        assert!(!on_street(street, [50.0, 80.0, 0.0]));
+        assert!(!on_street(street, [2000.0, -3000.0, 0.0]));
+    }
+
+    #[test]
+    fn the_load_is_said_every_ten_seconds_and_starts_over() {
+        let start = Instant::now();
+        let mut load = Load::new(start);
+        let mut said = Vec::new();
+        // Thirty passes a second for twenty seconds: 2 ms each, one of 40 ms.
+        for i in 1..=600u32 {
+            let spent = Duration::from_millis(if i == 100 { 40 } else { 2 });
+            if let Some(line) = load.add(spent, start + Duration::from_millis(u64::from(i) * 1000 / 30)) {
+                said.push(line);
+            }
+        }
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[0], "load: 30 passes a second, 2.13 ms each, the longest 40.0 ms");
+        assert_eq!(said[1], "load: 30 passes a second, 2.00 ms each, the longest 2.0 ms");
+    }
 
     #[test]
     fn a_vector_packs_into_two_cells_and_back() {

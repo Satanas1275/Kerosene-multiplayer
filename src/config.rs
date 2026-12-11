@@ -75,6 +75,10 @@ pub struct Config {
     /// `14`, on one order at a sprint: its guide's distance sets its gait.
     /// `16`: as `15`, put into its run or sprint once as it sets off.
     pub gait: u8,
+    /// Whether a player off the ground (flying in Kerosene's noclip, on a
+    /// ladder, swimming) has its double placed where it is, frame by frame,
+    /// instead of walked after it.
+    pub in_air: bool,
     /// The legs test: a double of the mod's own walks, runs and sprints in
     /// front of the player, with no lobby, while the ways of giving it legs
     /// are tried in turn, after a probe of which movement orders the game
@@ -108,6 +112,7 @@ impl Default for Config {
             local_population: false,
             peds_walk: true,
             drivers: true,
+            in_air: true,
             gait: 1,
             legs_test: 0,
         }
@@ -182,6 +187,9 @@ impl Config {
                     if let Ok(n) = value.parse::<u8>() {
                         cfg.gait = if n <= crate::legs::LAST_GAIT { n } else { crate::legs::AUTO };
                     }
+                }
+                "in_air" | "aloft" => {
+                    cfg.in_air = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
                 }
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
@@ -281,6 +289,11 @@ impl Config {
              # order at a sprint: its guide's distance sets its gait.  16: as\n\
              # 15, put into its run or sprint once as it sets off.\n\
              gait={}\n\
+             # A player off the ground (flying in Kerosene's noclip, on a\n\
+             # ladder, swimming) has its double placed where it is on every\n\
+             # frame, and back on its legs when it lands.  0: it is walked\n\
+             # after in the air too, as before.\n\
+             in_air={}\n\
              # The legs test, for one player and no lobby: 1 first tries a few\n\
              # movement orders on two doubles of the mod's own (and one on a\n\
              # pedestrian), then makes them walk, run and sprint in front of\n\
@@ -310,6 +323,7 @@ impl Config {
             if c.peds_walk { 1 } else { 0 },
             if c.drivers { 1 } else { 0 },
             c.gait,
+            if c.in_air { 1 } else { 0 },
             c.legs_test,
         )
     }
@@ -435,6 +449,14 @@ mod tests {
         assert!(!c.peds_walk);
         assert!(!c.drivers);
         assert!(Config::parse("walk=1\ndriver=1\n").peds_walk);
+        // A double placed for a player in the air: on unless switched off,
+        // and kept as set when the settings are written again.
+        assert!(Config::default().in_air);
+        assert!(!Config::parse("in_air=0\n").in_air);
+        assert!(!Config::parse("aloft=off\n").in_air);
+        assert!(Config::parse("in_air=1\n").in_air);
+        assert!(!Config::parse(&Config::parse("in_air=0\n").to_text()).in_air);
+        assert!(Config::parse(&Config::default().to_text()).in_air);
         // A double walks on a task unless the file says otherwise.
         assert_eq!(Config::default().gait, 1);
         assert_eq!(Config::parse("gait=0\n").gait, 0);
