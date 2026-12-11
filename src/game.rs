@@ -733,6 +733,8 @@ struct Guide {
     leads: [f32; 3],
     last: Option<Instant>,
     still: Option<Instant>,
+    /// `gait=14`: the pace the peer was last seen at, and since when.
+    steady: Option<(Pace, Instant)>,
 }
 
 /// How often a double following its guide is checked to still be walking,
@@ -813,6 +815,7 @@ unsafe fn push_double(
     goal: [f32; 3],
     legs: bool,
     way: Option<[f32; 3]>,
+    most: f32,
 ) -> Option<[f32; 2]> {
     let [a, b] = ped.cells();
     let yes = |native: u64| (unsafe { cell(hook, native, &[a, b]) }) & 0xFF != 0;
@@ -836,9 +839,9 @@ unsafe fn push_double(
     let (force, dv) = match way {
         Some(v) => {
             let speed = f32::from_bits(unsafe { cell(hook, id::GET_ENTITY_SPEED, &[a, b]) } as u32);
-            legs::push_with(here, goal, h, legs::feed(v, speed), legs::PUSH_MAX_FED)?
+            legs::push_with(here, goal, h, legs::feed(v, speed), most)?
         }
-        None => legs::push(here, goal, h)?,
+        None => legs::push_with(here, goal, h, [0.0; 2], most)?,
     };
     let [xy, z] = pack([force[0], force[1], 0.0]);
     // Kerosene's call: type 1, no offset, bone 0, direction and force in the
@@ -910,6 +913,7 @@ unsafe fn guided_frame(
                         leads: legs::LEAD_START,
                         last: None,
                         still: None,
+                        steady: None,
                     });
                 }
                 Err(why) => say(&format!("no guide for {name}: {why}")),
@@ -963,7 +967,26 @@ unsafe fn guided_frame(
             say(&format!("order to {name} gait={mode} again: the engine reports no walk ({speed:.2} m/s, move blend {mbr:.2})"));
         }
     }
+    // `14`: a peer setting off is seen walking, then running, then sprinting
+    // within half a second, and an order for each would start the double
+    // three times over; its pace is waited on until it has held a moment.
+    let steady = match (mode, going) {
+        (14, Some(pace)) => {
+            let since = match guide.steady {
+                Some((seen, since)) if seen == pace => since,
+                _ => now,
+            };
+            guide.steady = Some((pace, since));
+            again || now >= since + Duration::from_secs_f32(legs::STEADY)
+        }
+        (14, None) => {
+            guide.steady = None;
+            true
+        }
+        _ => true,
+    };
     if mode != 10
+        && steady
         && let Some(pace) = going
         && (again || guide.pace != Some(pace))
         && now >= guide.at + STRIDE_PAUSE
@@ -1014,16 +1037,20 @@ unsafe fn guided_frame(
                 guide.still = None;
             } else if let Some(pace) = going {
                 guide.still = None;
-                // Setting off at a run (`14`): forced into the gait for a
-                // moment and pushed up to its peer's speed, legs or none.
-                let kick = mode == 14
-                    && pace != Pace::Walk
-                    && guide.pace == Some(pace)
-                    && now < guide.at + Duration::from_secs_f32(legs::KICK);
-                if kick {
-                    force_motion(hook, puppet.entity, motion_of(pace));
-                    puppet.pushed = push_double(hook, puppet.entity, goal, false, Some(velocity));
-                } else if let Some(dv) = push_double(hook, puppet.entity, goal, true, None) {
+                // `14`: pushed only once its legs have brought it most of
+                // the way up to its peer's speed, and never by more than a
+                // share of its own speed: a harder push is a slide.
+                let own = f32::from_bits(cell(hook, id::GET_ENTITY_SPEED, &puppet.entity.cells()) as u32);
+                let pace_of_spot = (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt();
+                if mode == 14 {
+                    if let Some(most) = legs::gentle(own, pace_of_spot) {
+                        puppet.pushed = push_double(hook, puppet.entity, goal, true, None, most);
+                    }
+                    if let Some(dv) = puppet.pushed {
+                        let i = legs::pace_index(pace);
+                        guide.leads[i] = legs::lead_step(guide.leads[i], dv, velocity, dt);
+                    }
+                } else if let Some(dv) = push_double(hook, puppet.entity, goal, true, None, legs::PUSH_MAX) {
                     let i = legs::pace_index(pace);
                     guide.leads[i] = legs::lead_step(guide.leads[i], dv, velocity, dt);
                     puppet.pushed = Some(dv);
@@ -4341,7 +4368,7 @@ unsafe fn tick(
             // what the last one left on the ped goes first, its guide too.
             unsafe {
                 clear_tasks(hook, puppet.entity);
-                if matches!(puppet.mode, 2 | 3 | 13 | 14) {
+                if matches!(puppet.mode, 2 | 3 | 13) {
                     force_motion(hook, puppet.entity, id::MOTION_IDLE);
                 }
                 drop_guide(hook, puppet.entity, puppet.guide.take());
@@ -4439,7 +4466,7 @@ unsafe fn tick(
                         if shortest_angle(goal_h - heading(hook, puppet.entity)).abs() > HEADING_SLACK {
                             set_heading(hook, puppet.entity, goal_h);
                         }
-                        puppet.pushed = push_double(hook, puppet.entity, goal, false, Some(push));
+                        puppet.pushed = push_double(hook, puppet.entity, goal, false, Some(push), legs::PUSH_MAX_FED);
                     }
                 }
                 puppet.p = goal;

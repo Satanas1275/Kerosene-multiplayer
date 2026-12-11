@@ -71,7 +71,7 @@ pub struct Config {
     /// first of `13`, `3`, `12`, `9` that shows a walk, or `0` when none does.
     /// `12`: as `9`, pushed onto its path instead of put back.  `13`: the
     /// forced state, pushed onto its path instead of held on it.  `14`: as
-    /// `12`, forced into its run or sprint for a moment as it sets off.
+    /// `12`, nudged only once its legs are up to its peer's speed.
     pub gait: u8,
     /// The legs test: a double of the mod's own walks, runs and sprints in
     /// front of the player, with no lobby, while the ways of giving it legs
@@ -274,8 +274,8 @@ impl Config {
              # 1, or where the game refuses its walk order the first of 13, 3,\n\
              # 12 and 9 that shows a walk (0 if none does).  12: as 9, pushed\n\
              # onto its path instead of put back.  13: the forced state, pushed\n\
-             # onto its path instead of held on it.  14: as 12, forced into its\n\
-             # run or sprint for a moment as it sets off.\n\
+             # onto its path instead of held on it.  14: as 12, nudged only\n\
+             # once its legs are up to its peer's speed.\n\
              gait={}\n\
              # The legs test, for one player and no lobby: 1 first tries a few\n\
              # movement orders on two doubles of the mod's own (and one on a\n\

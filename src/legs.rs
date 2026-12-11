@@ -170,8 +170,9 @@ fn step(pace: Option<Pace>, speed: f32) -> Option<Pace> {
 /// the engine's flags said so only half the time.  So the tour shows the forced
 /// state pushed onto its spot instead of put there (`13`) and the guide pushed
 /// the same way (`12`).  The guided double has the more natural gait but is
-/// slow to set off at a run, and falls metres behind; so the tour starts with
-/// the guided double forced into its run as it sets off (`14`), then `12` and
+/// slow to set off at a run, and pushed up to speed it slides into the run;
+/// so the tour starts with the guided double ordered once its peer's pace has
+/// held and nudged only when its legs are up to speed (`14`), then `12` and
 /// `13` to compare, and the automatic way.
 pub const TOUR: [u8; 4] = [14, 12, 13, AUTO];
 /// The same, followed by the guided ways of the first runs, the carried
@@ -209,7 +210,7 @@ pub fn way_name(mode: u8) -> &'static str {
         10 => "follows a hidden guide as its group leader, on its own legs",
         12 => "follows a hidden guide on its own legs, pushed onto its path",
         13 => "forced leg motion, pushed onto its path",
-        14 => "follows a hidden guide, pushed onto its path, started into its runs",
+        14 => "follows a hidden guide, nudged onto its path once it is up to speed",
         AUTO => "automatic: the walk order, or the first way that gives legs here",
         _ => "unknown",
     }
@@ -218,10 +219,24 @@ pub fn way_name(mode: u8) -> &'static str {
 /// The highest `gait=` there is; a higher one in the settings means automatic.
 pub const LAST_GAIT: u8 = 14;
 
-/// How long a guided double is forced into its run or sprint as it sets off
-/// (`gait=14`), in seconds: the follow order alone takes a second or two to
-/// bring it up to speed.
-pub const KICK: f32 = 0.8;
+/// How long a peer's pace must have held before a guided double is ordered
+/// after it (`gait=14`), in seconds.
+pub const STEADY: f32 = 0.25;
+/// `gait=14`: the share of its peer's speed a double must have reached on its
+/// own legs before it is pushed, and the share of its own speed it is pushed
+/// by at most.
+pub const GENTLE_FROM: f32 = 0.6;
+pub const GENTLE_SHARE: f32 = 0.3;
+
+/// The most a guided double going at `own` m/s is pushed (`gait=14`), in m/s,
+/// its spot moving at `spot` m/s: nothing while it is still getting up to
+/// speed (pushed then, it slides into its run).
+pub fn gentle(own: f32, spot: f32) -> Option<f32> {
+    if !own.is_finite() || !spot.is_finite() || own < GENTLE_FROM * spot || own < 0.5 {
+        return None;
+    }
+    Some((GENTLE_SHARE * own).min(PUSH_MAX))
+}
 
 /// Whether `gait=mode` walks the double after a hidden guide.
 pub fn guided(mode: u8) -> bool {
@@ -1263,6 +1278,22 @@ mod tests {
         let spot = [11.0, 12.0, 1.0];
         assert_eq!(push_with(here, spot, 0.4, [0.0; 2], PUSH_MAX), push(here, spot, 0.4));
         assert_eq!(push_with(here, here, 0.4, [0.0; 2], PUSH_MAX), None);
+    }
+
+    #[test]
+    fn a_guided_double_is_only_nudged_once_it_is_up_to_speed() {
+        // Setting off: not pushed at all.
+        assert_eq!(gentle(0.1, 6.8), None);
+        assert_eq!(gentle(3.9, 6.8), None);
+        assert_eq!(gentle(f32::NAN, 1.4), None);
+        // Up to speed: by a share of its own speed, never more than PUSH_MAX.
+        assert!((gentle(1.4, 1.4).unwrap() - 0.42).abs() < 1e-3);
+        assert!((gentle(6.0, 6.8).unwrap() - 1.8).abs() < 1e-3);
+        assert_eq!(gentle(30.0, 7.0), Some(PUSH_MAX));
+        // A capped push is capped in all.
+        let here = [0.0, 0.0, 0.0];
+        let (_, dv) = push_with(here, [0.0, 5.0, 0.0], 0.0, [0.0; 2], 0.42).unwrap();
+        assert!(((dv[0] * dv[0] + dv[1] * dv[1]).sqrt() - 0.42).abs() < 1e-3);
     }
 
     #[test]
