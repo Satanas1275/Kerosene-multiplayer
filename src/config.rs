@@ -70,13 +70,14 @@ pub struct Config {
     /// on its own legs.  `11`: automatic: `1`, or where the game refuses it the
     /// first of `13`, `3`, `12`, `9` that shows a walk, or `0` when none does.
     /// `12`: as `9`, pushed onto its path instead of put back.  `13`: the
-    /// forced state, pushed onto its path instead of held on it.
+    /// forced state, pushed onto its path instead of held on it.  `14`: as
+    /// `12`, forced into its run or sprint for a moment as it sets off.
     pub gait: u8,
     /// The legs test: a double of the mod's own walks, runs and sprints in
     /// front of the player, with no lobby, while the ways of giving it legs
     /// are tried in turn, after a probe of which movement orders the game
-    /// takes.  `1`: the pushed ways (`gait` 13, 12), the forced state held,
-    /// and the automatic way.  `2`: those, then the guided ways of the first
+    /// takes.  `1`: the pushed ways (`gait` 14, 12, 13) and the automatic way.
+    /// `2`: those, then the forced state held, the guided ways of the first
     /// runs, the carried double and the walk orders.
     pub legs_test: u8,
 }
@@ -273,14 +274,15 @@ impl Config {
              # 1, or where the game refuses its walk order the first of 13, 3,\n\
              # 12 and 9 that shows a walk (0 if none does).  12: as 9, pushed\n\
              # onto its path instead of put back.  13: the forced state, pushed\n\
-             # onto its path instead of held on it.\n\
+             # onto its path instead of held on it.  14: as 12, forced into its\n\
+             # run or sprint for a moment as it sets off.\n\
              gait={}\n\
              # The legs test, for one player and no lobby: 1 first tries a few\n\
              # movement orders on two doubles of the mod's own (and one on a\n\
              # pedestrian), then makes them walk, run and sprint in front of\n\
-             # you while gaits 13, 12, 3 and 11 are tried in turn, and writes\n\
+             # you while gaits 14, 12, 13 and 11 are tried in turn, and writes\n\
              # what the engine makes of each to Multi\\legs-test.log.  2 adds\n\
-             # gaits 9, 0, 8 and 10 and the walk orders 1, 4, 5, 2 and 6 after\n\
+             # gaits 3, 9, 0, 8 and 10 and the walk orders 1, 4, 5, 2, 6 after\n\
              # them.  Read when the game starts.\n\
              legs_test={}\n\
 ",
@@ -438,7 +440,8 @@ mod tests {
         assert_eq!(Config::parse("gait=11\n").gait, 11);
         assert_eq!(Config::parse("gait=12\n").gait, 12);
         assert_eq!(Config::parse("gait=13\n").gait, 13);
-        assert_eq!(Config::parse("gait=14\n").gait, 11);
+        assert_eq!(Config::parse("gait=14\n").gait, 14);
+        assert_eq!(Config::parse("gait=15\n").gait, 11);
         assert_eq!(Config::parse("gait=99\n").gait, 11);
         // The legs test is off unless the file turns it on.
         assert_eq!(Config::default().legs_test, 0);

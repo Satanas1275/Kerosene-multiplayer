@@ -932,7 +932,7 @@ unsafe fn guided_frame(
     // spot holds still between two packets must not pull the guide back onto
     // the double, or the double arrives and stops mid-stride.
     let spot = match going {
-        Some(pace) if mode == 12 => {
+        Some(pace) if matches!(mode, 12 | 14) => {
             legs::guide_spot_at(goal, velocity, true, guide.leads[legs::pace_index(pace)])
         }
         _ => legs::guide_spot(goal, velocity, going.is_some()),
@@ -999,7 +999,7 @@ unsafe fn guided_frame(
             // the gait, the placement keeps the spot.
             carry_walking(hook, puppet.entity, goal, push);
             set_heading(hook, puppet.entity, goal_h);
-        } else if mode == 12 {
+        } else if matches!(mode, 12 | 14) {
             // On its own legs and never put on its spot while it walks (that
             // stops them): pushed towards it instead, and its guide's lead
             // grows while it keeps needing a push forwards.
@@ -1014,7 +1014,16 @@ unsafe fn guided_frame(
                 guide.still = None;
             } else if let Some(pace) = going {
                 guide.still = None;
-                if let Some(dv) = push_double(hook, puppet.entity, goal, true, None) {
+                // Setting off at a run (`14`): forced into the gait for a
+                // moment and pushed up to its peer's speed, legs or none.
+                let kick = mode == 14
+                    && pace != Pace::Walk
+                    && guide.pace == Some(pace)
+                    && now < guide.at + Duration::from_secs_f32(legs::KICK);
+                if kick {
+                    force_motion(hook, puppet.entity, motion_of(pace));
+                    puppet.pushed = push_double(hook, puppet.entity, goal, false, Some(velocity));
+                } else if let Some(dv) = push_double(hook, puppet.entity, goal, true, None) {
                     let i = legs::pace_index(pace);
                     guide.leads[i] = legs::lead_step(guide.leads[i], dv, velocity, dt);
                     puppet.pushed = Some(dv);
@@ -1081,7 +1090,7 @@ unsafe fn gait_note(
     };
     // A pushed double says its guide's lead at this pace and its push.
     let lead = match &puppet.guide {
-        Some(guide) if mode == 12 => format!(", lead {:.1} m", guide.leads[legs::pace_index(pace)]),
+        Some(guide) if matches!(mode, 12 | 14) => format!(", lead {:.1} m", guide.leads[legs::pace_index(pace)]),
         _ => String::new(),
     };
     let pushed = match puppet.pushed {
@@ -4332,7 +4341,7 @@ unsafe fn tick(
             // what the last one left on the ped goes first, its guide too.
             unsafe {
                 clear_tasks(hook, puppet.entity);
-                if matches!(puppet.mode, 2 | 3 | 13) {
+                if matches!(puppet.mode, 2 | 3 | 13 | 14) {
                     force_motion(hook, puppet.entity, id::MOTION_IDLE);
                 }
                 drop_guide(hook, puppet.entity, puppet.guide.take());

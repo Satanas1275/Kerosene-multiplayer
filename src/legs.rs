@@ -168,13 +168,15 @@ fn step(pace: Option<Pace>, speed: f32) -> Option<Pace> {
 /// state is the exception: a double forced into its gait and held on its path
 /// (`3`) walked, ran and sprinted on the recording of the first test, though
 /// the engine's flags said so only half the time.  So the tour shows the forced
-/// state pushed onto its spot instead of put there (`13`), the guide pushed the
-/// same way (`12`), the forced state held (`3`) to compare, and the automatic
-/// way.
-pub const TOUR: [u8; 4] = [13, 12, 3, AUTO];
+/// state pushed onto its spot instead of put there (`13`) and the guide pushed
+/// the same way (`12`).  The guided double has the more natural gait but is
+/// slow to set off at a run, and falls metres behind; so the tour starts with
+/// the guided double forced into its run as it sets off (`14`), then `12` and
+/// `13` to compare, and the automatic way.
+pub const TOUR: [u8; 4] = [14, 12, 13, AUTO];
 /// The same, followed by the guided ways of the first runs, the carried
 /// double, and the walk orders, for a game that takes them (`legs_test=2`).
-pub const LONG_TOUR: [u8; 13] = [13, 12, 3, AUTO, 9, 0, 8, 10, 1, 4, 5, 2, 6];
+pub const LONG_TOUR: [u8; 14] = [14, 12, 13, AUTO, 3, 9, 0, 8, 10, 1, 4, 5, 2, 6];
 /// How long the test stays on one way, in seconds: one lap of the line.
 pub const LAP: f32 = 24.0;
 /// The line the test double goes up and down, in metres, and how far in front
@@ -207,23 +209,29 @@ pub fn way_name(mode: u8) -> &'static str {
         10 => "follows a hidden guide as its group leader, on its own legs",
         12 => "follows a hidden guide on its own legs, pushed onto its path",
         13 => "forced leg motion, pushed onto its path",
+        14 => "follows a hidden guide, pushed onto its path, started into its runs",
         AUTO => "automatic: the walk order, or the first way that gives legs here",
         _ => "unknown",
     }
 }
 
 /// The highest `gait=` there is; a higher one in the settings means automatic.
-pub const LAST_GAIT: u8 = 13;
+pub const LAST_GAIT: u8 = 14;
+
+/// How long a guided double is forced into its run or sprint as it sets off
+/// (`gait=14`), in seconds: the follow order alone takes a second or two to
+/// bring it up to speed.
+pub const KICK: f32 = 0.8;
 
 /// Whether `gait=mode` walks the double after a hidden guide.
 pub fn guided(mode: u8) -> bool {
-    matches!(mode, 8..=10 | 12)
+    matches!(mode, 8..=10 | 12 | 14)
 }
 
 /// Whether `gait=mode` steers the double with pushes rather than putting it
 /// on its spot.
 pub fn pushed(mode: u8) -> bool {
-    matches!(mode, 12 | 13)
+    matches!(mode, 12..=14)
 }
 
 // ---- `gait=11`: whichever way gives legs here ----------------------------------
@@ -959,12 +967,12 @@ mod tests {
             assert_eq!(seen, expect);
             // The round starts again after the last way.
             let again = tour(ways.len() as f32 * LAP + 0.5, ways);
-            assert_eq!((again.way, again.of, again.mode), (0, ways.len(), 13));
+            assert_eq!((again.way, again.of, again.mode), (0, ways.len(), 14));
         }
         // The short tour starts with the pushed ways, the held forced state to
         // compare and the automatic way; the long one adds the guided ways of
         // the first runs, the carried double, and the walk orders.
-        assert_eq!(TOUR, [13, 12, 3, AUTO]);
+        assert_eq!(TOUR, [14, 12, 13, AUTO]);
         assert_eq!(LONG_TOUR[..TOUR.len()], TOUR);
         let mut all = LONG_TOUR.to_vec();
         all.sort_unstable();
