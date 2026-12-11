@@ -171,7 +171,10 @@ impl Ws {
 }
 
 fn is_timeout(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    // Windows' own name for "nothing yet" on a socket with a pending read
+    // (ERROR_IO_PENDING, 997) comes through as no kind at all: seen under larp,
+    // where it dropped the lobby and dialled it again.
+    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) || e.raw_os_error() == Some(997)
 }
 
 fn check_handshake(head: &str, key: &str) -> Result<(), String> {

@@ -191,6 +191,8 @@ mod id {
     pub const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
     pub const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
     pub const DELETE_ENTITY: u64 = 0x42E6_5B68_B32C_7387;
+    pub const DELETE_PED: u64 = 0x066C_9A3A_33F1_0EBF;
+    pub const DELETE_VEHICLE: u64 = 0x73B5_8F07_1DF5_6F62;
     pub const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E;
     pub const IS_ENTITY_A_VEHICLE: u64 = 0xA033_13B3_3C26_950B;
     pub const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB;
@@ -1184,6 +1186,15 @@ unsafe fn auto_frame(hook: &Hook, puppet: &mut Puppet, name: &str, mode: u8, goi
     if puppet.auto.settled() {
         return;
     }
+    // A double in the air or off its feet shows no walk whatever it was
+    // ordered, which says nothing about the way it is on.
+    let [a, b] = puppet.entity.cells();
+    let afoot = unsafe { cell(hook, id::IS_PED_ON_FOOT, &[a, b]) } & 0xFF != 0
+        && unsafe { cell(hook, id::IS_ENTITY_IN_AIR, &[a, b]) } & 0xFF == 0;
+    if !afoot {
+        puppet.auto.pause(now);
+        return;
+    }
     let ordered = if legs::guided(mode) {
         puppet.guide.as_ref().is_some_and(|guide| guide.group.is_some() || guide.pace.is_some())
     } else {
@@ -1572,6 +1583,83 @@ unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config, skip: &[Entity]) -> Vec
 /// The most entities one neighbourhood can carry: the packet has to stay
 /// small, and a client has to be able to draw them.
 const MAX_REMOTE: usize = 24;
+
+/// How often a client's own street is swept, and the most taken at once (a
+/// deletion is not free, and a whole street at once is a hitch).
+const SWEEP_EVERY: Duration = Duration::from_millis(500);
+const SWEEP_MOST: usize = 6;
+
+/// The engine's population types that are its own random street life: GTA V's
+/// permanent, parked, patrol, scenario and ambient kinds.  7 is a mission's
+/// own, which is also what anything a script made reads as: this mod's
+/// puppets, Kerosene's bodyguards and spawns, a story mission's cast.
+const RANDOM_POPULATION: std::ops::RangeInclusive<u32> = 1..=5;
+
+/// Takes the game's own pedestrians and traffic off a client's street, a few
+/// at a time: the per-frame density natives of [`quiet_city`] only hold on the
+/// frames the mod runs on, which under larp and VIctory is not all of them, so
+/// the client's city kept filling in beside the host's and it drew both.
+/// Only the engine's random population goes; `keep` (what this mod made), the
+/// player, the player's car and whoever is in it, other players, and anything
+/// a script or a mission owns are left alone.  Returns how many it took, and
+/// the census of what it found by population type.
+unsafe fn sweep_city(hook: &Hook, ped: Entity, radius: f32, keep: &[Entity]) -> (usize, [u16; 9]) {
+    let mut census = [0u16; 9];
+    if !ped.valid() {
+        return (0, census);
+    }
+    let here = unsafe { coords(hook, ped) };
+    let own = unsafe { vehicle_in(hook, ped) };
+    let mut found: Vec<Entity> = Vec::new();
+    for (native, third) in [
+        (id::GET_PED_NEARBY_PEDS, Some((-1i64) as u64)),
+        (id::GET_PED_NEARBY_VEHICLES, None),
+    ] {
+        match unsafe { scan_managed(hook, native, ped, third) } {
+            Some(list) => found.extend(list),
+            None if native == id::GET_PED_NEARBY_PEDS => unsafe { closest_peds(hook, here, radius, &mut found) },
+            None => unsafe { closest_vehicles(hook, here, radius, &mut found) },
+        }
+    }
+    let mut taken = 0;
+    let mut seen: Vec<Entity> = Vec::new();
+    for e in found {
+        if e == ped || Some(e) == own || keep.contains(&e) || seen.contains(&e) || !unsafe { exists(hook, e) } {
+            continue;
+        }
+        seen.push(e);
+        let cells = e.cells();
+        let a_ped = unsafe { cell(hook, id::IS_ENTITY_A_PED, &cells) } & 0xFF != 0;
+        let a_vehicle = unsafe { cell(hook, id::IS_ENTITY_A_VEHICLE, &cells) } & 0xFF != 0;
+        if !a_ped && !a_vehicle {
+            continue;
+        }
+        if a_ped && unsafe { cell(hook, id::IS_PED_A_PLAYER, &cells) } & 0xFF != 0 {
+            continue;
+        }
+        // Whoever rides with the player stays, in whatever car that is.
+        if a_ped && own.is_some() && unsafe { vehicle_in(hook, e) } == own {
+            continue;
+        }
+        if apart(here, unsafe { coords(hook, e) }) > radius {
+            continue;
+        }
+        let kind = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &cells) } as u32;
+        census[(kind as usize).min(8)] += 1;
+        if !RANDOM_POPULATION.contains(&kind) || taken >= SWEEP_MOST {
+            continue;
+        }
+        // As Kerosene deletes one (tested there): ours first, then gone.
+        let mut reference = e;
+        unsafe {
+            call(hook, id::SET_ENTITY_AS_MISSION_ENTITY, &[cells[0], cells[1], 1, 1]);
+            let native = if a_ped { id::DELETE_PED } else { id::DELETE_VEHICLE };
+            call(hook, native, &[&mut reference as *mut Entity as u64]);
+        }
+        taken += 1;
+    }
+    (taken, census)
+}
 
 /// Holds the game's own pedestrians and traffic at zero for this frame, so a
 /// client draws the host's street instead of a second copy of its own.  The
@@ -3576,6 +3664,10 @@ struct Neighbourhood {
     last_packet: Option<Instant>,
     /// When we last read our own neighbourhood.
     next_read: Instant,
+    /// A client: when its own street is next swept, and what was last said
+    /// of it in the log.
+    next_sweep: Instant,
+    swept: String,
 }
 
 impl Neighbourhood {
@@ -3587,6 +3679,8 @@ impl Neighbourhood {
             heard: None,
             last_packet: None,
             next_read: Instant::now(),
+            next_sweep: Instant::now(),
+            swept: String::new(),
         }
     }
 
@@ -3614,6 +3708,35 @@ impl Neighbourhood {
             ),
         );
         shared.set_local_remotes(Some(list));
+    }
+
+    /// A client's own street, swept of the game's random peds and traffic
+    /// while the host's is coming in (see [`sweep_city`]).
+    unsafe fn sweep(&mut self, hook: &Hook, cfg: &Config, ped: Entity, made: &[Entity], now: Instant) {
+        let hearing = self.heard.map(|at| now.duration_since(at) < HEARD_EVERY).unwrap_or(false);
+        if !cfg.entities || cfg.local_population || !hearing || now < self.next_sweep {
+            return;
+        }
+        self.next_sweep = now + SWEEP_EVERY;
+        // The host's street as drawn here is ours to keep too.
+        let mut keep: Vec<Entity> = made.to_vec();
+        for remote in self.puppets.values() {
+            keep.push(remote.entity);
+            keep.extend(remote.driver);
+        }
+        let (taken, census) = unsafe { sweep_city(hook, ped, cfg.ent_radius.clamp(20.0, 300.0), &keep) };
+        // One line when what is found changes kind, not one a sweep.
+        let kinds: Vec<String> =
+            census.iter().enumerate().filter(|(_, n)| **n > 0).map(|(kind, _)| kind.to_string()).collect();
+        let line = format!(
+            "entities: own street swept, population types seen: {}{}",
+            kinds.join(" "),
+            if taken > 0 { " (the random ones, 1 to 5, are being taken off)" } else { "" }
+        );
+        if !kinds.is_empty() && self.swept != line {
+            log_line(hook, &line);
+            self.swept = line;
+        }
     }
 
     /// The client's half: the host's peds and vehicles, spawned and moved.
@@ -4181,12 +4304,19 @@ unsafe fn tick(
     // The puppets this mod drew are ours, not the world's to read back.
     let made: Vec<Entity> = puppets
         .values()
-        .flat_map(|puppet| [puppet.entity, puppet.ride.unwrap_or_default()])
+        .flat_map(|puppet| {
+            [
+                puppet.entity,
+                puppet.ride.unwrap_or_default(),
+                puppet.guide.as_ref().map(|guide| guide.ped).unwrap_or_default(),
+            ]
+        })
         .collect();
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
+    unsafe { neighbourhood.sweep(hook, cfg, ped, &made, now) };
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
         log_line(hook, &note);
@@ -4549,7 +4679,21 @@ unsafe fn tick(
             }
         }
         if asked == legs::AUTO {
-            unsafe { auto_frame(hook, puppet, &peer.name, mode, going, cfg.legs_test != 0, now) };
+            // Judged only where the player can see it walk.
+            let near = unsafe { coords(hook, ped) }
+                .iter()
+                .zip(unsafe { coords(hook, puppet.entity) })
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                < legs::JUDGE_REACH * legs::JUDGE_REACH;
+            // A double far from the player is not animated at all.  (In a
+            // lobby a way that walks was given up for a peer who was only
+            // ever moving a long way off.)
+            if near {
+                unsafe { auto_frame(hook, puppet, &peer.name, mode, going, cfg.legs_test != 0, now) };
+            } else {
+                puppet.auto.pause(now);
+            }
         }
         unsafe { gait_note(hook, puppet, &peer.name, asked, mode, going, goal, cfg, now) };
     }

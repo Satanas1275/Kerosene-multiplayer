@@ -277,6 +277,11 @@ pub const LADDER: [u8; 7] = [1, 15, 13, 3, 12, 9, 0];
 /// How long a way is watched, in seconds of the peer moving with the way's
 /// order on the double, before it is given up.
 pub const JUDGE: f32 = 1.5;
+/// The same for a way that follows a guide, which sets off slower.
+pub const JUDGE_GUIDED: f32 = 5.0;
+/// How near the player a double must be for its way to be judged, in metres:
+/// further off the engine does not animate it.
+pub const JUDGE_REACH: f32 = 60.0;
 
 /// An automatic double: which rung of [`LADDER`] it is on, and how long that
 /// rung has been watched without a walk.
@@ -324,6 +329,12 @@ impl Auto {
     /// One frame: whether the way's order is on the double (or its group
     /// made), whether its peer moves, and whether the engine reports legs (a
     /// walk, a run or a sprint, or a desired move blend of 0.5 or more).
+    /// A frame that says nothing about the way (the double is out of sight, or
+    /// off its feet): the time it took is not counted against the way.
+    pub fn pause(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+
     pub fn judge(&mut self, ordered: bool, moving: bool, legs: bool, now: Instant) -> Turn {
         if self.settled {
             return Turn::Wait;
@@ -340,7 +351,9 @@ impl Auto {
             return Turn::Keep(self.mode());
         }
         self.watched += dt;
-        if self.watched < JUDGE {
+        // A guided double is a second or two setting off: it is given longer.
+        let patience = if guided(self.mode()) { JUDGE_GUIDED } else { JUDGE };
+        if self.watched < patience {
             return Turn::Wait;
         }
         let from = self.mode();
