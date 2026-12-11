@@ -735,6 +735,8 @@ struct Guide {
     still: Option<Instant>,
     /// `gait=14`: the pace the peer was last seen at, and since when.
     steady: Option<(Pace, Instant)>,
+    /// `gait=16`: the run or sprint the double was last started into.
+    started: Option<Pace>,
 }
 
 /// How often a double following its guide is checked to still be walking,
@@ -910,10 +912,11 @@ unsafe fn guided_frame(
                         at: now,
                         check: now,
                         moving: None,
-                        leads: if mode == 15 { legs::LEAD_START_ONE } else { legs::LEAD_START },
+                        leads: if matches!(mode, 15 | 16) { legs::LEAD_START_ONE } else { legs::LEAD_START },
                         last: None,
                         still: None,
                         steady: None,
+                        started: None,
                     });
                 }
                 Err(why) => say(&format!("no guide for {name}: {why}")),
@@ -936,7 +939,7 @@ unsafe fn guided_frame(
     // spot holds still between two packets must not pull the guide back onto
     // the double, or the double arrives and stops mid-stride.
     let spot = match going {
-        Some(pace) if matches!(mode, 12 | 14 | 15) => {
+        Some(pace) if matches!(mode, 12 | 14..=16) => {
             legs::guide_spot_at(goal, velocity, true, guide.leads[legs::pace_index(pace)])
         }
         _ => legs::guide_spot(goal, velocity, going.is_some()),
@@ -954,7 +957,10 @@ unsafe fn guided_frame(
     guide.moving = if going.is_some() { Some(guide.moving.unwrap_or(now)) } else { None };
     if mode != 10
         && guide.pace.is_some()
-        && guide.moving.is_some_and(|since| now >= since + GUIDE_SET_OFF)
+        && guide.moving.is_some_and(|since| {
+            // On one order the double is a second or two getting into a run.
+            now >= since + if matches!(mode, 15 | 16) { GUIDE_SET_OFF * 3 } else { GUIDE_SET_OFF }
+        })
         && now >= guide.at + GUIDE_CHECK
         && now >= guide.check
     {
@@ -990,7 +996,7 @@ unsafe fn guided_frame(
         && let Some(pace) = going
         // `15`: one order for good, at a sprint; how far ahead its guide goes
         // sets the double's gait, and no change of pace starts it again.
-        && (again || if mode == 15 { guide.pace.is_none() } else { guide.pace != Some(pace) })
+        && (again || if matches!(mode, 15 | 16) { guide.pace.is_none() } else { guide.pace != Some(pace) })
         && now >= guide.at + STRIDE_PAUSE
     {
         unsafe {
@@ -1002,7 +1008,7 @@ unsafe fn guided_frame(
                 puppet.entity,
                 guide.ped,
                 [0.0; 3],
-                if mode == 15 { Pace::Sprint.blend() } else { pace.blend() },
+                if matches!(mode, 15 | 16) { Pace::Sprint.blend() } else { pace.blend() },
             );
         }
         if note {
@@ -1030,7 +1036,7 @@ unsafe fn guided_frame(
             // the gait, the placement keeps the spot.
             carry_walking(hook, puppet.entity, goal, push);
             set_heading(hook, puppet.entity, goal_h);
-        } else if matches!(mode, 12 | 14 | 15) {
+        } else if matches!(mode, 12 | 14..=16) {
             // On its own legs and never put on its spot while it walks (that
             // stops them): pushed towards it instead, and its guide's lead
             // grows while it keeps needing a push forwards.
@@ -1039,7 +1045,15 @@ unsafe fn guided_frame(
             let here = coords(hook, puppet.entity);
             let off = apart(here, goal);
             puppet.pushed = None;
-            if settle || off > legs::PUSH_FAR {
+            let (far, stand_gap) = if matches!(mode, 14..=16) {
+                (legs::PUSH_FAR_LOOSE, legs::STAND_GAP_LOOSE)
+            } else {
+                (legs::PUSH_FAR, legs::STAND_GAP)
+            };
+            if going.is_none() || going == Some(Pace::Walk) {
+                guide.started = None;
+            }
+            if settle || off > far {
                 carry_walking(hook, puppet.entity, goal, push);
                 set_heading(hook, puppet.entity, goal_h);
                 guide.still = None;
@@ -1050,7 +1064,20 @@ unsafe fn guided_frame(
                 // share of its own speed: a harder push is a slide.
                 let own = f32::from_bits(cell(hook, id::GET_ENTITY_SPEED, &puppet.entity.cells()) as u32);
                 let pace_of_spot = (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt();
-                if matches!(mode, 14 | 15) {
+                if matches!(mode, 14..=16) {
+                    // `16`: put into its run or sprint once as it sets off,
+                    // where the order alone takes a second or two; its legs
+                    // carry it from there, and nothing pushes it.
+                    if mode == 16
+                        && pace != Pace::Walk
+                        && guide.started != Some(pace)
+                        && guide.pace.is_some()
+                    {
+                        if own < legs::GENTLE_FROM * pace_of_spot {
+                            force_motion(hook, puppet.entity, motion_of(pace));
+                        }
+                        guide.started = Some(pace);
+                    }
                     if let Some(most) = legs::gentle(own, pace_of_spot) {
                         puppet.pushed = push_double(hook, puppet.entity, goal, true, None, most);
                     }
@@ -1068,7 +1095,7 @@ unsafe fn guided_frame(
                 // double walks there and stops.  One that has stopped short
                 // of it is put on it (nothing moves to be stopped).
                 let speed = f32::from_bits(cell(hook, id::GET_ENTITY_SPEED, &puppet.entity.cells()) as u32);
-                if off > legs::STAND_GAP && speed < 0.2 {
+                if off > stand_gap && speed < 0.2 {
                     let since = *guide.still.get_or_insert(now);
                     if now.duration_since(since) >= STAND_SETTLE {
                         carry(hook, puppet.entity, goal, [0.0; 3]);
@@ -1125,7 +1152,7 @@ unsafe fn gait_note(
     };
     // A pushed double says its guide's lead at this pace and its push.
     let lead = match &puppet.guide {
-        Some(guide) if matches!(mode, 12 | 14 | 15) => format!(", lead {:.1} m", guide.leads[legs::pace_index(pace)]),
+        Some(guide) if matches!(mode, 12 | 14..=16) => format!(", lead {:.1} m", guide.leads[legs::pace_index(pace)]),
         _ => String::new(),
     };
     let pushed = match puppet.pushed {
@@ -4376,7 +4403,7 @@ unsafe fn tick(
             // what the last one left on the ped goes first, its guide too.
             unsafe {
                 clear_tasks(hook, puppet.entity);
-                if matches!(puppet.mode, 2 | 3 | 13) {
+                if matches!(puppet.mode, 2 | 3 | 13 | 16) {
                     force_motion(hook, puppet.entity, id::MOTION_IDLE);
                 }
                 drop_guide(hook, puppet.entity, puppet.guide.take());

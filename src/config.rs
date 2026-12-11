@@ -68,16 +68,17 @@ pub struct Config {
     /// double, which is held on its path.  `9`: the same on its own legs, put
     /// back when it strays.  `10`: the double in the hidden guide's ped group,
     /// on its own legs.  `11`: automatic: `1`, or where the game refuses it the
-    /// first of `14`, `13`, `3`, `12`, `9` that shows a walk, or `0` when none does.
+    /// first of `15`, `13`, `3`, `12`, `9` that shows a walk, or `0` when none does.
     /// `12`: as `9`, pushed onto its path instead of put back.  `13`: the
     /// forced state, pushed onto its path instead of held on it.  `14`: as
     /// `12`, nudged only once its legs are up to its peer's speed.  `15`: as
     /// `14`, on one order at a sprint: its guide's distance sets its gait.
+    /// `16`: as `15`, put into its run or sprint once as it sets off.
     pub gait: u8,
     /// The legs test: a double of the mod's own walks, runs and sprints in
     /// front of the player, with no lobby, while the ways of giving it legs
     /// are tried in turn, after a probe of which movement orders the game
-    /// takes.  `1`: the guided ways (`gait` 15, 14, 12) and the automatic way.
+    /// takes.  `1`: the guided ways (`gait` 16, 15, 14) and the automatic way.
     /// `2`: those, then the forced state held, the guided ways of the first
     /// runs, the carried double and the walk orders.
     pub legs_test: u8,
@@ -272,19 +273,20 @@ impl Config {
              # Kerosene's bodyguards follow you on, and is held on its path.\n\
              # 9: the same on its own legs, put back when it strays.  10: it is\n\
              # in the hidden guide's ped group, on its own legs.  11: automatic:\n\
-             # 1, or where the game refuses its walk order the first of 14, 13, 3,\n\
+             # 1, or where the game refuses its walk order the first of 15, 13, 3,\n\
              # 12 and 9 that shows a walk (0 if none does).  12: as 9, pushed\n\
              # onto its path instead of put back.  13: the forced state, pushed\n\
              # onto its path instead of held on it.  14: as 12, nudged only\n\
              # once its legs are up to its peer's speed.  15: as 14, on one\n\
-             # order at a sprint: its guide's distance sets its gait.\n\
+             # order at a sprint: its guide's distance sets its gait.  16: as\n\
+             # 15, put into its run or sprint once as it sets off.\n\
              gait={}\n\
              # The legs test, for one player and no lobby: 1 first tries a few\n\
              # movement orders on two doubles of the mod's own (and one on a\n\
              # pedestrian), then makes them walk, run and sprint in front of\n\
-             # you while gaits 15, 14, 12 and 11 are tried in turn, and writes\n\
+             # you while gaits 16, 15, 14 and 11 are tried in turn, and writes\n\
              # what the engine makes of each to Multi\\legs-test.log.  2 adds\n\
-             # gaits 13, 3, 9, 0, 8, 10 and the walk orders 1, 4, 5, 2, 6 after\n\
+             # gaits 12, 13, 3, 9, 0, 8, 10 and walk orders 1, 4, 5, 2, 6 after\n\
              # them.  Read when the game starts.\n\
              legs_test={}\n\
 ",
@@ -444,7 +446,8 @@ mod tests {
         assert_eq!(Config::parse("gait=13\n").gait, 13);
         assert_eq!(Config::parse("gait=14\n").gait, 14);
         assert_eq!(Config::parse("gait=15\n").gait, 15);
-        assert_eq!(Config::parse("gait=16\n").gait, 11);
+        assert_eq!(Config::parse("gait=16\n").gait, 16);
+        assert_eq!(Config::parse("gait=17\n").gait, 11);
         assert_eq!(Config::parse("gait=99\n").gait, 11);
         // The legs test is off unless the file turns it on.
         assert_eq!(Config::default().legs_test, 0);
