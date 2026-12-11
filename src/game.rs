@@ -1588,6 +1588,37 @@ const MAX_REMOTE: usize = 24;
 /// deletion is not free, and a whole street at once is a hitch).
 const SWEEP_EVERY: Duration = Duration::from_millis(500);
 const SWEEP_MOST: usize = 6;
+/// How often the log says what the sweeps found.
+const SWEEP_NOTE: Duration = Duration::from_secs(10);
+/// How many cars the player has driven are remembered as the player's own.
+const MINE_MOST: usize = 8;
+/// The host's street as drawn here reaches this far past the outermost thing
+/// the host sent, and is never less than [`STREET_LEAST`] in radius, in metres.
+const STREET_MARGIN: f32 = 15.0;
+const STREET_LEAST: f32 = 40.0;
+
+/// Where the host's street is drawn on a client: the circle (centre and
+/// radius, on the ground plane) around what the host last sent.  Only there
+/// is the client's own street taken away: anywhere else nothing of the host's
+/// would stand in its place, and the client would be left an empty city.
+fn host_street(spots: &[[f32; 3]]) -> Option<([f32; 2], f32)> {
+    if spots.is_empty() || spots.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let n = spots.len() as f32;
+    let centre = [spots.iter().map(|p| p[0]).sum::<f32>() / n, spots.iter().map(|p| p[1]).sum::<f32>() / n];
+    let reach = spots
+        .iter()
+        .map(|p| ((p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2)).sqrt())
+        .fold(0.0f32, f32::max);
+    Some((centre, (reach + STREET_MARGIN).max(STREET_LEAST)))
+}
+
+/// Whether `p` is on that street.
+fn on_street(street: ([f32; 2], f32), p: [f32; 3]) -> bool {
+    let (centre, radius) = street;
+    ((p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2)).sqrt() <= radius
+}
 
 /// The engine's population types that are its own random street life: GTA V's
 /// permanent, parked, patrol, scenario and ambient kinds.  7 is a mission's
@@ -1599,11 +1630,19 @@ const RANDOM_POPULATION: std::ops::RangeInclusive<u32> = 1..=5;
 /// at a time: the per-frame density natives of [`quiet_city`] only hold on the
 /// frames the mod runs on, which under larp and VIctory is not all of them, so
 /// the client's city kept filling in beside the host's and it drew both.
-/// Only the engine's random population goes; `keep` (what this mod made), the
-/// player, the player's car and whoever is in it, other players, and anything
-/// a script or a mission owns are left alone.  Returns how many it took, and
-/// the census of what it found by population type.
-unsafe fn sweep_city(hook: &Hook, ped: Entity, radius: f32, keep: &[Entity]) -> (usize, [u16; 9]) {
+/// Only the engine's random population goes, and only on `street`, where the
+/// host's is drawn in its place (see [`host_street`]); `keep` (what this mod
+/// made, and the cars the player has driven), the player, the car the player
+/// is in, whoever rides in a car that stays, other players, and anything a
+/// script or a mission owns are left alone.  Returns how many it took, and
+/// the census by population type of what is around the player.
+unsafe fn sweep_city(
+    hook: &Hook,
+    ped: Entity,
+    radius: f32,
+    keep: &[Entity],
+    street: ([f32; 2], f32),
+) -> (usize, [u16; 9]) {
     let mut census = [0u16; 9];
     if !ped.valid() {
         return (0, census);
@@ -1637,24 +1676,33 @@ unsafe fn sweep_city(hook: &Hook, ped: Entity, radius: f32, keep: &[Entity]) -> 
         if a_ped && unsafe { cell(hook, id::IS_PED_A_PLAYER, &cells) } & 0xFF != 0 {
             continue;
         }
-        // Whoever rides with the player stays, in whatever car that is.
-        if a_ped && own.is_some() && unsafe { vehicle_in(hook, e) } == own {
+        // Whoever rides with the player stays, and so does whoever rides in
+        // a car that is kept.
+        if a_ped
+            && let Some(car) = unsafe { vehicle_in(hook, e) }
+            && (Some(car) == own || keep.contains(&car))
+        {
             continue;
         }
-        if apart(here, unsafe { coords(hook, e) }) > radius {
+        let at = unsafe { coords(hook, e) };
+        if apart(here, at) > radius {
             continue;
         }
         let kind = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &cells) } as u32;
         census[(kind as usize).min(8)] += 1;
-        if !RANDOM_POPULATION.contains(&kind) || taken >= SWEEP_MOST {
+        if !RANDOM_POPULATION.contains(&kind) || !on_street(street, at) || taken >= SWEEP_MOST {
             continue;
         }
-        // As Kerosene deletes one (tested there): ours first, then gone.
+        // As Kerosene deletes one (tested there): ours first, then gone by
+        // its own native, and by the generic one if that left it standing.
         let mut reference = e;
         unsafe {
             call(hook, id::SET_ENTITY_AS_MISSION_ENTITY, &[cells[0], cells[1], 1, 1]);
             let native = if a_ped { id::DELETE_PED } else { id::DELETE_VEHICLE };
             call(hook, native, &[&mut reference as *mut Entity as u64]);
+            if exists(hook, e) {
+                delete(hook, e);
+            }
         }
         taken += 1;
     }
@@ -3664,10 +3712,17 @@ struct Neighbourhood {
     last_packet: Option<Instant>,
     /// When we last read our own neighbourhood.
     next_read: Instant,
-    /// A client: when its own street is next swept, and what was last said
-    /// of it in the log.
+    /// A client: when its own street is next swept; what the sweeps took and
+    /// which population types they saw since the log last said so, when that
+    /// was, and what it said.
     next_sweep: Instant,
+    taken: usize,
+    kinds: u16,
+    noted: Instant,
     swept: String,
+    /// The cars the local player has driven, newest last: the player's own,
+    /// which no sweep takes.
+    mine: Vec<Entity>,
 }
 
 impl Neighbourhood {
@@ -3680,7 +3735,11 @@ impl Neighbourhood {
             last_packet: None,
             next_read: Instant::now(),
             next_sweep: Instant::now(),
+            taken: 0,
+            kinds: 0,
+            noted: Instant::now(),
             swept: String::new(),
+            mine: Vec::new(),
         }
     }
 
@@ -3713,29 +3772,60 @@ impl Neighbourhood {
     /// A client's own street, swept of the game's random peds and traffic
     /// while the host's is coming in (see [`sweep_city`]).
     unsafe fn sweep(&mut self, hook: &Hook, cfg: &Config, ped: Entity, made: &[Entity], now: Instant) {
+        // A car the player has driven is the player's, in it or out of it,
+        // in a lobby or before one: a stolen car is still the street's by its
+        // population type, and would go the moment the player stepped out.
+        if ped.valid()
+            && let Some(car) = unsafe { vehicle_in(hook, ped) }
+            && !self.mine.contains(&car)
+        {
+            self.mine.push(car);
+            if self.mine.len() > MINE_MOST {
+                self.mine.remove(0);
+            }
+        }
         let hearing = self.heard.map(|at| now.duration_since(at) < HEARD_EVERY).unwrap_or(false);
         if !cfg.entities || cfg.local_population || !hearing || now < self.next_sweep {
             return;
         }
         self.next_sweep = now + SWEEP_EVERY;
+        self.mine.retain(|car| unsafe { exists(hook, *car) });
+        // Only where the host's street is drawn in its place.
+        let spots: Vec<[f32; 3]> = self.puppets.values().map(|remote| remote.seen.p).collect();
+        let Some(street) = host_street(&spots) else {
+            return;
+        };
         // The host's street as drawn here is ours to keep too.
         let mut keep: Vec<Entity> = made.to_vec();
+        keep.extend(self.mine.iter().copied());
         for remote in self.puppets.values() {
             keep.push(remote.entity);
             keep.extend(remote.driver);
         }
-        let (taken, census) = unsafe { sweep_city(hook, ped, cfg.ent_radius.clamp(20.0, 300.0), &keep) };
-        // One line when what is found changes kind, not one a sweep.
-        let kinds: Vec<String> =
-            census.iter().enumerate().filter(|(_, n)| **n > 0).map(|(kind, _)| kind.to_string()).collect();
-        let line = format!(
-            "entities: own street swept, population types seen: {}{}",
-            kinds.join(" "),
-            if taken > 0 { " (the random ones, 1 to 5, are being taken off)" } else { "" }
-        );
-        if !kinds.is_empty() && self.swept != line {
-            log_line(hook, &line);
-            self.swept = line;
+        let (taken, census) =
+            unsafe { sweep_city(hook, ped, cfg.ent_radius.clamp(20.0, 300.0), &keep, street) };
+        self.taken += taken;
+        for (kind, n) in census.iter().enumerate() {
+            if *n > 0 {
+                self.kinds |= 1 << kind;
+            }
+        }
+        // One line every ten seconds, and only when it says something new.
+        if now.saturating_duration_since(self.noted) >= SWEEP_NOTE {
+            let kinds: Vec<String> = (0..9).filter(|kind| self.kinds & (1 << kind) != 0).map(|kind| kind.to_string()).collect();
+            let line = format!(
+                "entities: own street, where the host's is drawn: {} of the game's own taken off in {} s; population types around the player: {}",
+                self.taken,
+                SWEEP_NOTE.as_secs(),
+                if kinds.is_empty() { "none".to_string() } else { kinds.join(" ") }
+            );
+            if self.swept != line {
+                log_line(hook, &line);
+                self.swept = line;
+            }
+            self.taken = 0;
+            self.kinds = 0;
+            self.noted = now;
         }
     }
 
@@ -4203,6 +4293,45 @@ unsafe extern "system" fn on_key(key: u32, _repeats: u16, _scan: u8, _extended: 
     }
 }
 
+/// How often a lobby's log says what the mod's own pass costs.
+const LOAD_EVERY: Duration = Duration::from_secs(10);
+
+/// What the mod's own pass costs the game: how many passes a second, how long
+/// one takes and the longest of them.  A stutter that is the mod's shows here;
+/// one that is the game's own (or the emulator's) does not.
+struct Load {
+    since: Instant,
+    passes: u32,
+    total: Duration,
+    worst: Duration,
+}
+
+impl Load {
+    fn new(now: Instant) -> Load {
+        Load { since: now, passes: 0, total: Duration::ZERO, worst: Duration::ZERO }
+    }
+
+    /// Counts one pass that took `spent`; every [`LOAD_EVERY`] it returns the
+    /// line for the log and starts over.
+    fn add(&mut self, spent: Duration, now: Instant) -> Option<String> {
+        self.passes += 1;
+        self.total += spent;
+        self.worst = self.worst.max(spent);
+        let over = now.saturating_duration_since(self.since);
+        if over < LOAD_EVERY {
+            return None;
+        }
+        let line = format!(
+            "load: {:.0} passes a second, {:.2} ms each, the longest {:.1} ms",
+            self.passes as f32 / over.as_secs_f32(),
+            self.total.as_secs_f32() * 1000.0 / self.passes as f32,
+            self.worst.as_secs_f32() * 1000.0
+        );
+        *self = Load::new(now);
+        Some(line)
+    }
+}
+
 /// The script fiber: never returns, gives the frame back every pass.
 unsafe extern "system" fn script_main() {
     let Some(hook) = HOOK.get() else { return };
@@ -4224,6 +4353,7 @@ unsafe extern "system" fn script_main() {
     let mut neighbourhood = Neighbourhood::new();
     let mut combat = Gunplay::new();
     let mut legs_test = LegsTest::new(Instant::now());
+    let mut load = Load::new(Instant::now());
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
@@ -4245,6 +4375,12 @@ unsafe extern "system" fn script_main() {
                 now,
             )
         };
+        // Said only in a lobby: alone there is nothing of ours to weigh.
+        if let Some(line) = load.add(now.elapsed(), Instant::now())
+            && shared.status().connected
+        {
+            log_line(hook, &line);
+        }
         unsafe { (hook.script_wait)(0) };
     }
 }
@@ -5111,6 +5247,46 @@ fn module_dir(module: Module) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hosts_street_is_the_circle_around_what_it_sent() {
+        // Nothing sent: no street, and nothing of the client's is taken.
+        assert_eq!(host_street(&[]), None);
+        assert_eq!(host_street(&[[f32::NAN, 0.0, 0.0]]), None);
+        // One thing: a circle of the least radius around it.
+        let (centre, radius) = host_street(&[[100.0, 200.0, 5.0]]).unwrap();
+        assert_eq!((centre, radius), ([100.0, 200.0], STREET_LEAST));
+        // A street's worth: centred on them, reaching past the outermost.
+        let spots = [[0.0, 0.0, 0.0], [100.0, 0.0, 3.0], [50.0, 60.0, 9.0], [50.0, -60.0, 1.0]];
+        let street = host_street(&spots).unwrap();
+        assert_eq!(street.0, [50.0, 0.0]);
+        assert!((street.1 - (60.0 + STREET_MARGIN)).abs() < 1e-3, "{street:?}");
+        for spot in spots {
+            assert!(on_street(street, spot));
+        }
+        // Height is no part of it; a block away is off it, and so is a
+        // client's own street on the far side of the map.
+        assert!(on_street(street, [50.0, 0.0, 400.0]));
+        assert!(!on_street(street, [50.0, 80.0, 0.0]));
+        assert!(!on_street(street, [2000.0, -3000.0, 0.0]));
+    }
+
+    #[test]
+    fn the_load_is_said_every_ten_seconds_and_starts_over() {
+        let start = Instant::now();
+        let mut load = Load::new(start);
+        let mut said = Vec::new();
+        // Thirty passes a second for twenty seconds: 2 ms each, one of 40 ms.
+        for i in 1..=600u32 {
+            let spent = Duration::from_millis(if i == 100 { 40 } else { 2 });
+            if let Some(line) = load.add(spent, start + Duration::from_millis(u64::from(i) * 1000 / 30)) {
+                said.push(line);
+            }
+        }
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[0], "load: 30 passes a second, 2.13 ms each, the longest 40.0 ms");
+        assert_eq!(said[1], "load: 30 passes a second, 2.00 ms each, the longest 2.0 ms");
+    }
 
     #[test]
     fn a_vector_packs_into_two_cells_and_back() {
