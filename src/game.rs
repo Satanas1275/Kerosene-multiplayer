@@ -1174,6 +1174,90 @@ unsafe fn gait_note(
     );
 }
 
+/// How often a peer is looked at for being off the ground, and how often the
+/// local player's ground is read while that reading is being checked.
+const ALOFT_EVERY: Duration = Duration::from_millis(100);
+const GAUGE_EVERY: Duration = Duration::from_millis(500);
+/// How many times in how long the log is told that one peer left the ground
+/// or landed: a flight is two lines, a peer hopping from roof to roof for
+/// minutes is not a line for every hop.
+const ALOFT_LINES: u8 = 6;
+const ALOFT_WINDOW: Duration = Duration::from_secs(10);
+
+/// The watch on whether a double's peer, last heard at `at`, is on the ground
+/// (see `legs::Aloft`): whether it is off it, and whether it landed on this
+/// frame.  A peer that leaves the ground takes its double off its legs: the
+/// order the double was on goes, and what its way kept of that order, so the
+/// way starts afresh when the peer lands.
+#[allow(clippy::too_many_arguments)]
+unsafe fn aloft_frame(
+    hook: &Hook,
+    puppet: &mut Puppet,
+    name: &str,
+    at: [f32; 3],
+    mode: u8,
+    going: Option<Pace>,
+    checked: bool,
+    now: Instant,
+) -> (bool, bool) {
+    if now < puppet.aloft_at {
+        return (puppet.aloft.up(), false);
+    }
+    puppet.aloft_at = now + ALOFT_EVERY;
+    let gap = unsafe { over_ground(hook, at, checked) };
+    // A peer whose packets no longer move it stands, however fast it went.
+    let speed = if going.is_some() { puppet.pacer.speed() } else { 0.0 };
+    let Some(up) = puppet.aloft.look(gap, speed, at[2], now) else {
+        return (puppet.aloft.up(), false);
+    };
+    if up {
+        unsafe {
+            clear_tasks(hook, puppet.entity);
+            if matches!(mode, 2 | 3 | 13 | 16) {
+                force_motion(hook, puppet.entity, id::MOTION_IDLE);
+            }
+        }
+        puppet.stride = None;
+        puppet.pushed = None;
+        if let Some(guide) = puppet.guide.as_mut() {
+            guide.pace = None;
+            guide.moving = None;
+            guide.steady = None;
+            guide.started = None;
+            guide.still = None;
+            guide.last = None;
+        }
+    }
+    if now >= puppet.aloft_said + ALOFT_WINDOW {
+        puppet.aloft_said = now;
+        puppet.aloft_lines = 0;
+    }
+    if puppet.aloft_lines < ALOFT_LINES {
+        let reading = match gap {
+            Some(gap) if gap.is_finite() => format!("{gap:.1} m over the ground"),
+            Some(_) => "no floor under it".to_string(),
+            None => "no ground known under it".to_string(),
+        };
+        let unsaid = match puppet.aloft_unsaid {
+            0 => String::new(),
+            n => format!(" ({n} changes were not said)"),
+        };
+        log_line(
+            hook,
+            &if up {
+                format!("{name} is off the ground ({reading}, {speed:.1} m/s): its double is placed where it is{unsaid}")
+            } else {
+                format!("{name} is back on the ground ({reading}, {speed:.1} m/s): its double is on its legs again{unsaid}")
+            },
+        );
+        puppet.aloft_lines += 1;
+        puppet.aloft_unsaid = 0;
+    } else {
+        puppet.aloft_unsaid += 1;
+    }
+    (up, !up)
+}
+
 /// The rung of the automatic way's ladder the last double had to go down
 /// to: where a new double starts, since a way this game refused once it
 /// refuses again.
@@ -3049,11 +3133,26 @@ fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// The ground under `at`, from just above it: the first surface below (a
 /// floor, a deck, the street), not a roof or a tree over it.
 unsafe fn ground_z(hook: &Hook, at: [f32; 3]) -> Option<f32> {
+    unsafe { ground_from(hook, at, at[2] + HEAD_ROOM) }
+}
+
+/// How far over a ped's position the ground under it is asked for from: over
+/// its head, under the ceiling of a room.
+const HEAD_ROOM: f32 = 1.5;
+/// The height Kerosene asks for the ground from (`game.cpp`, `groundZ`, the
+/// call it checked in game): over everything, so the answer is the topmost
+/// surface of the place.
+const SKY: f32 = 1000.0;
+
+/// The first surface under the point `from` metres up over `at`.  The cell is
+/// handed over holding no number, so one the game says it filled and did not
+/// is no ground either.
+unsafe fn ground_from(hook: &Hook, at: [f32; 3], from: f32) -> Option<f32> {
     #[repr(C, align(16))]
     struct Cells([f32; 4]);
-    let mut found = Cells([0.0; 4]);
+    let mut found = Cells([f32::NAN, 0.0, 0.0, 0.0]);
     let mut normal = Cells([0.0; 4]);
-    let [xy, z] = pack([at[0], at[1], at[2] + 1.5]);
+    let [xy, z] = pack([at[0], at[1], from]);
     let ok = unsafe {
         cell(
             hook,
@@ -3063,6 +3162,41 @@ unsafe fn ground_z(hook: &Hook, at: [f32; 3]) -> Option<f32> {
     } & 0xFF
         != 0;
     (ok && found.0[0].is_finite()).then_some(found.0[0])
+}
+
+/// How far over the ground a peer at `at` is, as far as this game knows: `None`
+/// where it has no ground (too far from the player for the street to be
+/// there).  Asked from the sky first, as Kerosene asks: with nothing over the
+/// peer that is the ground under it.  Under a roof, a bridge or the ground
+/// itself the floor is asked for from over the peer's head instead, a reading
+/// used only once `checked` (see `legs::Gauge`); with something over a peer
+/// and nothing under it there is no floor to walk on, which is as good as
+/// the air.
+unsafe fn over_ground(hook: &Hook, at: [f32; 3], checked: bool) -> Option<f32> {
+    let top = unsafe { ground_from(hook, at, SKY) }?;
+    if top <= at[2] + HEAD_ROOM {
+        return Some(at[2] - top);
+    }
+    if !checked {
+        return None;
+    }
+    Some(match unsafe { ground_z(hook, at) } {
+        Some(floor) => at[2] - floor,
+        None => f32::INFINITY,
+    })
+}
+
+/// Whether `ped` stands or walks on the ground: on foot, and not in the air,
+/// falling, jumping, climbing or lying in a ragdoll.
+unsafe fn standing(hook: &Hook, ped: Entity) -> bool {
+    let [a, b] = ped.cells();
+    let yes = |native: u64| (unsafe { cell(hook, native, &[a, b]) }) & 0xFF != 0;
+    yes(id::IS_PED_ON_FOOT)
+        && !(yes(id::IS_ENTITY_IN_AIR)
+            || yes(id::IS_PED_FALLING)
+            || yes(id::IS_PED_JUMPING)
+            || yes(id::IS_PED_RAGDOLL)
+            || yes(id::IS_PED_CLIMBING))
 }
 
 /// Why `lines` are no place for the copies, if they are not: ground that is not
@@ -3624,6 +3758,14 @@ struct Puppet {
     auto: legs::Auto,
     /// The extra velocity this frame's push gave it (`gait=12`, `13`).
     pushed: Option<[f32; 2]>,
+    /// Whether its peer is off the ground (see `legs::Aloft`) and when that
+    /// is next looked at; since when the log's lines about it are counted,
+    /// how many it has had since, and how many changes it was not told of.
+    aloft: legs::Aloft,
+    aloft_at: Instant,
+    aloft_said: Instant,
+    aloft_lines: u8,
+    aloft_unsaid: u32,
 }
 
 /// A puppet drawn for one of the host's own peds or vehicles: what it looked
@@ -3723,6 +3865,10 @@ struct Neighbourhood {
     /// The cars the local player has driven, newest last: the player's own,
     /// which no sweep takes.
     mine: Vec<Entity>,
+    /// The check of the game's reading of the ground just under a ped (see
+    /// `legs::Gauge`), and when the local player's ground is next read for it.
+    gauge: legs::Gauge,
+    gauge_at: Instant,
 }
 
 impl Neighbourhood {
@@ -3740,6 +3886,8 @@ impl Neighbourhood {
             noted: Instant::now(),
             swept: String::new(),
             mine: Vec::new(),
+            gauge: legs::Gauge::new(),
+            gauge_at: Instant::now(),
         }
     }
 
@@ -4458,6 +4606,27 @@ unsafe fn tick(
         log_line(hook, &note);
     }
     let ready = models.ready();
+    // The reading of the ground just under a ped is tried on the local player,
+    // who stands on it, before it says anything of another (`legs::Gauge`).
+    if cfg.in_air
+        && !puppets.is_empty()
+        && !neighbourhood.gauge.trusted()
+        && now >= neighbourhood.gauge_at
+        && let Some((p, _)) = on_foot
+    {
+        neighbourhood.gauge_at = now + GAUGE_EVERY;
+        if unsafe { standing(hook, ped) }
+            && let Some(line) = neighbourhood.gauge.sample(p[2], unsafe { ground_z(hook, p) })
+        {
+            // And what the same place reads asked from the sky, the way a
+            // player in the open is looked at: for whoever reads the log.
+            let sky = match unsafe { ground_from(hook, p, SKY) } {
+                Some(top) => format!("the topmost surface is {:.2} m under you", p[2] - top),
+                None => "nothing is found".to_string(),
+            };
+            log_line(hook, &format!("{line}; asked from the sky, {sky}"));
+        }
+    }
 
     let mut peers = shared.peers();
     // How the doubles are given legs: what the settings say, or, in the legs
@@ -4500,6 +4669,11 @@ unsafe fn tick(
             guide_retry: now,
             auto: legs::Auto::new(AUTO_RUNG.load(Ordering::Relaxed)),
             pushed: None,
+            aloft: legs::Aloft::new(),
+            aloft_at: now,
+            aloft_said: now,
+            aloft_lines: 0,
+            aloft_unsaid: 0,
         });
         if !puppet.entity.valid() {
             // A guide outlives no double: a new one gets a new guide.
@@ -4683,7 +4857,27 @@ unsafe fn tick(
         // A spot that has stopped moving is a peer standing (or a late
         // packet): no push along a way nobody is going any more.
         let push = if moved { velocity } else { [0.0; 3] };
-        if legs::guided(mode) {
+        // A peer off the ground (flying in Kerosene's noclip, on a ladder,
+        // swimming, or where this game has no floor) cannot be walked after:
+        // its double is placed where its packets say on every frame, moved or
+        // not, as a double with no legs is (and so that one hanging in the air
+        // does not drop), and is back on its legs when the peer lands.  A
+        // peer that falls is left alone: its double falls after it.
+        let flying = cfg.in_air && {
+            let (up, landed) = unsafe {
+                aloft_frame(hook, puppet, &peer.name, peer.p, mode, going, neighbourhood.gauge.trusted(), now)
+            };
+            settle |= landed;
+            up
+        };
+        if flying {
+            unsafe {
+                carry(hook, puppet.entity, goal, push);
+                set_heading(hook, puppet.entity, goal_h);
+            }
+            puppet.p = goal;
+            puppet.h = goal_h;
+        } else if legs::guided(mode) {
             unsafe {
                 guided_frame(
                     hook,
@@ -4825,7 +5019,8 @@ unsafe fn tick(
             // A double far from the player is not animated at all.  (In a
             // lobby a way that walks was given up for a peer who was only
             // ever moving a long way off.)
-            if near {
+            // Nor is one that is placed for a peer off the ground.
+            if near && !flying {
                 unsafe { auto_frame(hook, puppet, &peer.name, mode, going, cfg.legs_test != 0, now) };
             } else {
                 puppet.auto.pause(now);

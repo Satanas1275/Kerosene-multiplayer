@@ -258,6 +258,199 @@ pub fn pushed(mode: u8) -> bool {
     matches!(mode, 12..=16)
 }
 
+// ---- A peer off the ground -----------------------------------------------------
+//
+// A double on its own legs walks on the ground, so it cannot go after a peer
+// who is not on it: one flying (Kerosene's noclip), on a ladder, swimming, or
+// somewhere this game has no floor for.  Such a peer's double is placed where
+// its packets say, frame by frame, as a double with no legs is, and walks
+// again once the peer is back on the ground.  No packet says a peer is in the
+// air.  It is read off where the packets put it: high over the ground this
+// game finds under it, or going faster than legs go.  A peer that is coming
+// down fast is falling, not flying, and its double is left to fall after it
+// on its own, as it always has.
+
+/// How far over the ground under it a peer must be to be taken as off it, and
+/// under which it is taken as back on it, in metres.  A ped's position is
+/// about a metre over the ground it stands on and a jump lifts it one more;
+/// the two are apart, so a peer at the edge of one is not taken off the
+/// ground and put back with every look.
+pub const ALOFT_OVER: f32 = 3.0;
+pub const ALOFT_UNDER: f32 = 2.0;
+/// The speed over which a peer is not on its legs whatever is under it, and
+/// the one under which it may be again, in metres per second: a sprint is 7
+/// to 7.5, and Kerosene's noclip flies at 10.
+pub const ALOFT_FAST: f32 = 9.0;
+pub const ALOFT_SLOW: f32 = 8.2;
+/// How fast a peer comes down when it is falling, in metres per second: half
+/// a second into a fall it is past this.
+pub const ALOFT_FALLING: f32 = 3.0;
+/// How long a peer must have looked off the ground, and back on it, before
+/// its double is treated so, in seconds.  The first is longer than a jump off
+/// a ledge takes to turn into a fall (the way up, and a third of a second of
+/// the way down).
+pub const ALOFT_AFTER: f32 = 1.0;
+pub const ALOFT_LANDED: f32 = 0.3;
+
+/// Whether a peer is off the ground: `gap` metres over the ground under it
+/// (`None` when this game knows no ground there), going `speed` m/s and coming
+/// down at `sink` m/s, and taken as off the ground (`up`) until now.  `None`:
+/// nothing says either way.
+pub fn off_ground(gap: Option<f32>, speed: f32, sink: f32, up: bool) -> Option<bool> {
+    let gap = gap.filter(|gap| !gap.is_nan());
+    if up {
+        // Off it until it is seen near the ground at a speed legs go at.
+        if speed > ALOFT_SLOW {
+            return Some(true);
+        }
+        return gap.map(|gap| gap > ALOFT_UNDER);
+    }
+    // Coming down fast, it is falling: its double falls after it by itself.
+    if sink > ALOFT_FALLING {
+        return Some(false);
+    }
+    if speed > ALOFT_FAST {
+        return Some(true);
+    }
+    gap.map(|gap| gap > ALOFT_OVER)
+}
+
+/// A peer's standing with the ground: on it or off it, since when it has
+/// looked the other, and how high it was at the last look.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aloft {
+    up: bool,
+    since: Option<Instant>,
+    seen: Option<(f32, Instant)>,
+}
+
+impl Default for Aloft {
+    fn default() -> Aloft {
+        Aloft::new()
+    }
+}
+
+impl Aloft {
+    /// A peer is on the ground until its packets say otherwise.
+    pub fn new() -> Aloft {
+        Aloft { up: false, since: None, seen: None }
+    }
+
+    /// Whether the peer is taken as off the ground.
+    pub fn up(&self) -> bool {
+        self.up
+    }
+
+    /// One look at the peer: at height `z`, `gap` metres over the ground under
+    /// it (`None` when this game knows none there), going `speed` m/s.
+    /// `Some(true)` on the look it leaves the ground with, `Some(false)` on the
+    /// one it lands with: a look counts once what it shows has held for
+    /// [`ALOFT_AFTER`] or [`ALOFT_LANDED`], and one that shows nothing starts
+    /// the wait over.
+    pub fn look(&mut self, gap: Option<f32>, speed: f32, z: f32, now: Instant) -> Option<bool> {
+        // How fast it came down since the last look; a first look, or one
+        // after a long gap, says nothing of that.
+        let sink = match self.seen {
+            Some((was, then)) if now > then => {
+                let dt = now.duration_since(then).as_secs_f32();
+                if dt <= 1.0 { (was - z) / dt } else { 0.0 }
+            }
+            _ => 0.0,
+        };
+        self.seen = Some((z, now));
+        let Some(off) = off_ground(gap, speed, sink, self.up).filter(|off| *off != self.up) else {
+            self.since = None;
+            return None;
+        };
+        let since = *self.since.get_or_insert(now);
+        let hold = if off { ALOFT_AFTER } else { ALOFT_LANDED };
+        if now.saturating_duration_since(since).as_secs_f32() < hold {
+            return None;
+        }
+        self.up = off;
+        self.since = None;
+        Some(off)
+    }
+}
+
+/// How far over the ground found under it a ped that stands on it is, at the
+/// least and at the most, in metres.
+pub const STAND_LOW: f32 = 0.2;
+pub const STAND_HIGH: f32 = 2.2;
+/// How many readings under the local player must fit a ped standing on the
+/// ground, and how far apart the lowest and the highest ground among them
+/// must be, in metres, before the reading is used for anyone else: a reading
+/// that is the same wherever the player goes is not the ground.
+pub const GAUGE_GOOD: u32 = 6;
+pub const GAUGE_SPAN: f32 = 0.02;
+/// After this many readings with no trust the log says so, once.
+pub const GAUGE_DOUBT: u32 = 60;
+
+/// The check of the game's reading of the ground just under a ped (asked for
+/// from above its head, so that a roof over it is not taken for the ground).
+/// Kerosene only ever asks from high over a place, so this reading is tried on
+/// the one ped known to stand on the ground, the local player on its feet,
+/// before it decides anything for another player.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gauge {
+    read: u32,
+    good: u32,
+    low: f32,
+    high: f32,
+    trusted: bool,
+}
+
+impl Default for Gauge {
+    fn default() -> Gauge {
+        Gauge::new()
+    }
+}
+
+impl Gauge {
+    pub fn new() -> Gauge {
+        Gauge { read: 0, good: 0, low: f32::INFINITY, high: f32::NEG_INFINITY, trusted: false }
+    }
+
+    /// Whether the reading is used.  Once it is, it stays so.
+    pub fn trusted(&self) -> bool {
+        self.trusted
+    }
+
+    /// One reading under the local player while it stands on its feet at
+    /// height `z`: the ground the game found under it, if any.  A line for the
+    /// log on the reading that settles it, and once when it will not settle.
+    pub fn sample(&mut self, z: f32, found: Option<f32>) -> Option<String> {
+        if self.trusted {
+            return None;
+        }
+        self.read += 1;
+        let gap = found.map(|ground| z - ground);
+        if let (Some(ground), Some(gap)) = (found, gap)
+            && ground.is_finite()
+            && (STAND_LOW..=STAND_HIGH).contains(&gap)
+        {
+            self.good += 1;
+            self.low = self.low.min(ground);
+            self.high = self.high.max(ground);
+            if self.good >= GAUGE_GOOD && self.high - self.low >= GAUGE_SPAN {
+                self.trusted = true;
+                return Some(format!(
+                    "ground: the game's reading under a ped is used (you stand {gap:.2} m over it; {} of {} readings fit)",
+                    self.good, self.read
+                ));
+            }
+        }
+        (self.read == GAUGE_DOUBT).then(|| {
+            format!(
+                "ground: the game's reading under a ped is not used yet ({} of {} readings fit a ped standing on it; the last {}); a player under a roof is left on its legs",
+                self.good,
+                self.read,
+                gap.map_or("found no ground".to_string(), |gap| format!("put the ground {gap:.2} m under you"))
+            )
+        })
+    }
+}
+
 // ---- `gait=11`: whichever way gives legs here ----------------------------------
 //
 // The walk order gives a double legs on one emulator and is refused on another
@@ -1547,5 +1740,212 @@ mod tests {
             seen.into_iter().collect::<Vec<_>>(),
             ["None", "Some(Run)", "Some(Sprint)", "Some(Walk)"]
         );
+    }
+
+    #[test]
+    fn a_peer_high_over_the_ground_or_too_fast_for_legs_is_off_it() {
+        // Standing, on a slope, at the top of a jump: on the ground.
+        for gap in [0.2, 1.0, 1.4, 2.9] {
+            assert_eq!(off_ground(Some(gap), 0.0, 0.0, false), Some(false), "{gap} m over it");
+        }
+        // High over it, or with no floor at all under it.
+        assert_eq!(off_ground(Some(3.1), 0.0, 0.0, false), Some(true));
+        assert_eq!(off_ground(Some(40.0), 0.0, 0.0, false), Some(true));
+        assert_eq!(off_ground(Some(f32::INFINITY), 0.0, 0.0, false), Some(true));
+        // Rising is flying too; coming down fast is a fall, whatever the speed.
+        assert_eq!(off_ground(Some(40.0), 10.0, -10.0, false), Some(true));
+        assert_eq!(off_ground(Some(40.0), 0.0, 2.0, false), Some(true));
+        assert_eq!(off_ground(Some(40.0), 6.0, 6.0, false), Some(false));
+        assert_eq!(off_ground(Some(40.0), 25.0, 25.0, false), Some(false));
+        // The two heights are apart: between them a peer stays what it was.
+        assert_eq!(off_ground(Some(2.5), 0.0, 0.0, false), Some(false));
+        assert_eq!(off_ground(Some(2.5), 0.0, 0.0, true), Some(true));
+        assert_eq!(off_ground(Some(1.9), 0.0, 0.0, true), Some(false));
+        // A sprint is legs; Kerosene's noclip along the street (10 m/s) is not.
+        assert_eq!(off_ground(Some(1.0), 7.5, 0.0, false), Some(false));
+        assert_eq!(off_ground(Some(1.0), 10.0, 0.0, false), Some(true));
+        assert_eq!(off_ground(Some(1.0), 8.6, 0.0, false), Some(false));
+        assert_eq!(off_ground(Some(1.0), 8.6, 0.0, true), Some(true));
+        assert_eq!(off_ground(Some(1.0), 8.0, 0.0, true), Some(false));
+        // A peer already off the ground stays off it while it comes down.
+        assert_eq!(off_ground(Some(40.0), 6.0, 6.0, true), Some(true));
+        // Where this game knows no ground, only the speed says anything.
+        assert_eq!(off_ground(None, 1.4, 0.0, false), None);
+        assert_eq!(off_ground(None, 1.4, 0.0, true), None);
+        assert_eq!(off_ground(None, 30.0, 0.0, false), Some(true));
+        assert_eq!(off_ground(Some(f32::NAN), 1.4, 0.0, false), None);
+        assert_eq!(off_ground(Some(1.0), f32::NAN, f32::NAN, false), Some(false));
+    }
+
+    #[test]
+    fn what_a_look_shows_must_hold_before_a_peer_leaves_the_ground_or_lands() {
+        let start = Instant::now();
+        let at = |s: f32| start + Duration::from_secs_f32(s);
+        let mut aloft = Aloft::new();
+        assert!(!aloft.up());
+        // A few looks in the air (a jump, a late packet) change nothing.
+        assert_eq!(aloft.look(Some(9.0), 0.0, 10.0, at(0.0)), None);
+        assert_eq!(aloft.look(Some(1.0), 0.0, 10.0, at(0.1)), None);
+        assert_eq!(aloft.look(Some(9.0), 0.0, 10.0, at(0.2)), None);
+        assert_eq!(aloft.look(Some(9.0), 0.0, 10.0, at(0.7)), None);
+        assert_eq!(aloft.look(Some(9.0), 0.0, 10.0, at(1.15)), None);
+        assert!(!aloft.up());
+        // Held for a second: off the ground, said once.
+        assert_eq!(aloft.look(Some(9.0), 0.0, 10.0, at(1.25)), Some(true));
+        assert!(aloft.up());
+        assert_eq!(aloft.look(Some(9.0), 0.0, 10.0, at(1.35)), None);
+        // A look that shows nothing starts the wait over.
+        assert_eq!(aloft.look(Some(1.0), 0.0, 2.0, at(2.0)), None);
+        assert_eq!(aloft.look(None, 0.0, 2.0, at(2.2)), None);
+        assert_eq!(aloft.look(Some(1.0), 0.0, 2.0, at(2.35)), None);
+        assert_eq!(aloft.look(Some(1.0), 0.0, 2.0, at(2.6)), None);
+        assert!(aloft.up());
+        assert_eq!(aloft.look(Some(1.0), 0.0, 2.0, at(2.7)), Some(false));
+        assert!(!aloft.up());
+        // And nothing known keeps a peer what it was, for however long.
+        for i in 0..100 {
+            assert_eq!(aloft.look(None, 0.0, 2.0, at(3.0 + i as f32)), None);
+        }
+        assert!(!aloft.up());
+    }
+
+    /// A peer at height `z(t)`, `gap(t)` metres over the ground under it and
+    /// going `speed(t)` m/s at `t` seconds, sending twenty packets a second
+    /// and looked at every `every` seconds for `seconds`: when it was taken
+    /// off the ground, and when it landed.
+    fn flights(
+        z: impl Fn(f32) -> f32,
+        gap: impl Fn(f32) -> f32,
+        speed: impl Fn(f32) -> f32,
+        every: f32,
+        seconds: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let start = Instant::now();
+        let mut aloft = Aloft::new();
+        let (mut ups, mut downs) = (Vec::new(), Vec::new());
+        let mut t = 0.0f32;
+        while t < seconds {
+            // What the newest packet said: a twentieth of a second old at most.
+            let sent = (t * PACKETS).floor() / PACKETS;
+            match aloft.look(Some(gap(sent)), speed(sent), z(sent), start + Duration::from_secs_f32(t)) {
+                Some(true) => ups.push(t),
+                Some(false) => downs.push(t),
+                None => {}
+            }
+            t += every;
+        }
+        (ups, downs)
+    }
+
+    #[test]
+    fn a_flight_is_seen_in_a_second_or_so_and_its_landing_within_half_a_second() {
+        for every in [0.1, 0.11, 0.037] {
+            // Standing a second, straight up at 10 m/s to 31 m (Kerosene's
+            // noclip), hanging there, down again at 2 m/s, standing.
+            let height = |t: f32| match t {
+                t if t < 1.0 => 1.0,
+                t if t < 4.0 => 1.0 + 10.0 * (t - 1.0),
+                t if t < 8.0 => 31.0,
+                t if t < 23.0 => 31.0 - 2.0 * (t - 8.0),
+                _ => 1.0,
+            };
+            let (ups, downs) = flights(height, height, |_| 0.0, every, 30.0);
+            assert_eq!((ups.len(), downs.len()), (1, 1), "looked at every {every} s: {ups:?} {downs:?}");
+            // Over 3 m at 1.2 s.
+            assert!((2.2..=2.5).contains(&ups[0]), "every {every} s: up at {}", ups[0]);
+            // Under 2 m at 22.5 s.
+            assert!((22.8..=23.1).contains(&downs[0]), "every {every} s: down at {}", downs[0]);
+        }
+        // Hanging in the air from the first look on (a player met in flight).
+        let (ups, downs) = flights(|_| 12.0, |_| 12.0, |_| 0.0, 0.1, 5.0);
+        assert_eq!((ups.len(), downs.len()), (1, 0));
+        assert!(ups[0] <= 1.15, "up at {}", ups[0]);
+        // Along the street at noclip's 10 m/s, a metre over it; then stopped.
+        let fast = |t: f32| if (1.0..6.0).contains(&t) { 10.0 } else { 0.0 };
+        let (ups, downs) = flights(|_| 1.0, |_| 1.0, fast, 0.1, 10.0);
+        assert_eq!((ups.len(), downs.len()), (1, 1));
+        assert!((2.0..=2.2).contains(&ups[0]) && (6.3..=6.5).contains(&downs[0]), "{ups:?} {downs:?}");
+    }
+
+    #[test]
+    fn a_fall_or_a_jump_is_not_a_flight() {
+        let g = 9.81f32;
+        for every in [0.1, 0.11, 0.037] {
+            for roof in [3.0f32, 5.0, 10.0, 30.0, 80.0] {
+                // Off the edge of a roof at one second: before that the ground
+                // under the peer is the roof, after it the street.
+                let z = |t: f32| if t < 1.0 { 1.0 + roof } else { (1.0 + roof - 0.5 * g * (t - 1.0) * (t - 1.0)).max(1.0) };
+                let gap = |t: f32| if t < 1.0 { 1.0 } else { z(t) };
+                let (ups, downs) = flights(z, gap, |_| 0.0, every, 12.0);
+                assert!(ups.is_empty() && downs.is_empty(), "a {roof} m fall looked at every {every} s: {ups:?}");
+                // The same with a jump off it: up first, then down.
+                let z = |t: f32| {
+                    if t < 1.0 { 1.0 + roof } else { (1.0 + roof + 4.4 * (t - 1.0) - 0.5 * g * (t - 1.0) * (t - 1.0)).max(1.0) }
+                };
+                let gap = |t: f32| if t < 1.0 { 1.0 } else { z(t) };
+                let (ups, downs) = flights(z, gap, |_| 0.0, every, 12.0);
+                assert!(ups.is_empty() && downs.is_empty(), "a jump off {roof} m looked at every {every} s: {ups:?}");
+            }
+            // A jump on the spot.
+            let z = |t: f32| if t < 1.0 { 1.0 } else { 1.0 + (4.4 * (t - 1.0) - 0.5 * g * (t - 1.0) * (t - 1.0)).max(0.0) };
+            let (ups, _) = flights(z, z, |_| 0.0, every, 5.0);
+            assert!(ups.is_empty());
+        }
+        // But a peer that stops falling half way down is in the air.
+        let hangs = |t: f32| (41.0 - 0.5 * g * t * t).max(20.0);
+        let (ups, downs) = flights(hangs, hangs, |_| 0.0, 0.1, 8.0);
+        assert_eq!((ups.len(), downs.len()), (1, 0), "{ups:?}");
+        assert!((3.0..=3.4).contains(&ups[0]), "up at {}", ups[0]);
+    }
+
+    #[test]
+    fn the_grounds_reading_is_used_once_it_fits_a_ped_standing_on_it() {
+        // A player walking a street that is not quite level, a metre over it.
+        let mut gauge = Gauge::new();
+        let mut said = Vec::new();
+        for i in 0..GAUGE_GOOD {
+            assert!(!gauge.trusted());
+            let ground = 3.0 + 0.01 * i as f32;
+            said.extend(gauge.sample(ground + 1.0, Some(ground)));
+        }
+        assert!(gauge.trusted());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("is used") && said[0].contains("1.00 m"), "{}", said[0]);
+        // Once used it stays so, and says no more.
+        assert_eq!(gauge.sample(40.0, Some(0.0)), None);
+        assert_eq!(gauge.sample(40.0, None), None);
+        assert!(gauge.trusted());
+    }
+
+    #[test]
+    fn a_reading_that_is_not_the_ground_is_never_used() {
+        // The same value wherever the player stands (a cell the game did not
+        // write): it fits where the street happens to be a metre under that
+        // value, and is not the ground.
+        let mut gauge = Gauge::new();
+        for i in 0..200 {
+            let z = 1.0 + (i % 3) as f32 * 0.01;
+            gauge.sample(z, Some(0.0));
+        }
+        assert!(!gauge.trusted());
+        // Nothing found, or a ground far from the player's feet.
+        let mut gauge = Gauge::new();
+        let mut said = Vec::new();
+        for i in 0..200 {
+            let z = 20.0 + i as f32 * 0.1;
+            said.extend(gauge.sample(z, if i % 2 == 0 { None } else { Some(0.5 + i as f32 * 0.01) }));
+        }
+        assert!(!gauge.trusted());
+        // The log is told once that it is not used.
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("not used yet"), "{}", said[0]);
+        // A few readings that do not fit (a jump, a kerb) do not stop the rest.
+        let mut gauge = Gauge::new();
+        for i in 0..20 {
+            let ground = 5.0 + 0.02 * i as f32;
+            let z = if i % 4 == 0 { ground + 9.0 } else { ground + 1.0 };
+            gauge.sample(z, Some(ground));
+        }
+        assert!(gauge.trusted());
     }
 }
