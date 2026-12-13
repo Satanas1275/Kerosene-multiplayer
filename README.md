@@ -181,11 +181,22 @@ newest packet, and waits there for the next one.
 
 The ped has a gait too. This build has **no animation task** (`TASK_PLAY_ANIM`
 is not among GTA VI 1.0.2.1's natives, as Kerosene's `npc.cpp` found), so the
-only walking the engine plays is the one a walk task asks for. The puppet is
-given `TASK_GO_STRAIGHT_TO_COORD` aimed **25 m past** the player, along the way
-they are going, refreshed every 0.7 s: it never arrives, so it never stops
-walking, and the placement above keeps it exactly on the interpolated spot. A
-player who stops has their tasks cleared (`CLEAR_PED_TASKS`) so the ped idles.
+only walking the engine plays is the one a movement order asks for — and the
+orders a given game accepts are not the same: the plain walk order gives a
+double legs under VIctory and is refused under larp, whose doubles only walk
+behind the follow order a hidden guide is given. `gait` names the way a double
+is given legs, `0` (carried, it slides) to `16`, and its default `11` is the
+automatic way: it gives the walk order and reads back what the engine reports
+(the walk, run and sprint state, and the move blend), and where there is none
+after 1.5 s of the peer walking it moves the double down the ladder — the hidden
+guide and its follow order, the guide's ped group, the forced locomotion state
+— until one shows a walk; the first way that does is kept, and it is judged
+only while the double is within 60 m of its player, on its feet and on the
+ground. A player who stops has their tasks cleared (`CLEAR_PED_TASKS`) so the
+ped idles, and one who leaves the ground has the double placed where it is and
+put back on its legs when it lands (`in_air`). `legs_test=1` makes two doubles
+of the mod's own walk, run and sprint in front of you with no lobby, trying the
+ways in turn and writing what the engine made of each to `Multi\legs-test.log`.
 
 There are no ids on the wire and none are needed: an entity reference means
 nothing in another game, and the pool hands a freed slot to whatever is created
@@ -226,12 +237,13 @@ script cannot carry the story machine from one game to another.
 
 The local ped is read with `PLAYER_PED_ID` / `GET_ENTITY_COORDS` /
 `GET_ENTITY_HEADING` / `GET_ENTITY_HEALTH`; remote ones are moved with
-`SET_ENTITY_COORDS_NO_OFFSET` once per frame on the segment, with the velocity
-that segment implies: a task does not move them (`TASK_GO_STRAIGHT_TO_COORD`
-left the double standing while the packets walked away), and there is no
-animation task on this build, so they slide on their idle clip:
-`SET_ENTITY_COORDS` places a ped's *centre*, so the puppets hovered their own
-height above the ground, gravity pulling them down between two packets. Model names become keys with the game's own hash
+`SET_ENTITY_COORDS_NO_OFFSET` on the segment, with the velocity that segment
+implies — every frame for a double with no legs (`gait=0`), for one that is off
+the ground or has strayed from its path, and for the first frames of any way:
+the engine's order moves it the rest of the time, or it would slide on its idle
+clip. `SET_ENTITY_COORDS` places a ped's *centre*, so the puppets hovered their
+own height above the ground, gravity pulling them down between two packets.
+Model names become keys with the game's own hash
 (MurmurHash3_x64_128, low 64 bits), checked in [`src/model.rs`](src/model.rs)
 against the player key Kerosene verified in game. The model is requested and
 waited for before the first spawn — a script that spawns a ped whose model is
@@ -251,6 +263,7 @@ that path is unavailable, so a build where it works needs none of it.
 | [`src/net.rs`](src/net.rs) | node list, `hello`, `create_lobby`/`join`, `relay`, ping, reconnect with backoff |
 | [`src/proto.rs`](src/proto.rs) | the envelopes and our packet (`{"t":"s","n":…,"p":[…],"h":…,"hp":…,"a":…,"r":"host","w":{"tm":[21,40],"wt":…,"wl":3}}`) |
 | [`src/entities.rs`](src/entities.rs) | the host's peds and vehicles on the wire, and matching them to the puppets a client draws |
+| [`src/legs.rs`](src/legs.rs) | the ways of giving a double legs (`gait`), the automatic one, and the legs test |
 | [`src/share.rs`](src/share.rs) | what the net thread and the script fiber exchange |
 | [`src/addon.rs`](src/addon.rs) | Kerosene's addon page (API 1.1): its rows turn into the same `Command`s |
 | [`src/live.rs`](src/live.rs) | `Multi/settings.ini` and `Multi/status.ini`, re-read and rewritten while the game runs |

@@ -74,6 +74,8 @@ pub struct Config {
     /// `12`, nudged only once its legs are up to its peer's speed.  `15`: as
     /// `14`, on one order at a sprint: its guide's distance sets its gait.
     /// `16`: as `15`, put into its run or sprint once as it sets off.
+    ///
+    /// `11`, the automatic way, is the default.
     pub gait: u8,
     /// Whether a player off the ground (flying in Kerosene's noclip, on a
     /// ladder, swimming) has its double placed where it is, frame by frame,
@@ -113,7 +115,7 @@ impl Default for Config {
             peds_walk: true,
             drivers: true,
             in_air: true,
-            gait: 1,
+            gait: crate::legs::AUTO,
             legs_test: 0,
         }
     }
@@ -457,8 +459,8 @@ mod tests {
         assert!(Config::parse("in_air=1\n").in_air);
         assert!(!Config::parse(&Config::parse("in_air=0\n").to_text()).in_air);
         assert!(Config::parse(&Config::default().to_text()).in_air);
-        // A double walks on a task unless the file says otherwise.
-        assert_eq!(Config::default().gait, 1);
+        // A double is given legs the automatic way unless the file says otherwise.
+        assert_eq!(Config::default().gait, crate::legs::AUTO);
         assert_eq!(Config::parse("gait=0\n").gait, 0);
         assert_eq!(Config::parse("gait=2\n").gait, 2);
         assert_eq!(Config::parse("puppet_gait=9\n").gait, 9);
@@ -479,7 +481,7 @@ mod tests {
         // What the Addons page writes back keeps both.
         let kept = Config::parse(&Config::parse("gait=4\nlegs_test=2\n").to_text());
         assert_eq!((kept.gait, kept.legs_test), (4, 2));
-        assert_eq!(Config::parse("gait=walk\n").gait, 1);
+        assert_eq!(Config::parse("gait=walk\n").gait, crate::legs::AUTO);
     }
 
     #[test]
