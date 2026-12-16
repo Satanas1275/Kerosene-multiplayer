@@ -2,6 +2,7 @@
 //! relay a fake ped, and print what arrives.
 //!
 //! ```text
+//! multiprobe --world-host --seconds 1800   # join this bot as a client
 //! multiprobe --solo --status /path/to/Multi/status.ini --seconds 1800
 //! multiprobe --create --seconds 30
 //! multiprobe --create --public       # a listed lobby, no code
@@ -27,6 +28,8 @@
 
 #[path = "multiprobe/solo.rs"]
 mod solo;
+#[path = "multiprobe/world.rs"]
+mod world;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,12 +70,15 @@ fn orbit_at(centre: [f32; 3], t: f32, radius: f32, turn: f32) -> ([f32; 3], f32)
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::default();
-    let mut seconds = if args.iter().any(|a| a == "--solo") { 1800u64 } else { 25u64 };
+    let mut seconds = if args.iter().any(|a| a == "--solo" || a == "--world-host") { 1800u64 } else { 25u64 };
     let mut code: Option<String> = None;
     let mut name = String::new();
     let mut bot = false;
     let mut drive = false;
     let mut solo = false;
+    let mut world_host = false;
+    let mut client_log = None;
+    let mut clock = false;
     let mut status = None;
     let mut control = None;
     let mut alternate = model::key("g_m_m_guardia_00");
@@ -91,6 +97,9 @@ fn main() {
         };
         match arg {
             "--solo" => solo = true,
+            "--world-host" => world_host = true,
+            "--client-log" => client_log = Some(value()),
+            "--clock" => clock = true,
             "--status" => status = Some(value()),
             "--control" => control = Some(value()),
             "--alternate" => alternate = model::key(&value()),
@@ -132,6 +141,19 @@ fn main() {
             }
         }
         i += 1;
+    }
+    if world_host || client_log.is_some() || clock {
+        if !world_host || solo || drive || bot || control.is_some() || status.is_some()
+            || args.iter().any(|a| matches!(a.as_str(), "--room" | "--join" | "--alternate" | "--away" | "--speed"))
+        {
+            eprintln!("use --world-host [--public] [--node ID] [--clock] [--client-log FILE] [--seconds N]");
+            std::process::exit(2);
+        }
+        cfg.name = if name.is_empty() { "world-bot".into() } else { name };
+        cfg.enabled = true;
+        cfg.entities = true;
+        cfg.max_players = 2;
+        return world::run(cfg, seconds, clock, client_log);
     }
     if solo || status.is_some() || control.is_some() || args.iter().any(|a| a == "--alternate") {
         let fail = |why: &str| -> ! {

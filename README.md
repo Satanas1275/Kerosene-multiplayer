@@ -315,6 +315,32 @@ code on the other, each prints the other's ped), and it runs both natively
 (OpenSSL) and under Wine (SChannel), so the TLS path the game uses is the one
 that was tested:
 
+### Test the client's street with a bot hosting
+
+Run `cargo run --release --bin multiprobe -- --world-host`. The bot creates
+a private lobby for two and prints its code. Use `--public` for a listed room,
+`--node ID` to choose a node or `--seconds N` to change the 30-minute limit.
+Join as a client with `entities=1` and `local_population=0`. Stand on foot on
+flat ground facing at least 25 metres of open space before joining. The scene
+stays at the first live client's initial position and orientation.
+
+| Seconds | Host street | Check on the client |
+| --- | --- | --- |
+| 0–10 | No street packets | Normal local traffic |
+| 10–40 | Three walking peds and two cars | Local ambient traffic clears nearby. The host avatar is separate. |
+| 40–55 | One ped and one car | Three replicas disappear after three missing updates. |
+| 55–65 | Empty snapshots | No host street actors remain. The host still controls population density. |
+| 65–80 | Five actors again | The street is rebuilt. |
+| 80–95 | Street packets stop | Replicas expire and local spawning resumes after the client timeout. |
+
+The cycle repeats. Cars use Banshee and Buffalo models. Drivers added by the
+client are separate from the five replicated entities. Mission entities and
+recent player vehicles can stay. Pass `--client-log /path/to/ViceHook.log`
+to follow new client counts and sweep messages from a local game. Counts
+alone cannot confirm visual placement. The default leaves the clock, weather
+and wanted level alone. Optional `--clock` sets noon and zero wanted level.
+Stop with Ctrl+C.
+
 ### Test appearances and shared cars with one game
 
 Host a public lobby with the updated mod, then run `./install.sh --solo` with
