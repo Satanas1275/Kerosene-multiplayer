@@ -199,6 +199,9 @@ mod id {
     pub const DELETE_PED: u64 = 0x066C_9A3A_33F1_0EBF;
     pub const DELETE_VEHICLE: u64 = 0x73B5_8F07_1DF5_6F62;
     pub const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E;
+    pub const GET_PLAYERS_LAST_VEHICLE: u64 = 0xF4F4_E615_D069_188D;
+    pub const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
+    pub const SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0xC729_E2B5_0120_5689;
     pub const IS_ENTITY_A_VEHICLE: u64 = 0xA033_13B3_3C26_950B;
     pub const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB;
     pub const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C;
@@ -1720,11 +1723,33 @@ fn on_street(street: ([f32; 2], f32), p: [f32; 3]) -> bool {
     ((p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2)).sqrt() <= radius
 }
 
-/// The engine's population types that are its own random street life: GTA V's
-/// permanent, parked, patrol, scenario and ambient kinds.  7 is a mission's
-/// own, which is also what anything a script made reads as: this mod's
-/// puppets, Kerosene's bodyguards and spawns, a story mission's cast.
-const RANDOM_POPULATION: std::ops::RangeInclusive<u32> = 1..=5;
+/// Type 6 occurs on the client's street alongside the lower ambient types.
+/// Keep 7 (missions), 8 and unknown types out of the removal set.
+const RANDOM_POPULATION: std::ops::RangeInclusive<u32> = 1..=6;
+
+#[derive(Default)]
+struct Sweep {
+    removed: [usize; 2],
+    failed: usize,
+    kinds: [u32; 2],
+}
+
+unsafe fn protected_occupant(hook: &Hook, car: Entity, player: Entity, keep: &[Entity]) -> bool {
+    let [a, b] = car.cells();
+    for seat in -1i32..=2 {
+        let p = unsafe { entity_of(hook, id::GET_PED_IN_VEHICLE_SEAT, &[a, b, seat as u64]) };
+        if !p.valid() || !unsafe { exists(hook, p) } {
+            continue;
+        }
+        let kind = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &p.cells()) } as u32;
+        if p == player || keep.contains(&p) || !RANDOM_POPULATION.contains(&kind)
+            || unsafe { cell(hook, id::IS_PED_A_PLAYER, &p.cells()) } & 0xff != 0
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Takes the game's own pedestrians and traffic off a client's street, a few
 /// at a time: the per-frame density natives of [`quiet_city`] only hold on the
@@ -1742,28 +1767,26 @@ unsafe fn sweep_city(
     radius: f32,
     keep: &[Entity],
     street: ([f32; 2], f32),
-) -> (usize, [u16; 9]) {
-    let mut census = [0u16; 9];
+) -> Sweep {
+    let mut stats = Sweep::default();
     if !ped.valid() {
-        return (0, census);
+        return stats;
     }
     let here = unsafe { coords(hook, ped) };
     let own = unsafe { vehicle_in(hook, ped) };
-    let mut found: Vec<Entity> = Vec::new();
-    for (native, third) in [
-        (id::GET_PED_NEARBY_PEDS, Some((-1i64) as u64)),
-        (id::GET_PED_NEARBY_VEHICLES, None),
-    ] {
-        match unsafe { scan_managed(hook, native, ped, third) } {
-            Some(list) => found.extend(list),
-            None if native == id::GET_PED_NEARBY_PEDS => unsafe { closest_peds(hook, here, radius, &mut found) },
-            None => unsafe { closest_vehicles(hook, here, radius, &mut found) },
-        }
+    let last = unsafe { entity_of(hook, id::GET_PLAYERS_LAST_VEHICLE, &[]) };
+    // A managed list can be valid but incomplete. Sample the road as well,
+    // before pedestrians can use up this sweep's deletion budget.
+    let mut found = unsafe { scan_managed(hook, id::GET_PED_NEARBY_VEHICLES, ped, None) }.unwrap_or_default();
+    unsafe { closest_vehicles(hook, here, radius, &mut found) };
+    match unsafe { scan_managed(hook, id::GET_PED_NEARBY_PEDS, ped, Some((-1i64) as u64)) } {
+        Some(list) => found.extend(list),
+        None => unsafe { closest_peds(hook, here, radius, &mut found) },
     }
-    let mut taken = 0;
+    let mut attempts = 0;
     let mut seen: Vec<Entity> = Vec::new();
     for e in found {
-        if e == ped || Some(e) == own || keep.contains(&e) || seen.contains(&e) || !unsafe { exists(hook, e) } {
+        if e == ped || e == last || Some(e) == own || keep.contains(&e) || seen.contains(&e) || !unsafe { exists(hook, e) } {
             continue;
         }
         seen.push(e);
@@ -1776,12 +1799,9 @@ unsafe fn sweep_city(
         if a_ped && unsafe { cell(hook, id::IS_PED_A_PLAYER, &cells) } & 0xFF != 0 {
             continue;
         }
-        // Whoever rides with the player stays, and so does whoever rides in
-        // a car that is kept.
-        if a_ped
-            && let Some(car) = unsafe { vehicle_in(hook, e) }
-            && (Some(car) == own || keep.contains(&car))
-        {
+        // Treat occupied vehicles as a unit. Never remove a passenger
+        // independently from a car that might be protected.
+        if a_ped && unsafe { vehicle_in(hook, e) }.is_some() {
             continue;
         }
         let at = unsafe { coords(hook, e) };
@@ -1789,10 +1809,15 @@ unsafe fn sweep_city(
             continue;
         }
         let kind = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &cells) } as u32;
-        census[(kind as usize).min(8)] += 1;
-        if !RANDOM_POPULATION.contains(&kind) || !on_street(street, at) || taken >= SWEEP_MOST {
+        let index = usize::from(a_vehicle);
+        stats.kinds[index] |= 1 << kind.min(31);
+        if !RANDOM_POPULATION.contains(&kind) || !on_street(street, at) || attempts >= SWEEP_MOST {
             continue;
         }
+        if a_vehicle && unsafe { protected_occupant(hook, e, ped, keep) } {
+            continue;
+        }
+        attempts += 1;
         // As Kerosene deletes one (tested there): ours first, then gone by
         // its own native, and by the generic one if that left it standing.
         let mut reference = e;
@@ -1804,9 +1829,13 @@ unsafe fn sweep_city(
                 delete(hook, e);
             }
         }
-        taken += 1;
+        if unsafe { exists(hook, e) } {
+            stats.failed += 1;
+        } else {
+            stats.removed[index] += 1;
+        }
     }
-    (taken, census)
+    stats
 }
 
 /// Holds the game's own pedestrians and traffic at zero for this frame, so a
@@ -1819,6 +1848,7 @@ unsafe fn quiet_city(hook: &Hook) {
         call(hook, id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
         call(hook, id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
         call(hook, id::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
+        call(hook, id::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
     }
 }
 
@@ -3465,7 +3495,7 @@ const DRIVE_STUCK: Duration = Duration::from_millis(3000);
 const DRIVER_SEAT: i32 = -1;
 /// The ped a replicated car is driven by: an ambient one, so a street full of
 /// the host's traffic does not fill up with protagonists.
-const DRIVER_MODEL: &str = "a_m_y_skater_01";
+const DRIVER_MODEL: &str = "g_m_m_guardia_00";
 
 /// Where a puppet was last told to go, and how that is going.
 #[derive(Debug, Clone, Copy)]
@@ -3543,10 +3573,24 @@ unsafe fn seat_driver(
     cfg: &Config,
     now: Instant,
 ) {
-    if !cfg.drivers || remote.driver.is_some() || now < remote.driver_retry {
+    if !cfg.drivers || now < remote.driver_retry {
         return;
     }
     remote.driver_retry = now + Duration::from_secs(3);
+    let [a, b] = remote.entity.cells();
+    let occupant = unsafe { entity_of(hook, id::GET_PED_IN_VEHICLE_SEAT, &[a,b,DRIVER_SEAT as u64]) };
+    if occupant.valid() && Some(occupant) != remote.driver {
+        return;
+    }
+    if let Some(driver) = remote.driver {
+        if unsafe { exists(hook, driver) } {
+            if unsafe { vehicle_in(hook, driver) } != Some(remote.entity) {
+                unsafe { sit_in(hook, driver, remote.entity, DRIVER_SEAT) };
+            }
+            return;
+        }
+        remote.driver = None;
+    }
     let Ok(key) = model::key_of(DRIVER_MODEL) else { return };
     if !unsafe { stream.ready(hook, key, now) } {
         return;
@@ -3889,8 +3933,7 @@ struct Neighbourhood {
     /// which population types they saw since the log last said so, when that
     /// was, and what it said.
     next_sweep: Instant,
-    taken: usize,
-    kinds: u16,
+    sweep_stats: Sweep,
     noted: Instant,
     swept: String,
     /// The cars the local player has driven, newest last: the player's own,
@@ -3912,8 +3955,7 @@ impl Neighbourhood {
             last_packet: None,
             next_read: Instant::now(),
             next_sweep: Instant::now(),
-            taken: 0,
-            kinds: 0,
+            sweep_stats: Sweep::default(),
             noted: Instant::now(),
             swept: String::new(),
             mine: Vec::new(),
@@ -3950,7 +3992,7 @@ impl Neighbourhood {
 
     /// A client's own street, swept of the game's random peds and traffic
     /// while the host's is coming in (see [`sweep_city`]).
-    unsafe fn sweep(&mut self, hook: &Hook, cfg: &Config, ped: Entity, made: &[Entity], now: Instant) {
+    unsafe fn sweep(&mut self, hook: &Hook, shared: &Shared, cfg: &Config, ped: Entity, made: &[Entity], now: Instant) {
         // A car the player has driven is the player's, in it or out of it,
         // in a lobby or before one: a stolen car is still the street's by its
         // population type, and would go the moment the player stepped out.
@@ -3969,10 +4011,20 @@ impl Neighbourhood {
         }
         self.next_sweep = now + SWEEP_EVERY;
         self.mine.retain(|car| unsafe { exists(hook, *car) });
-        // Only where the host's street is drawn in its place.
-        let spots: Vec<[f32; 3]> = self.puppets.values().map(|remote| remote.seen.p).collect();
-        let Some(street) = host_street(&spots) else {
+        // The host scans a radius around the player, even when the
+        // snapshot is empty. Do not shrink it to a few nearby replicas.
+        if shared.status().role != "client" || shared.remotes_stamped().is_none() {
             return;
+        }
+        let radius = cfg.ent_radius.clamp(20.0, 300.0);
+        let peers = shared.peers();
+        let host = peers.iter().find(|(_, p)| p.is_host && p.seen.elapsed() < HEARD_EVERY);
+        let street = if let Some((_, p)) = host {
+            ([p.p[0], p.p[1]], radius)
+        } else {
+            let spots: Vec<_> = self.puppets.values().map(|r| r.seen.p).collect();
+            let Some(street) = host_street(&spots) else { return };
+            street
         };
         // The host's street as drawn here is ours to keep too.
         let mut keep: Vec<Entity> = made.to_vec();
@@ -3981,29 +4033,25 @@ impl Neighbourhood {
             keep.push(remote.entity);
             keep.extend(remote.driver);
         }
-        let (taken, census) =
-            unsafe { sweep_city(hook, ped, cfg.ent_radius.clamp(20.0, 300.0), &keep, street) };
-        self.taken += taken;
-        for (kind, n) in census.iter().enumerate() {
-            if *n > 0 {
-                self.kinds |= 1 << kind;
-            }
+        let pass = unsafe { sweep_city(hook, ped, radius, &keep, street) };
+        let stats = &mut self.sweep_stats;
+        for i in 0..2 {
+            stats.removed[i] += pass.removed[i];
+            stats.kinds[i] |= pass.kinds[i];
         }
-        // One line every ten seconds, and only when it says something new.
+        stats.failed += pass.failed;
         if now.saturating_duration_since(self.noted) >= SWEEP_NOTE {
-            let kinds: Vec<String> = (0..9).filter(|kind| self.kinds & (1 << kind) != 0).map(|kind| kind.to_string()).collect();
+            let kinds = |mask: u32| (0..32).filter(|i| mask & (1u32 << i) != 0).collect::<Vec<_>>();
             let line = format!(
-                "entities: own street, where the host's is drawn: {} of the game's own taken off in {} s; population types around the player: {}",
-                self.taken,
-                SWEEP_NOTE.as_secs(),
-                if kinds.is_empty() { "none".to_string() } else { kinds.join(" ") }
+                "entities: own street removed peds={} cars={} unconfirmed={} in {}s; types peds={:?} cars={:?}",
+                stats.removed[0], stats.removed[1], stats.failed, SWEEP_NOTE.as_secs(),
+                kinds(stats.kinds[0]), kinds(stats.kinds[1])
             );
-            if self.swept != line {
+            if self.swept != line || stats.removed != [0, 0] {
                 log_line(hook, &line);
                 self.swept = line;
             }
-            self.taken = 0;
-            self.kinds = 0;
+            *stats = Sweep::default();
             self.noted = now;
         }
     }
@@ -4700,7 +4748,7 @@ unsafe fn tick(
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
-    unsafe { neighbourhood.sweep(hook, cfg, ped, &made, now) };
+    unsafe { neighbourhood.sweep(hook, shared, cfg, ped, &made, now) };
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
         log_line(hook, &note);
