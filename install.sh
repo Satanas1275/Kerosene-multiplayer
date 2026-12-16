@@ -8,6 +8,7 @@
 #   ./install.sh --list     show what the mods folder holds
 #   ./install.sh --remove   take Multi.asi and Multi\ out again
 #   ./install.sh --run      install, then start the game (with the emulator)
+#   ./install.sh --solo     join the public lobby hosted by this game
 #   ./install.sh --bot CODE a virtual player joining lobby CODE (one game only)
 #   ./install.sh --check CODE  audit what the lobby's host sends (pass/fail)
 #
@@ -22,7 +23,7 @@ self=$(readlink -f "$0")
 root=$(dirname "$self")
 
 usage() {
-  echo "usage: install.sh [--prefix DIR] [--no-build|--run|--list|--remove|--bot CODE|--check CODE]"
+  echo "usage: install.sh [--prefix DIR] [--no-build|--run|--list|--remove|--solo|--bot CODE|--check CODE]"
 }
 
 prefix=${WINEPREFIX:-}
@@ -32,7 +33,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --prefix) prefix=${2:-}; shift 2 || { usage; exit 1; } ;;
     --bot|--check) code=${2:-}; action=$1; shift 2 || { usage; exit 1; } ;;
-    --no-build|--run|--list|--remove) action=$1; shift ;;
+    --no-build|--run|--list|--remove|--solo) action=$1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 1 ;;
   esac
@@ -62,6 +63,12 @@ if [ -z "$mods" ]; then
 fi
 
 case $action in
+  --solo)
+    options=()
+    if [ -n "${KM_BOT_CONTROL:-}" ]; then options=(--control "$KM_BOT_CONTROL"); fi
+    exec cargo run -q --locked --manifest-path "$root/Cargo.toml" --bin multiprobe -- \
+      --solo --status "$mods/Multi/status.ini" --seconds 86400 "${options[@]}"
+    ;;
   --bot)
     # The virtual player: it joins the lobby the game made and walks a ped
     # around your character, so one game is enough to see a remote player.

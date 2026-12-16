@@ -308,6 +308,33 @@ code on the other, each prints the other's ped), and it runs both natively
 (OpenSSL) and under Wine (SChannel), so the TLS path the game uses is the one
 that was tested:
 
+### Test appearances and shared cars with one game
+
+Host a public lobby with the updated mod, then run `./install.sh --solo` with
+the same Wine prefix. It reads the live room and node from `Multi/status.ini`.
+It stops when you leave or switch lobbies. It waits for one live host even
+if other people join. It never creates a room.
+
+On foot, face an open area. The bot stands three metres in front of you.
+Every minute it mirrors your character and clothes, switches to a different
+model at 15 seconds, and returns at 25 seconds. Change clothes to test an
+update on the same model. From 40 to 50 seconds it replays the previous
+appearance if it has seen one. Enter a car as driver and check that the bot
+sits beside you in the same car, stays seated while driving, then reappears
+on foot when you leave. The headless bot can verify packets. Check the
+game for the rendered result.
+
+For manual control, set `KM_BOT_CONTROL` to a local text file path before
+starting the solo check. Change the single word in it to `mirror`, `alternate`,
+`previous`, `outside` (step out while parked), `auto` or `stop`. The first
+three modes also work in a car. Use `mirror` to get back in.
+The direct command also supports `--room ID --node NODE` or `--join CODE`
+instead of `--status FILE`, plus `--alternate MODEL` and `--control FILE`.
+
+```sh
+cargo run --bin multiprobe -- --solo --status "$mods/Multi/status.ini" --seconds 1800
+```
+
 With the game running, `--bot` is the test that needs only one game. It joins
 the lobby the game created, reads where the game's player is from the relay,
 and walks the ped it stands in for in a slow circle around them, always facing

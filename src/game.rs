@@ -3371,6 +3371,7 @@ fn legs_step(
         peers.push((
             uid,
             Peer {
+                is_host: false,
                 name: name.to_string(),
                 p,
                 h,

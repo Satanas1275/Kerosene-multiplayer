@@ -781,6 +781,7 @@ fn handle(
             shared.upsert_peer(
                 &from,
                 Peer {
+                    is_host: state.from_host(),
                     name,
                     p: state.p,
                     h: state.h,
@@ -1138,6 +1139,9 @@ mod tests {
                 "r":"client","w":{"tm":[1,1],"wt":7,"wl":0}}"#,
         );
         handle(&shared, &client, &mut players, &mut ping, &log).unwrap();
+        let hosts: Vec<_> = shared.peers().into_iter()
+            .filter(|(_, peer)| peer.is_host).map(|(uid, _)| uid).collect();
+        assert_eq!(hosts, ["anon_host"]);
         assert_eq!(shared.world().unwrap().tm, [21, 40]); // unchanged
         assert_eq!(shared.peers().len(), 2);
     }

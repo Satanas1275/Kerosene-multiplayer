@@ -35,6 +35,7 @@ pub struct Local {
 /// Another player, as their packets describe them.
 #[derive(Debug, Clone)]
 pub struct Peer {
+    pub is_host: bool,
     pub name: String,
     pub p: [f32; 3],
     pub h: f32,
@@ -387,6 +388,7 @@ mod tests {
 
     fn peer(name: &str) -> Peer {
         Peer {
+            is_host: false,
             name: name.into(),
             p: [0.0; 3],
             h: 0.0,

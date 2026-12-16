@@ -111,12 +111,16 @@ impl Live {
              state={state}\n\
              role={}\n\
              node={}\n\
+             node_id={}\n\
+             room={}\n\
              code={}\n\
              players={players}\n\
              ping={}\n\
              note={}\n",
             one_line(&status.role),
             one_line(&status.node),
+            one_line(&status.node_id),
+            one_line(&status.room),
             one_line(&status.code),
             status.ping_ms,
             one_line(&status.note),
@@ -213,6 +217,14 @@ mod tests {
         assert!(text.contains("players=2\n"));
         assert!(text.contains("ping=48\n"));
         assert!(text.contains("note=Multi: lobby ABC234 second line\n"));
+
+        live.publish(&Status {
+            room: "public::abc".into(), node_id: "eu-1".into(), code: String::new(),
+            ..connected
+        }, 1);
+        let text = std::fs::read_to_string(&status).unwrap();
+        assert!(text.contains("room=public::abc\n"));
+        assert!(text.contains("node_id=eu-1\n"));
 
         live.publish(&Status { enabled: false, ..Status::default() }, 0);
         let text = std::fs::read_to_string(&status).unwrap();

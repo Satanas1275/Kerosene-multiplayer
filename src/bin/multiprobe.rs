@@ -2,6 +2,7 @@
 //! relay a fake ped, and print what arrives.
 //!
 //! ```text
+//! multiprobe --solo --status /path/to/Multi/status.ini --seconds 1800
 //! multiprobe --create --seconds 30
 //! multiprobe --create --public       # a listed lobby, no code
 //! multiprobe --join ABC123 --seconds 30
@@ -23,6 +24,9 @@
 //!
 //! It is what the integration test drives, and it runs both natively (OpenSSL)
 //! and under Wine (the SChannel path the game will use).
+
+#[path = "multiprobe/solo.rs"]
+mod solo;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,11 +67,15 @@ fn orbit_at(centre: [f32; 3], t: f32, radius: f32, turn: f32) -> ([f32; 3], f32)
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::default();
-    let mut seconds = 25u64;
+    let mut seconds = if args.iter().any(|a| a == "--solo") { 1800u64 } else { 25u64 };
     let mut code: Option<String> = None;
     let mut name = String::new();
     let mut bot = false;
     let mut drive = false;
+    let mut solo = false;
+    let mut status = None;
+    let mut control = None;
+    let mut alternate = model::key("g_m_m_guardia_00");
     let mut car: Option<String> = None;
     // How far the bot keeps from the game's player: three metres is the default
     // and walks through them; more is for watching without being walked into.
@@ -82,6 +90,10 @@ fn main() {
             args.get(i).cloned().unwrap_or_default()
         };
         match arg {
+            "--solo" => solo = true,
+            "--status" => status = Some(value()),
+            "--control" => control = Some(value()),
+            "--alternate" => alternate = model::key(&value()),
             "--create" => code = None,
             "--public" => cfg.lobby_public = true,
             "--join" => {
@@ -120,6 +132,28 @@ fn main() {
             }
         }
         i += 1;
+    }
+    if solo || status.is_some() || control.is_some() || args.iter().any(|a| a == "--alternate") {
+        let fail = |why: &str| -> ! {
+            eprintln!("solo: {why}");
+            std::process::exit(2)
+        };
+        if !solo || drive || bot || args.iter().any(|a| matches!(a.as_str(), "--create" | "--public")) {
+            fail("use --solo with --status FILE, --room ID or --join CODE, without --drive or --bot");
+        }
+        if let Some(path) = &status {
+            if code.is_some() { fail("--status selects the lobby automatically"); }
+            (cfg.lobby_room, cfg.node_id) = solo::read_room(std::path::Path::new(path))
+                .unwrap_or_else(|why| fail(&why));
+        }
+        if cfg.lobby_room.is_empty() == cfg.lobby_code.is_empty() {
+            fail("specify exactly one existing lobby");
+        }
+        if !away.is_finite() || alternate == 0 { fail("invalid distance or model"); }
+        cfg.name = if name.is_empty() { "sync-bot".into() } else { name };
+        cfg.enabled = true;
+        println!("solo: joining host room={} node={}", cfg.lobby_room, cfg.node_id);
+        return solo::run(cfg, seconds, status, control, alternate, away);
     }
     if bot && name.is_empty() {
         name = "bot".into();
@@ -169,21 +203,31 @@ fn main() {
     // The car model to report: the one given, else the last one the game's own
     // player was seen in (`--drive` without `--car`).
     let fixed = car.as_deref().map(model::key).filter(|key| *key != 0);
+    use std::hash::{BuildHasher, RandomState};
+    let bot_car_id = RandomState::new().hash_one(started).max(1);
     let mirrored = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let fiber = Arc::clone(&shared);
     let seen_car = Arc::clone(&mirrored);
+    let mut centre = None;
     std::thread::spawn(move || loop {
+        let peers = fiber.peers();
+        let followed = peers.first().map(|(_, peer)| peer);
+        // Keep the lap fixed when the game player enters the bot's own
+        // vehicle. Chasing its passenger would move the centre every packet.
+        if !drive || !peers.iter().any(|(_, p)| p.vehicle.is_some_and(|r| r.passenger && r.id == bot_car_id)) {
+            centre = followed.map(|peer| peer.p);
+        }
         let t = started.elapsed().as_secs_f32();
         if drive
             && fixed.is_none()
-            && let Some((_, peer)) = fiber.peers().first()
+            && let Some(peer) = followed
             && let Some(ride) = peer.vehicle
-            && ride.m != 0
+            && !ride.passenger && ride.m != 0
             && seen_car.swap(ride.m, std::sync::atomic::Ordering::Relaxed) != ride.m
         {
             println!("probe: the game's player is in 0x{:016X}, driving one", ride.m);
         }
-        let pose = match (bot, fiber.peers().first().map(|(_, peer)| peer.p)) {
+        let pose = match (bot, centre) {
             (true, Some(centre)) => Some(orbit_at(centre, t, away, turn)),
             (true, None) => None,
             (false, _) => Some((
@@ -202,6 +246,8 @@ fn main() {
             // `(-sin h, cos h)`, pointing the way it faces.
             p: [p[0] - 4.0 * h.sin(), p[1] + 4.0 * h.cos(), p[2]],
             h,
+            // Assign the bot its own stable vehicle ID so a human can board it.
+            id: bot_car_id,
             ..Ride::default()
         });
         fiber.set_local(pose.map(|(p, h)| Local {
