@@ -94,6 +94,7 @@ struct Hook {
     script_unregister: Option<FnScriptUnregister>,
     script_wait: FnScriptWait,
     native_init: FnNativeInit,
+    native_exists: Option<unsafe extern "system" fn(u64) -> i32>,
     native_push: FnNativePush,
     native_call: FnNativeCall,
     spawn_ped: FnSpawnPed,
@@ -126,6 +127,7 @@ impl Hook {
             script_register: unsafe { symbol(module, "scriptRegister") }?,
             script_unregister: unsafe { symbol(module, "scriptUnregister") },
             script_wait: unsafe { symbol(module, "scriptWait") }?,
+            native_exists: unsafe { symbol(module, "nativeExists") },
             native_init: unsafe { symbol(module, "nativeInit") }?,
             native_push: unsafe { symbol(module, "nativePush64") }?,
             native_call: unsafe { symbol(module, "nativeCall") }?,
@@ -174,7 +176,10 @@ impl Entity {
     }
 }
 
+mod wardrobe;
+
 mod id {
+    pub const IS_MODEL_A_PED: u64 = 0x292E82253C0F6216;
     pub const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
     pub const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
     pub const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
@@ -1855,7 +1860,7 @@ mod create {
     /// The game's image base, through ViceHook's own `getGameBase`: the game is
     /// not this process's main module, so the module list cannot find it.
     /// 0 when the export is not there.
-    unsafe fn game_base() -> u64 {
+    pub(super) unsafe fn game_base() -> u64 {
         let name: Vec<u16> = "ViceHook.dll".encode_utf16().chain(Some(0)).collect();
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
         if module.is_null() {
@@ -3372,6 +3377,7 @@ fn legs_step(
                 hp: 200,
                 alive: true,
                 seen: clock + Duration::from_secs_f32(stamp),
+                look: None,
                 vehicle: None,
                 gun: Gun::default(),
             },
@@ -3725,6 +3731,13 @@ unsafe fn ride_along(
 
 /// A remote player drawn in this world.
 struct Puppet {
+    requested_model: u64,
+    valid_model: bool,
+    drawn_model: u64,
+    outfit: Option<crate::appearance::Outfit>,
+    dress_at: Instant,
+    dress_tries: u8,
+    dress_cursor: usize,
     entity: Entity,
     p: [f32; 3],
     h: f32,
@@ -4510,11 +4523,12 @@ unsafe extern "system" fn script_main() {
     let mut spawner = create::Spawner::new();
     log_line(
         hook,
-        &format!("remote peds: {} (0x{:016X})", cfg.ped_model, models.key()),
+        &format!("fallback ped: {} (0x{:016X})", cfg.ped_model, models.key()),
     );
 
     let mut puppets: HashMap<String, Puppet> = HashMap::new();
     let mut applied = Applied::new();
+    let mut wardrobe = unsafe { wardrobe::Wardrobe::new(hook, Instant::now()) };
     let mut neighbourhood = Neighbourhood::new();
     let mut combat = Gunplay::new();
     let mut legs_test = LegsTest::new(Instant::now());
@@ -4533,6 +4547,7 @@ unsafe extern "system" fn script_main() {
                 &mut spawner,
                 &mut puppets,
                 &mut applied,
+                &mut wardrobe,
                 &mut neighbourhood,
                 &mut combat,
                 &mut legs_test,
@@ -4559,6 +4574,7 @@ unsafe fn tick(
     spawner: &mut create::Spawner,
     puppets: &mut HashMap<String, Puppet>,
     applied: &mut Applied,
+    wardrobe: &mut wardrobe::Wardrobe,
     neighbourhood: &mut Neighbourhood,
     combat: &mut Gunplay,
     legs_test: &mut LegsTest,
@@ -4590,6 +4606,7 @@ unsafe fn tick(
             hp,
             alive: !dead && hp > 0,
             at: now,
+            look: unsafe { wardrobe.capture(hook, ped, now) },
             vehicle,
             gun,
         }));
@@ -4677,6 +4694,13 @@ unsafe fn tick(
                 }))
         });
         let puppet = puppets.entry(uid.clone()).or_insert(Puppet {
+            requested_model: 0,
+            valid_model: false,
+            drawn_model: 0,
+            outfit: None,
+            dress_at: now,
+            dress_tries: 0,
+            dress_cursor: 0,
             entity: Entity::default(),
             p: peer.p,
             h: peer.h,
@@ -4736,18 +4760,35 @@ unsafe fn tick(
         if waiting {
             continue;
         }
+        let far_copy = is_far_copy(uid);
+        let requested = peer.look.map_or(0, |look| look.model);
+        if puppet.requested_model != requested {
+            puppet.requested_model = requested;
+            puppet.valid_model = requested != 0
+                && unsafe { cell(hook, id::IS_MODEL_A_PED, &[requested]) } & 0xff != 0;
+        }
+        let (key, streamed) = if far_copy {
+            let key = model::key_of(LEGS_STREET_MODEL).unwrap_or(0);
+            (key, unsafe { neighbourhood.stream.ready(hook, key, now) })
+        } else if puppet.valid_model && unsafe { neighbourhood.stream.ready(hook, requested, now) } {
+            (requested, true)
+        } else {
+            // Keep the existing double while the new model streams.
+            (models.key(), ready)
+        };
+        let swap = puppet.entity.valid() && puppet.drawn_model != key && streamed
+            && (!puppet.valid_model || key == requested);
+        if swap {
+            unsafe {
+                drop_guide(hook, puppet.entity, puppet.guide.take());
+                delete(hook, puppet.entity);
+            }
+            puppet.entity = Entity::default();
+            puppet.retry = now;
+            puppet.seat_at = now;
+        }
         if !puppet.entity.valid() {
-            // A guide outlives no double: a new one gets a new guide.
             unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
-            // The legs test's far copy is made of a street model of its own;
-            // every other double of the model remote players are drawn with.
-            let far_copy = is_far_copy(uid);
-            let (key, streamed) = if far_copy {
-                let key = model::key_of(LEGS_STREET_MODEL).unwrap_or(0);
-                (key, unsafe { neighbourhood.stream.ready(hook, key, now) })
-            } else {
-                (models.key(), ready)
-            };
             if streamed && now >= puppet.retry {
                 puppet.retry = now + Duration::from_secs(3);
                 match spawner.ped(hook, key, peer.p, peer.h) {
@@ -4758,6 +4799,12 @@ unsafe fn tick(
                             give_gait(hook, entity);
                         }
                         puppet.entity = entity;
+                        puppet.drawn_model = key;
+                        puppet.gun = 0;
+                        puppet.gun_at = now;
+                        puppet.outfit = None;
+                        puppet.dress_at = now + Duration::from_millis(400);
+                        puppet.dress_tries = 0;
                         puppet.p = peer.p;
                         puppet.h = peer.h;
                         puppet.glide = Glide::new(peer.p, peer.h, now);
@@ -4779,7 +4826,9 @@ unsafe fn tick(
                         spawn_note(hook, &format!("ped for {}: {why}", peer.name));
                         // The far copy's model is not the one other players
                         // are drawn with: its refusal says nothing about that.
-                        if !far_copy
+                        if key == requested && key != models.key() {
+                            puppet.valid_model = false;
+                        } else if !far_copy
                             && let Some(note) = models.refused(now)
                         {
                             log_line(hook, &note);
@@ -4787,8 +4836,8 @@ unsafe fn tick(
                     }
                 }
             }
-            // Seat a newly spawned passenger before the next physics step.
-            if target.is_none() || !puppet.entity.valid() {
+            // Seat a newly spawned occupant before the next physics step.
+            if (target.is_none() && puppet.ride.is_none()) || !puppet.entity.valid() {
                 continue;
             }
             puppet.seat_at = now;
@@ -4818,6 +4867,27 @@ unsafe fn tick(
             // The probe gives the copies their orders, and nothing else moves
             // them until it is over.
             continue;
+        }
+        if requested != 0 && puppet.drawn_model == requested
+            && let Some(outfit) = peer.look.and_then(|look| look.outfit)
+        {
+            if puppet.outfit != Some(outfit) {
+                puppet.outfit = Some(outfit);
+                puppet.dress_cursor = 0;
+                puppet.dress_tries = 0;
+                puppet.dress_at = now + Duration::from_millis(350);
+            }
+            if now >= puppet.dress_at {
+                let done = unsafe {
+                    wardrobe.dress(hook, puppet.entity, outfit, &mut puppet.dress_cursor)
+                };
+                puppet.dress_tries = puppet.dress_tries.saturating_add(1);
+                puppet.dress_at = now + if done || puppet.dress_tries >= 12 {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_millis(300)
+                };
+            }
         }
         // The gun this player is carrying, in the puppet's hands: what is
         // pointed at you across the street is what their game says is there.

@@ -455,6 +455,8 @@ fn relay(
     let period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
     let ent_period = Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
     let mut next_state = Instant::now();
+    let mut next_look = next_state;
+    let mut last_look = None;
     let mut next_entities = Instant::now();
     let mut next_ping = Instant::now();
     let mut ping_ms = 0u32;
@@ -468,6 +470,11 @@ fn relay(
             if let Some(local) = shared.local() {
                 let mut packet =
                     State::alive(me, local.p, local.h, local.hp, local.alive).owned_by(role);
+                if local.look != last_look || now >= next_look {
+                    packet.look = local.look;
+                    last_look = local.look;
+                    next_look = now + Duration::from_secs(2);
+                }
                 // A player in a car sends the car, not just where he is in it:
                 // the other side then draws a car instead of a pedestrian
                 // chasing one at walking speed.
@@ -780,6 +787,7 @@ fn handle(
                     hp: state.hp,
                     alive: state.a,
                     seen: Instant::now(),
+                    look: state.look,
                     vehicle: state.ride(),
                     gun: state.g.unwrap_or_else(Gun::default),
                 },
@@ -1062,6 +1070,29 @@ mod tests {
 
     fn relay_of(from: &str, data: &str) -> String {
         format!(r#"{{"v":1,"op":"data_relay","payload":{{"from":"{from}","data":{data}}}}}"#)
+    }
+
+    #[test]
+    fn each_player_keeps_their_look_between_updates() {
+        let shared = Shared::new();
+        let mut players = Vec::new();
+        let mut ping = 0;
+        let log: Log = Arc::new(|_| {});
+        let mut send = |uid: &str, data: &str| {
+            handle(&shared, &relay_of(uid, data), &mut players, &mut ping, &log).unwrap();
+        };
+        send("p", r#"{"t":"s","look":{"model":"AB","outfit":"1111222233334444"}}"#);
+        send("q", r#"{"t":"s","look":{"model":"10"}}"#);
+        send("p", r#"{"t":"s","p":[5,1,2]}"#);
+        let look = |id: &str| shared.peers().into_iter().find(|(uid, _)| uid == id).unwrap().1.look;
+        assert_eq!(look("p").unwrap().model, 0xab);
+        assert_eq!(look("p").unwrap().outfit.unwrap().0[0], 0x1111222233334444);
+        assert_eq!(look("q").unwrap().model, 0x10);
+        send("p", r#"{"t":"s","look":{"model":"CD"}}"#);
+        assert!(look("p").unwrap().outfit.is_none());
+        shared.drop_peer("p");
+        send("p", r#"{"t":"s"}"#);
+        assert!(look("p").is_none());
     }
 
     #[test]

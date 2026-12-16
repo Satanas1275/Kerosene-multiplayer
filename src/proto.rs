@@ -332,6 +332,8 @@ pub struct Ride {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<crate::appearance::Appearance>,
     pub t: String,
     #[serde(default)]
     pub n: String,

@@ -25,6 +25,7 @@ pub struct Local {
     pub hp: i32,
     pub alive: bool,
     pub at: Instant,
+    pub look: Option<crate::appearance::Appearance>,
     /// The car this player is sitting in, when it is in one.
     pub vehicle: Option<Ride>,
     /// The gun in this player's hands, and whether it is firing.
@@ -40,6 +41,7 @@ pub struct Peer {
     pub hp: i32,
     pub alive: bool,
     pub seen: Instant,
+    pub look: Option<crate::appearance::Appearance>,
     /// The car this peer is sitting in, when the packet said it was in one.
     pub vehicle: Option<Ride>,
     /// The gun this peer has in hand, as their own game read it.
@@ -336,8 +338,11 @@ impl Shared {
         }
     }
 
-    pub fn upsert_peer(&self, uid: &str, peer: Peer) {
+    pub fn upsert_peer(&self, uid: &str, mut peer: Peer) {
         if let Ok(mut peers) = self.peers.lock() {
+            if peer.look.is_none() {
+                peer.look = peers.get(uid).and_then(|old| old.look);
+            }
             peers.insert(uid.to_string(), peer);
         }
     }
@@ -388,6 +393,7 @@ mod tests {
             hp: 100,
             alive: true,
             seen: Instant::now(),
+            look: None,
             vehicle: None,
             gun: Gun::default(),
         }
@@ -502,6 +508,7 @@ mod tests {
             hp: 200,
             alive: true,
             at: Instant::now(),
+            look: None,
             vehicle: None,
             gun: Gun::default(),
         }));

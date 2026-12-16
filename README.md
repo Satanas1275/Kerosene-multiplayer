@@ -37,7 +37,7 @@ one.
 
 Prerequisites: ViceHook.dll already installed in that mods folder (it comes
 with Kerosene), a Rust toolchain with the `x86_64-pc-windows-msvc` target, and
-an MSVC SDK for `lld-link` — taken from `$KM_MSVC_SYSROOT`, or from the
+`clang-cl` and an MSVC SDK for `lld-link` — taken from `$KM_MSVC_SYSROOT`, or from the
 emulator's `deps/msvc`, two directories up when this checkout sits in its
 `apps/` (or beside it, standalone). The prefix is `$WINEPREFIX` or
 `--prefix DIR`: for the emulator in `VIctory-xmem-kerosene/`, that is
@@ -119,13 +119,21 @@ either file by hand does the same thing.
 |---|---|
 | Position, heading | 20 times a second (`sync_hz`), walked frame by frame between the last two packets |
 | Health, alive/dead | each packet |
-| Remote player | a ped of `ped_model` (the protagonist by default), invincible, drawn along the segment its two last packets describe instead of jumping at each one |
+| Remote player | each player’s own character model, with `ped_model` as fallback |
+| Appearance | clothing, accessories and hair on game build 1.0.2.1, sampled twice per second and sent on change and every two seconds |
 | A player in a car | the car crosses over with them: model, position and heading in the packet, rebuilt and driven on the other side |
 | Clock, weather, wanted level | read in the host's game, in every packet, applied by the clients |
 | Host / client | the player who created the lobby owns the world; the status line says which one it is |
 | Pedestrians and vehicles near the host | its own nearby list, 24 nearest within `ent_radius`, `ent_hz` times a second, rebuilt as puppets |
 | Their gait and their drivers | every replicated ped walks its own way with `TASK_GO_STRAIGHT_TO_COORD`, every replicated car holds a driver who drives it with `TASK_VEHICLE_DRIVE_TO_COORD` (`peds_walk`, `drivers`) |
 | Not (yet) | weapons, damage, what the peds and the drivers decide on their own, the mission and the story |
+
+Both players need the updated Multi.asi for appearance sync. The adapter in
+`native/metaped.cpp` uses Kerosene’s wardrobe routines (see `native/LICENSE-Kerosene`).
+It copies up to 32 distinct wearable items per outfit. Story pieces without a
+loadable key may retain the model’s default appearance. If the game build or
+clothing routines are unsupported, only the player model is synchronized.
+Changing an outfit does not write to the local player’s wardrobe or save.
 
 The **host's game is the clock, the sky and the police for everybody**: it reads
 `GET_CLOCK_HOURS` / `GET_CLOCK_MINUTES`, `GET_NEXT_WEATHER_TYPE_HASH_NAME` and

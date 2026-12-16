@@ -124,6 +124,7 @@ if [ "$action" != "--no-build" ]; then
   fi
   echo "building kerosene_multi.dll (x86_64-pc-windows-msvc, release)..."
   # cargo and lld-link split these on whitespace, so a space in the path breaks /winsysroot.
+  export KM_MSVC_SYSROOT="$sdk"
   export CARGO_BUILD_TARGET=x86_64-pc-windows-msvc
   export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link

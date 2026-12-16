@@ -210,6 +210,7 @@ fn main() {
             hp: 200,
             alive: true,
             at: Instant::now(),
+            look: None,
             vehicle,
             gun: Gun::default(),
         }));

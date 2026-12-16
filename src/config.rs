@@ -32,7 +32,7 @@ pub struct Config {
     pub node_id: String,
     /// State packets per second (1..=30).
     pub sync_hz: u32,
-    /// The ped remote players are drawn with: a name or `0x…` key.
+    /// Fallback ped for remote players: a name or `0x…` key.
     pub ped_model: String,
     /// Draw the status line and the player list.
     pub hud: bool,
