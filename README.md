@@ -17,6 +17,14 @@ police and the time of day are the same on every screen. Each client stays the
 only authority on its own ped; nobody is authoritative on the pedestrians, the
 traffic or the story, which each game simulates from its own save.
 
+## Installing the release ZIP
+
+Close the game. Install Kerosene 0.10.0-alpha or newer with ViceHook.
+Copy `Multi.asi` directly into `%LOCALAPPDATA%\victory\mods`. On a fresh
+install also copy `Multi/settings.ini` into the corresponding subfolder.
+When upgrading, keep your settings. Update everyone in the lobby to 1.2.0
+for shared cars and appearance sync. Continue at step 2 below.
+
 ## Playing
 
 1. `./install.sh` builds and installs `Multi.asi` + `Multi/settings.ini` in the
@@ -121,7 +129,7 @@ either file by hand does the same thing.
 | Health, alive/dead | each packet |
 | Remote player | each player’s own character model, with `ped_model` as fallback |
 | Appearance | clothing, accessories and hair on game build 1.0.2.1, sampled twice per second and sent on change and every two seconds |
-| A player in a car | the car crosses over with them: model, position and heading in the packet, rebuilt and driven on the other side |
+| A player in a car | the driver moves one shared vehicle and passengers reference its ID |
 | Clock, weather, wanted level | read in the host's game, in every packet, applied by the clients |
 | Host / client | the player who created the lobby owns the world; the status line says which one it is |
 | Pedestrians and vehicles near the host | its own nearby list, 24 nearest within `ent_radius`, `ent_hz` times a second, rebuilt as puppets |
@@ -219,18 +227,17 @@ natives are per-frame, so the client's city comes back by itself the moment the
 host goes quiet, and a player alone in a lobby keeps their own world. Set it to
 1 to keep both cities, at the price of seeing the host's cars and peds twice.
 
-## Your own car
+## Shared cars
 
-When the local ped is sitting in a vehicle (`IS_PED_IN_ANY_VEHICLE` /
-`GET_VEHICLE_PED_IS_USING`), the packet says which car it is and where that car
-is: `v` carries the game's model key, the position and the heading. The other
-side makes that model, seats your puppet in the driver's seat with
-`SET_PED_INTO_VEHICLE`, and eases the car onto the packets — aimed at where the
-car is going (last packet plus the speed the last two packets imply), not where
-it was, so four packets a second do not read as four jumps. Getting out deletes
-the car and puts the ped back on its own feet. The pragmatic part: the wheels do
-not spin and the engine is not the one you hear, because the car is placed
-rather than physically driven — but it is in the right place, on both screens.
+The driver sends the vehicle ID, model, position and heading. Each other game
+creates one copy and moves it between updates. When you board another player's
+car, your game sends a passenger reference to that same vehicle. The driver
+sees you in their car. A passenger leaving the car only releases their seat.
+
+If the passenger packet arrives before the driver or the car finishes loading,
+the passenger waits for the matching vehicle. Two cars of the same model can
+park together without sharing an ID. The exact passenger seat may differ
+between games.
 
 This is also why a stolen car used to look like a teleporting pedestrian: only
 the ped crossed over, it was tasked to walk after a car doing 30 m/s it could
