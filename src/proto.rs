@@ -313,6 +313,12 @@ impl Shot {
 /// side's screen, not a pedestrian running after it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ride {
+    /// Opaque, scoped to a driver process and vehicle. Zero denotes a legacy car.
+    #[serde(default, with = "u64hex")]
+    pub id: u64,
+    /// On the wire this is encoded by the enclosing State field.
+    #[serde(skip)]
+    pub passenger: bool,
     /// The game's model key of the vehicle (`GET_ENTITY_MODEL`).
     #[serde(default, with = "u64hex")]
     pub m: u64,
@@ -344,9 +350,18 @@ pub struct State {
     /// The car this player is in, when it is in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<Ride>,
+    /// Older clients must never interpret a passenger as another driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passenger: Option<Ride>,
     /// The gun in this player's hands, when they have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub g: Option<Gun>,
+}
+
+impl Ride {
+    pub fn carries(&self, rider: Ride) -> bool {
+        !self.passenger && rider.passenger && self.id != 0 && self.id == rider.id && self.m == rider.m
+    }
 }
 
 impl State {
@@ -368,7 +383,8 @@ impl State {
 
     /// Attaches the car this player is sitting in, when it is in one.
     pub fn with_ride(mut self, ride: Ride) -> State {
-        self.v = Some(ride);
+        self.v = (!ride.passenger).then_some(ride);
+        self.passenger = ride.passenger.then_some(ride);
         self
     }
 
@@ -383,7 +399,7 @@ impl State {
 
     /// The car this player is sitting in, if any.
     pub fn ride(&self) -> Option<Ride> {
-        self.v
+        self.passenger.map(|ride| Ride { passenger: true, ..ride }).or(self.v)
     }
 
     /// The gun this player has in hand; bare hands when the packet has none.
@@ -470,7 +486,7 @@ mod tests {
     fn a_model_key_crosses_the_relay_as_text() {
         // The relay rounds a big JSON number through a double; a hex string is
         // the same key on both sides.
-        let car = Ride { m: 0x4892_BE1F_9E76_DE37, p: [1.0, 2.0, 3.0], h: 0.5 };
+        let car = Ride { m: 0x4892_BE1F_9E76_DE37, p: [1.0, 2.0, 3.0], h: 0.5, ..Ride::default() };
         let text = serde_json::to_string(&car).unwrap();
         assert!(text.contains("\"m\":\"4892BE1F9E76DE37\""), "{text}");
         let back: Ride = serde_json::from_str(&text).unwrap();
@@ -486,13 +502,28 @@ mod tests {
 
     #[test]
     fn a_packet_carries_the_car_the_player_is_in() {
-        let car = Ride { m: 0x1234, p: [1.0, 2.0, 3.0], h: 0.5 };
+        let car = Ride { m: 0x1234, p: [1.0, 2.0, 3.0], h: 0.5, ..Ride::default() };
         let s = State::alive("a", [1.0, 2.0, 3.0], 0.5, 200, true).with_ride(car);
         let back: State = serde_json::from_value(s.value()).unwrap();
         assert_eq!(back.ride(), Some(car));
         // On foot there is no car, and nothing is spent saying so.
         let foot = State::alive("a", [0.0; 3], 0.0, 200, true);
         assert!(!foot.value().as_object().unwrap().contains_key("v"));
+    }
+
+    #[test]
+    fn passenger_references_only_the_original_car() {
+        let car = Ride { id: u64::MAX, m: 42, ..Ride::default() };
+        let passenger = Ride { passenger: true, p: [50.0; 3], ..car };
+        let packet = State::alive("p", [0.0; 3], 0.0, 100, true).with_ride(passenger).value();
+        assert!(packet.get("v").is_none());
+        let rider = serde_json::from_value::<State>(packet).unwrap().ride().unwrap();
+        assert_eq!(rider, passenger);
+        assert!(car.carries(rider));
+        assert!(!Ride { id: 2, ..car }.carries(rider));
+        assert!(!Ride { m: 3, ..car }.carries(rider));
+        assert!(!rider.carries(rider));
+        assert!(!Ride { id: 0, ..car }.carries(Ride { id: 0, ..rider }));
     }
 
     #[test]

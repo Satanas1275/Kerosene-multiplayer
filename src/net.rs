@@ -780,7 +780,7 @@ fn handle(
                     hp: state.hp,
                     alive: state.a,
                     seen: Instant::now(),
-                    vehicle: state.v,
+                    vehicle: state.ride(),
                     gun: state.g.unwrap_or_else(Gun::default),
                 },
             );
@@ -1062,6 +1062,26 @@ mod tests {
 
     fn relay_of(from: &str, data: &str) -> String {
         format!(r#"{{"v":1,"op":"data_relay","payload":{{"from":"{from}","data":{data}}}}}"#)
+    }
+
+    #[test]
+    fn passenger_relay_then_exit_keeps_the_driver() {
+        let shared = Shared::new();
+        let mut players = Vec::new();
+        let mut ping = 0;
+        let log: Log = Arc::new(|_| {});
+        let mut send = |uid: &str, data: &str| {
+            handle(&shared, &relay_of(uid, data), &mut players, &mut ping, &log).unwrap();
+        };
+        send("p", r#"{"t":"s","n":"b","passenger":{"m":42,"id":"AB"}}"#);
+        send("d", r#"{"t":"s","n":"a","v":{"m":42,"id":"AB"}}"#);
+        let peers = shared.peers();
+        let driver = peers[0].1.vehicle.unwrap();
+        assert!(driver.carries(peers[1].1.vehicle.unwrap()));
+        send("p", r#"{"t":"s","n":"b"}"#);
+        let peers = shared.peers();
+        assert_eq!(peers[0].1.vehicle, Some(driver));
+        assert_eq!(peers[1].1.vehicle, None);
     }
 
     #[test]

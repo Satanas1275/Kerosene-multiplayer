@@ -202,6 +202,7 @@ fn main() {
             // `(-sin h, cos h)`, pointing the way it faces.
             p: [p[0] - 4.0 * h.sin(), p[1] + 4.0 * h.cos(), p[2]],
             h,
+            ..Ride::default()
         });
         fiber.set_local(pose.map(|(p, h)| Local {
             p,

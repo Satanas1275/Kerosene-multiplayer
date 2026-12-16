@@ -1383,13 +1383,24 @@ unsafe fn vehicle_in(hook: &Hook, ped: Entity) -> Option<Entity> {
 }
 
 /// The car this player is sitting in, as it goes on the wire.
-unsafe fn ride_of(hook: &Hook, ped: Entity) -> Option<Ride> {
-    let car = unsafe { vehicle_in(hook, ped) }?;
+unsafe fn ride_of(hook: &Hook, car: Entity, puppets: &HashMap<String, Puppet>) -> Option<Ride> {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::OnceLock;
+    static IDS: OnceLock<RandomState> = OnceLock::new();
     let m = unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) };
     if m == 0 {
         return None;
     }
-    Some(Ride { m, p: unsafe { coords(hook, car) }, h: unsafe { heading(hook, car) } })
+    // A replica has exactly one owner. Echo its network ID, never its local handle.
+    let owner = puppets.values().find(|puppet| puppet.ride == Some(car));
+    let id = match owner {
+        Some(driver) => driver.ride_id,
+        None => IDS.get_or_init(RandomState::new).hash_one(car.cells()).max(1),
+    };
+    Some(Ride {
+        id, passenger: owner.is_some(), m,
+        p: unsafe { coords(hook, car) }, h: unsafe { heading(hook, car) },
+    })
 }
 
 /// Turns a replicated car's engine over, so it idles, revs and sounds like the
@@ -3622,13 +3633,15 @@ unsafe fn ride_along(
     // FALSE while the car's model is not in memory: the caller then draws the
     // player on foot, because a double left frozen beside a car that never
     // streamed is worse than one walking where the packets put them.
-    if puppet.ride_model != 0 && puppet.ride_model != ride.m {
+    debug_assert!(!ride.passenger);
+    if puppet.ride_model != 0 && (puppet.ride_model != ride.m || puppet.ride_id != ride.id) {
         // Another car: the old one is not this player's any more.
         if let Some(car) = puppet.ride.take() {
             unsafe { delete(hook, car) };
         }
     }
     puppet.ride_model = ride.m;
+    puppet.ride_id = ride.id;
     // The game forgets what it streams out: a car that is gone is made again.
     if let Some(car) = puppet.ride
         && !unsafe { exists(hook, car) }
@@ -3732,7 +3745,11 @@ struct Puppet {
     mode: u8,
     /// When what the engine says the double is doing is next written down.
     note_at: Instant,
-    /// The car this player is sitting in, when one was made for it.
+    /// Borrowed passenger car. Never move or delete it on behalf of this ped.
+    borrowed: Option<Entity>,
+    passenger_seat: i32,
+    ride_id: u64,
+    /// Only the driver owns a replica.
     ride: Option<Entity>,
     /// The model that car was made of, so a different car replaces it.
     ride_model: u64,
@@ -4553,14 +4570,16 @@ unsafe fn tick(
     let mut gun = Gun::default();
     // The same player, when alive and on foot: who the legs test is laid for.
     let mut on_foot = None;
+    let mut local_car = None;
     if ped.valid() {
         let p = unsafe { coords(hook, ped) };
         let h = unsafe { heading(hook, ped) };
         let hp = unsafe { health(hook, ped) };
         let dead = unsafe { dead_or_dying(hook, ped) };
-        // A player in a car owns that car too: it crosses over with him, and
-        // the other side drives it instead of watching a ped chase it.
-        let vehicle = unsafe { ride_of(hook, ped) };
+        local_car = unsafe { vehicle_in(hook, ped) }.and_then(|car| {
+            unsafe { ride_of(hook, car, puppets) }.map(|ride| (ride, car))
+        });
+        let vehicle = local_car.map(|(ride, _)| ride);
         gun = unsafe { gun_of(hook, ped) };
         if vehicle.is_none() && !dead {
             on_foot = Some((p, h));
@@ -4642,6 +4661,21 @@ unsafe fn tick(
     // Until its probe is over, the legs test's copies are the probe's.
     let probing = cfg.legs_test != 0 && legs_test.line.is_some() && legs_test.tour_from.is_none();
     for (uid, peer) in &peers {
+        // Resolve only a current driver's actual vehicle. If the driver packet
+        // or model is late, wait instead of spawning a second car or walking
+        // the passenger through the driver's position.
+        let passenger = peer.vehicle.filter(|ride| ride.passenger);
+        let target = passenger.and_then(|rider| {
+            local_car.filter(|(ride, _)| ride.carries(rider)).map(|(_, car)| car)
+                .or_else(|| peers.iter().find_map(|(driver, state)| {
+                    let ride = state.vehicle?;
+                    if !ride.carries(rider) {
+                        return None;
+                    }
+                    let owner = puppets.get(driver)?;
+                    (owner.ride_id == ride.id && owner.ride_model == ride.m).then_some(owner.ride)?
+                }))
+        });
         let puppet = puppets.entry(uid.clone()).or_insert(Puppet {
             entity: Entity::default(),
             p: peer.p,
@@ -4657,6 +4691,9 @@ unsafe fn tick(
             note_at: now,
             ride: None,
             ride_model: 0,
+            ride_id: 0,
+            borrowed: None,
+            passenger_seat: 0,
             to: peer.p,
             to_h: peer.h,
             seen_at: now,
@@ -4675,6 +4712,30 @@ unsafe fn tick(
             aloft_lines: 0,
             aloft_unsaid: 0,
         });
+        if passenger.is_some() && let Some(car) = puppet.ride.take() {
+            unsafe { delete(hook, car) };
+            puppet.ride_model = 0;
+        }
+        let waiting = passenger.is_some() && target.is_none();
+        if puppet.borrowed != target || (waiting && puppet.entity.valid()) {
+            // Recreate just the double on exit. Moving a seated ped can move
+            // the entire borrowed car, including the local player.
+            if puppet.borrowed.is_some() || waiting {
+                unsafe {
+                    drop_guide(hook, puppet.entity, puppet.guide.take());
+                    delete(hook, puppet.entity);
+                }
+                puppet.entity = Entity::default();
+                puppet.gun = 0;
+                puppet.retry = now;
+            }
+            puppet.borrowed = target;
+            puppet.seat_at = now;
+            puppet.passenger_seat = 0;
+        }
+        if waiting {
+            continue;
+        }
         if !puppet.entity.valid() {
             // A guide outlives no double: a new one gets a new guide.
             unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
@@ -4726,7 +4787,11 @@ unsafe fn tick(
                     }
                 }
             }
-            continue;
+            // Seat a newly spawned passenger before the next physics step.
+            if target.is_none() || !puppet.entity.valid() {
+                continue;
+            }
+            puppet.seat_at = now;
         }
         // One packet is one thing to copy: between two of them the puppet walks,
         // or the car drives, on its own, so nothing is touched.
@@ -4765,6 +4830,19 @@ unsafe fn tick(
                     &format!("{} carries 0x{:08X}", peer.name, peer.gun.w),
                 );
             }
+        }
+        if let Some(car) = target {
+            puppet.stride = None;
+            unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
+            if now >= puppet.seat_at {
+                puppet.seat_at = now + Duration::from_millis(500);
+                if unsafe { exists(hook, car) && vehicle_in(hook, puppet.entity) != Some(car) } {
+                    // Try the front passenger seat first, then the back if occupied.
+                    unsafe { sit_in(hook, puppet.entity, car, puppet.passenger_seat) };
+                    puppet.passenger_seat = (puppet.passenger_seat + 1) % 3;
+                }
+            }
+            continue;
         }
         if let Some(ride) = peer.vehicle {
             // This player is in a car: the car is what moves and the puppet
