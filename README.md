@@ -321,7 +321,7 @@ Run `cargo run --release --bin multiprobe -- --world-host`. The bot creates
 a private lobby for two and prints its code. Use `--public` for a listed room,
 `--node ID` to choose a node or `--seconds N` to change the 30-minute limit.
 Join as a client with `entities=1` and `local_population=0`. Stand on foot on
-flat ground facing at least 25 metres of open space before joining. The scene
+flat ground facing at least 40 metres of open space before joining. The scene
 stays at the first live client's initial position and orientation.
 
 | Seconds | Host street | Check on the client |
@@ -333,7 +333,7 @@ stays at the first live client's initial position and orientation.
 | 65–80 | Five actors again | The street is rebuilt. |
 | 80–95 | Street packets stop | Replicas expire and local spawning resumes after the client timeout. |
 
-The cycle repeats. Cars use Banshee and Buffalo models. Drivers added by the
+The cycle repeats. The Banshee and Buffalo drive opposite each other around a 20 m diameter loop at 5 m/s. Pedestrians walk 20 m across the foreground. Drivers added by the
 client are separate from the five replicated entities. Mission entities and
 recent player vehicles can stay. Pass `--client-log /path/to/ViceHook.log`
 to follow new client counts and sweep messages from a local game. Counts

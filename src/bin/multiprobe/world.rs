@@ -48,17 +48,17 @@ impl Scene {
         }
         let h = self.heading;
         let mut list = Vec::with_capacity(5);
-        // Keep the remaining ped and car in the same lanes across phase changes.
+        // Three parallel 20 m walks, at 1.6 m/s with staggered turns.
         for (i, key) in ["g_m_m_guardia_00", "a_f_o_beach_00", "g_f_m_guardia_00"]
             .iter()
             .enumerate()
         {
-            let a = t * 0.6 + i as f32;
-            let right = (i as f32 - 1.) * 6. + 2. * a.sin();
-            let facing = h - a.cos().signum() * std::f32::consts::FRAC_PI_2;
+            let progress = (t * 1.6 + i as f32 * 13.).rem_euclid(40.);
+            let right = 10. - (progress - 20.).abs();
+            let facing = h + if progress < 20. { -1. } else { 1. } * std::f32::consts::FRAC_PI_2;
             let mut ped = Seen::ped(
                 model::key(key),
-                self.point(right, 9.),
+                self.point(right, 7. + 2. * i as f32),
                 facing.rem_euclid(std::f32::consts::TAU),
             );
             ped.hp = 200;
@@ -67,13 +67,18 @@ impl Scene {
                 break;
             }
         }
-        list.push(Seen::vehicle(
-            model::key("banshee"),
-            self.point(-7., 18.),
-            h,
-        ));
-        if stage == Phase::Full {
-            list.push(Seen::vehicle(model::key("buffalo"), self.point(7., 18.), h));
+        // Opposite points on one loop, behind the pedestrians. Tangent heading
+        // matches the game's forward vector (-sin h, cos h).
+        for (i, key) in ["banshee", "buffalo"].iter().enumerate() {
+            let a = t * 0.5 + i as f32 * std::f32::consts::PI;
+            list.push(Seen::vehicle(
+                model::key(key),
+                self.point(10. * a.cos(), 25. + 10. * a.sin()),
+                (h + a).rem_euclid(std::f32::consts::TAU),
+            ));
+            if stage == Phase::Reduced {
+                break;
+            }
         }
         Some(list)
     }
@@ -246,7 +251,7 @@ mod tests {
         assert_eq!(tracker.step(&full).len(), 5);
         let moved = frame(11);
         assert_ne!(moved[0].p, full[0].p);
-        assert_eq!(moved[3].p, full[3].p);
+        assert_ne!(moved[3].p, full[3].p);
         assert!(
             tracker
                 .step(&moved)
@@ -282,6 +287,30 @@ mod tests {
     }
 
     #[test]
+    fn cars_keep_separation_and_walkers_cross_the_street() {
+        let s = scene();
+        let mut min = f32::MAX;
+        let mut max = f32::MIN;
+        for i in 0..250 {
+            let t = i as f32 * 0.1;
+            let now = s.street(t, Phase::Full).unwrap();
+            let next = s.street(t + 0.1, Phase::Full).unwrap();
+            min = min.min(now[0].p[0]);
+            max = max.max(now[0].p[0]);
+            let (a, b) = (now[3], now[4]);
+            assert!(((a.p[0] - b.p[0]).hypot(a.p[1] - b.p[1]) - 20.).abs() < 0.01);
+            for j in 3..5 {
+                let v = now[j];
+                let forward =
+                    (next[j].p[1] - v.p[1]) * v.h.cos() - (next[j].p[0] - v.p[0]) * v.h.sin();
+                assert!((forward - 0.5).abs() < 0.01);
+                assert!(v.p[1] - s.origin[1] >= 15.);
+            }
+        }
+        assert!(max - min > 19.5);
+    }
+
+    #[test]
     fn rotated_street_and_optional_clock() {
         let mut s = scene();
         s.heading = std::f32::consts::FRAC_PI_2;
@@ -289,7 +318,7 @@ mod tests {
         s.publish(&shared, s.start + Duration::from_secs(12), true);
         assert_eq!(shared.local_world().unwrap().tm, [12, 0]);
         let list = shared.local_remotes().unwrap();
-        assert!((list[0].p[0] - 1.).abs() < 0.001);
+        assert!((list[0].p[0] - 3.).abs() < 0.001);
         assert!(list.iter().all(|e| e.m != 0 && e.p[2] == 30.));
         let wire = serde_json::to_string(&list).unwrap();
         assert_eq!(serde_json::from_str::<Vec<Seen>>(&wire).unwrap(), list);
