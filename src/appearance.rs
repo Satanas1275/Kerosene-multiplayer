@@ -42,6 +42,14 @@ impl Outfit {
         batch.into_iter().take(count)
     }
 
+    /// Compare the requested items with the ones the game actually kept.
+    pub fn coverage(&self, worn: &Self) -> (usize, usize, usize) {
+        let total = self.pieces().count();
+        let matched = self.pieces().filter(|piece| worn.includes(*piece)).count();
+        let extra = worn.pieces().filter(|piece| !self.includes(*piece)).count();
+        (matched, total, extra)
+    }
+
     pub fn includes(&self, piece: u64) -> bool {
         self.pieces()
             .any(|p| p as u32 == piece as u32 && (p == piece || piece >> 32 == 0 || p >> 32 == 0))
@@ -112,6 +120,16 @@ mod tests {
         );
         assert_eq!(want.missing_batch(&worn, &mut cursor).next(), Some(6));
         assert_eq!(want.missing_batch(&want, &mut cursor).next(), None);
+    }
+
+    #[test]
+    fn coverage_distinguishes_missing_extra_and_unknown_pack() {
+        let mut wanted = Outfit::default();
+        wanted.0[..2].copy_from_slice(&[1, 2]);
+        let mut worn = Outfit::default();
+        worn.0[..2].copy_from_slice(&[3, 0x1122334400000002]);
+        assert_eq!(wanted.coverage(&worn), (1, 2, 1));
+        assert_eq!(wanted.coverage(&wanted), (2, 2, 0));
     }
 
     #[test]

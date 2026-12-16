@@ -22,6 +22,10 @@ pub fn hosted_room(text: &str, age: Duration) -> Result<(String, String), &'stat
 }
 
 pub fn read_room(path: &Path) -> Result<(String, String), String> {
+    read_status(path).map(|(room, _)| room)
+}
+
+fn read_status(path: &Path) -> Result<((String, String), String), String> {
     let age = path
         .metadata()
         .and_then(|m| m.modified())
@@ -29,7 +33,12 @@ pub fn read_room(path: &Path) -> Result<(String, String), String> {
         .elapsed()
         .map_err(|e| e.to_string())?;
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    hosted_room(&text, age).map_err(String::from)
+    let room = hosted_room(&text, age).map_err(String::from)?;
+    let report = text
+        .lines()
+        .find_map(|s| s.strip_prefix("solo_check="))
+        .unwrap_or_default();
+    Ok((room, report.into()))
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,13 +206,22 @@ pub fn run(
     let mut last_ok = start;
     let mut active = false;
     let mut last_command = String::new();
+    let mut last_report = String::new();
     while start.elapsed().as_secs() < seconds {
         let now = Instant::now();
         if now >= check {
             check = now + Duration::from_millis(500);
             if let Some(path) = &status {
-                match read_room(Path::new(path)) {
-                    Ok(room) if room == expected => last_ok = now,
+                match read_status(Path::new(path)) {
+                    Ok((room, report)) if room == expected => {
+                        last_ok = now;
+                        if report != last_report {
+                            if !report.is_empty() {
+                                println!("solo: game {report}");
+                            }
+                            last_report = report;
+                        }
+                    }
                     Err(_) if now.duration_since(last_ok) < Duration::from_secs(3) => (),
                     _ => {
                         println!("solo: local host session ended or changed, stopping");

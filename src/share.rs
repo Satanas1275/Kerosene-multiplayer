@@ -52,6 +52,8 @@ pub struct Peer {
 /// What the HUD says, and what `multiprobe` prints.
 #[derive(Debug, Clone, Default)]
 pub struct Status {
+    /// Local script-fiber measurements for the solo bot, never relayed.
+    pub solo_check: Option<(Instant, String)>,
     /// The Multiplayer tab's switch: off means nothing is sent.
     pub enabled: bool,
     pub connected: bool,

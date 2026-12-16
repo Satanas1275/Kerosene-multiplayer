@@ -4530,6 +4530,7 @@ unsafe extern "system" fn script_main() {
     let mut puppets: HashMap<String, Puppet> = HashMap::new();
     let mut applied = Applied::new();
     let mut wardrobe = unsafe { wardrobe::Wardrobe::new(hook, Instant::now()) };
+    let mut check_at = Instant::now();
     let mut neighbourhood = Neighbourhood::new();
     let mut combat = Gunplay::new();
     let mut legs_test = LegsTest::new(Instant::now());
@@ -4556,6 +4557,15 @@ unsafe extern "system" fn script_main() {
                 now,
             )
         };
+        if now >= check_at {
+            check_at = now + Duration::from_secs(1);
+            let report = if shared.status().role == "host" {
+                unsafe { solo_report(hook, shared, &puppets, &mut wardrobe) }
+            } else {
+                None
+            };
+            shared.update(|status| status.solo_check = report.map(|line| (now, line)));
+        }
         // Said only in a lobby: alone there is nothing of ours to weigh.
         if let Some(line) = load.add(now.elapsed(), Instant::now())
             && shared.status().connected
@@ -4564,6 +4574,59 @@ unsafe extern "system" fn script_main() {
         }
         unsafe { (hook.script_wait)(0) };
     }
+}
+
+/// Read back the live bot after movement and seating. This is local to the
+/// host. A missing model, unreadable outfit or unmatched car is not a pass.
+unsafe fn solo_report(
+    hook: &Hook,
+    shared: &Shared,
+    puppets: &HashMap<String, Puppet>,
+    wardrobe: &mut wardrobe::Wardrobe,
+) -> Option<String> {
+    let peers = shared.peers();
+    let mut bots = peers.iter().filter(|(_, p)| p.name == "sync-bot"
+        && p.seen.elapsed() < Duration::from_secs(2));
+    let (uid, peer) = bots.next()?;
+    if bots.next().is_some() {
+        return Some("ambiguous bot name".into());
+    }
+    let puppet = puppets.get(uid)?;
+    let bot = puppet.entity;
+    if !bot.valid() || !unsafe { exists(hook, bot) } {
+        return Some("waiting for bot model or vehicle".into());
+    }
+    let actual = unsafe { cell(hook, id::GET_ENTITY_MODEL, &bot.cells()) };
+    let expected = peer.look.map_or(0, |look| look.model);
+    let clothes = match peer.look.and_then(|look| look.outfit) {
+        None => "not requested".into(),
+        Some(want) => match unsafe { wardrobe.read(hook, bot) } {
+            Some((worn, _)) => {
+                let (matched, total, extra) = want.coverage(&worn);
+                format!("{matched}/{total} extra={extra}")
+            }
+            None => "unavailable".into(),
+        },
+    };
+    let seated = unsafe { vehicle_in(hook, bot) };
+    let seat = match peer.vehicle {
+        Some(ride) if ride.passenger => {
+            let player = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
+            let own = player.valid().then(|| unsafe { vehicle_in(hook, player) }).flatten();
+            if own.is_some() && seated == own && puppet.borrowed == own && puppet.ride.is_none() {
+                "same-car"
+            } else {
+                "passenger-mismatch"
+            }
+        }
+        Some(_) => "driving",
+        None if seated.is_none() => "on-foot",
+        None => "still-in-car",
+    };
+    Some(format!(
+        "model={actual:016X} expected={expected:016X} clothes={clothes} seat={seat} bot_replica={}",
+        puppet.ride.is_some()
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

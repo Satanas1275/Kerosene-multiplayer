@@ -321,8 +321,12 @@ model at 15 seconds, and returns at 25 seconds. Change clothes to test an
 update on the same model. From 40 to 50 seconds it replays the previous
 appearance if it has seen one. Enter a car as driver and check that the bot
 sits beside you in the same car, stays seated while driving, then reappears
-on foot when you leave. The headless bot can verify packets. Check the
-game for the rendered result.
+on foot when you leave. With the default name `sync-bot` and `--status`, the bot prints
+the host’s local game measurements when they change. Look for matching model
+keys, a full clothing count with zero extras, and `seat=same-car bot_replica=false`
+while riding together. These checks read game entities, so visual details and
+physics still need checking in game. The measurements stay in the local status
+file and console.
 
 For manual control, set `KM_BOT_CONTROL` to a local text file path before
 starting the solo check. Change the single word in it to `mirror`, `alternate`,

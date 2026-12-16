@@ -41,7 +41,11 @@ impl Wardrobe {
         }
     }
 
-    unsafe fn read(&mut self, hook: &Hook, ped: Entity) -> Option<(Outfit, [u32; LIMIT])> {
+    pub(super) unsafe fn read(
+        &mut self,
+        hook: &Hook,
+        ped: Entity,
+    ) -> Option<(Outfit, [u32; LIMIT])> {
         if self.base == 0 {
             return None;
         }

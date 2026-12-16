@@ -104,6 +104,10 @@ impl Live {
         } else {
             "error"
         };
+        let report = status.solo_check.as_ref()
+            .filter(|(at, _)| status.connected && status.role == "host"
+                && at.elapsed() < std::time::Duration::from_secs(3))
+            .map(|(_, line)| one_line(line)).unwrap_or_default();
         let players = if status.connected { peers.max(1) } else { 0 };
         let text = format!(
             "# Kerosene Multi: what the mod is doing.  Rewritten once a second; Kerosene's\n\
@@ -113,6 +117,7 @@ impl Live {
              node={}\n\
              node_id={}\n\
              room={}\n\
+             solo_check={report}\n\
              code={}\n\
              players={players}\n\
              ping={}\n\
@@ -201,6 +206,7 @@ mod tests {
         let connected = Status {
             enabled: true,
             connected: true,
+            solo_check: Some((std::time::Instant::now(), "same-car".into())),
             node: "ROCKNITE EU-FR 1".into(),
             code: "ABC234".into(),
             role: "host".into(),
@@ -223,11 +229,13 @@ mod tests {
             ..connected
         }, 1);
         let text = std::fs::read_to_string(&status).unwrap();
+        assert!(text.contains("solo_check=same-car\n"));
         assert!(text.contains("room=public::abc\n"));
         assert!(text.contains("node_id=eu-1\n"));
 
         live.publish(&Status { enabled: false, ..Status::default() }, 0);
         let text = std::fs::read_to_string(&status).unwrap();
+        assert!(text.contains("solo_check=\n"));
         assert!(text.contains("state=off\n"));
         assert!(text.contains("players=0\n"));
         assert!(text.contains("node=\n"));
