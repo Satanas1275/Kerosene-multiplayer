@@ -209,10 +209,9 @@ mod id {
     /// their managed array into the buffer, not the list itself.
     pub const GET_PED_NEARBY_PEDS: u64 = 0x8173_B594_DC07_0A03;
     pub const GET_PED_NEARBY_VEHICLES: u64 = 0x05DE_F27D_3007_9634;
-    /// The nearest ped or vehicle around a point: the fallback when the game's
+    /// The nearest ped around a point: the fallback when the game's
     /// own list cannot be read.
     pub const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
-    pub const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
     // Per-frame density multipliers: stop calling them and the city comes back.
     pub const SET_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x20E1_0293_D13A_DD21;
     pub const SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x5E3F_C767_85AA_9EBC;
@@ -1576,29 +1575,24 @@ unsafe fn closest_peds(hook: &Hook, at: [f32; 3], radius: f32, out: &mut Vec<Ent
     }
 }
 
-/// The nearest vehicles around `at`, the same way.
-unsafe fn closest_vehicles(hook: &Hook, at: [f32; 3], radius: f32, out: &mut Vec<Entity>) {
-    let r = radius * 0.6;
-    for i in -1..8 {
-        let mut p = at;
-        if i >= 0 {
-            let a = i as f32 * 0.785_398_2;
-            p[0] += r * a.cos();
-            p[1] += r * a.sin();
-        }
-        let [xy, z] = pack(p);
-        // 70: the flags ViceMenu passes, the only ones checked in game.
-        let car = unsafe {
-            entity_of(
-                hook,
-                id::GET_CLOSEST_VEHICLE,
-                &[xy, z, u64::from((radius * 0.5).to_bits()), 0, 70],
-            )
-        };
-        if car.valid() && !out.contains(&car) {
-            out.push(car);
+/// Use only the managed vehicle list and the cars the nearby peds
+/// actually occupy. The closest-vehicle native faulted on a live street.
+unsafe fn street_entities(hook: &Hook, ped: Entity) -> Vec<Entity> {
+    let mut cars = unsafe { scan_managed(hook, id::GET_PED_NEARBY_VEHICLES, ped, None) }
+        .unwrap_or_default();
+    let people = unsafe { scan_managed(hook, id::GET_PED_NEARBY_PEDS, ped, Some(u64::MAX)) }
+        .unwrap_or_default();
+    for &person in &people {
+        if unsafe { exists(hook, person) }
+            && unsafe { cell(hook, id::IS_ENTITY_A_PED, &person.cells()) } & 0xff != 0
+            && let Some(car) = unsafe { vehicle_in(hook, person) }
+            && !cars.contains(&car)
+        {
+            cars.push(car);
         }
     }
+    cars.extend(people);
+    cars
 }
 
 /// What one entity is, as it goes on the wire: its model, where it is, what it
@@ -1630,18 +1624,14 @@ unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config, skip: &[Entity]) -> Vec
     let here = unsafe { coords(hook, ped) };
     let own = unsafe { vehicle_in(hook, ped) };
     let radius = cfg.ent_radius.clamp(20.0, 300.0);
-    let mut found: Vec<Entity> = Vec::new();
-    for (native, third) in [
-        (id::GET_PED_NEARBY_PEDS, Some((-1i64) as u64)),
-        (id::GET_PED_NEARBY_VEHICLES, None),
-    ] {
-        match unsafe { scan_managed(hook, native, ped, third) } {
-            Some(list) => found.extend(list),
-            None if native == id::GET_PED_NEARBY_PEDS => {
-                unsafe { closest_peds(hook, here, radius, &mut found) }
-            }
-            None => unsafe { closest_vehicles(hook, here, radius, &mut found) },
-        }
+    let mut found = unsafe { scan_managed(hook, id::GET_PED_NEARBY_PEDS, ped, Some(u64::MAX)) }
+        .unwrap_or_else(|| {
+            let mut list = Vec::new();
+            unsafe { closest_peds(hook, here, radius, &mut list) };
+            list
+        });
+    if let Some(cars) = unsafe { scan_managed(hook, id::GET_PED_NEARBY_VEHICLES, ped, None) } {
+        found.extend(cars);
     }
     let mut taken: Vec<Entity> = Vec::new();
     for e in found {
@@ -1687,10 +1677,9 @@ unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config, skip: &[Entity]) -> Vec
 /// small, and a client has to be able to draw them.
 const MAX_REMOTE: usize = 24;
 
-/// How often a client's own street is swept, and the most taken at once (a
-/// deletion is not free, and a whole street at once is a hitch).
+/// At most one ambient entity per sweep, with deferred verification.
 const SWEEP_EVERY: Duration = Duration::from_millis(500);
-const SWEEP_MOST: usize = 6;
+
 /// How often the log says what the sweeps found.
 const SWEEP_NOTE: Duration = Duration::from_secs(10);
 /// How many cars the player has driven are remembered as the player's own.
@@ -1731,6 +1720,7 @@ const RANDOM_POPULATION: std::ops::RangeInclusive<u32> = 1..=6;
 struct Sweep {
     removed: [usize; 2],
     failed: usize,
+    pending: Option<(Entity, usize)>,
     kinds: [u32; 2],
 }
 
@@ -1775,15 +1765,7 @@ unsafe fn sweep_city(
     let here = unsafe { coords(hook, ped) };
     let own = unsafe { vehicle_in(hook, ped) };
     let last = unsafe { entity_of(hook, id::GET_PLAYERS_LAST_VEHICLE, &[]) };
-    // A managed list can be valid but incomplete. Sample the road as well,
-    // before pedestrians can use up this sweep's deletion budget.
-    let mut found = unsafe { scan_managed(hook, id::GET_PED_NEARBY_VEHICLES, ped, None) }.unwrap_or_default();
-    unsafe { closest_vehicles(hook, here, radius, &mut found) };
-    match unsafe { scan_managed(hook, id::GET_PED_NEARBY_PEDS, ped, Some((-1i64) as u64)) } {
-        Some(list) => found.extend(list),
-        None => unsafe { closest_peds(hook, here, radius, &mut found) },
-    }
-    let mut attempts = 0;
+    let found = unsafe { street_entities(hook, ped) };
     let mut seen: Vec<Entity> = Vec::new();
     for e in found {
         if e == ped || e == last || Some(e) == own || keep.contains(&e) || seen.contains(&e) || !unsafe { exists(hook, e) } {
@@ -1811,29 +1793,22 @@ unsafe fn sweep_city(
         let kind = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &cells) } as u32;
         let index = usize::from(a_vehicle);
         stats.kinds[index] |= 1 << kind.min(31);
-        if !RANDOM_POPULATION.contains(&kind) || !on_street(street, at) || attempts >= SWEEP_MOST {
+        if !RANDOM_POPULATION.contains(&kind) || !on_street(street, at) {
             continue;
         }
         if a_vehicle && unsafe { protected_occupant(hook, e, ped, keep) } {
             continue;
         }
-        attempts += 1;
-        // As Kerosene deletes one (tested there): ours first, then gone by
-        // its own native, and by the generic one if that left it standing.
+        // A delete can be queued. Never issue a second delete on a handle
+        // still in use by the game. Check it on the next sweep instead.
         let mut reference = e;
         unsafe {
             call(hook, id::SET_ENTITY_AS_MISSION_ENTITY, &[cells[0], cells[1], 1, 1]);
             let native = if a_ped { id::DELETE_PED } else { id::DELETE_VEHICLE };
             call(hook, native, &[&mut reference as *mut Entity as u64]);
-            if exists(hook, e) {
-                delete(hook, e);
-            }
         }
-        if unsafe { exists(hook, e) } {
-            stats.failed += 1;
-        } else {
-            stats.removed[index] += 1;
-        }
+        stats.pending = Some((e, index));
+        break;
     }
     stats
 }
@@ -3934,6 +3909,7 @@ struct Neighbourhood {
     /// was, and what it said.
     next_sweep: Instant,
     sweep_stats: Sweep,
+    deferred: Vec<Entity>,
     noted: Instant,
     swept: String,
     /// The cars the local player has driven, newest last: the player's own,
@@ -3956,6 +3932,7 @@ impl Neighbourhood {
             next_read: Instant::now(),
             next_sweep: Instant::now(),
             sweep_stats: Sweep::default(),
+            deferred: Vec::new(),
             noted: Instant::now(),
             swept: String::new(),
             mine: Vec::new(),
@@ -4010,6 +3987,16 @@ impl Neighbourhood {
             return;
         }
         self.next_sweep = now + SWEEP_EVERY;
+        if let Some((entity, index)) = self.sweep_stats.pending.take() {
+            if unsafe { exists(hook, entity) } {
+                self.sweep_stats.failed += 1;
+                self.deferred.push(entity);
+                self.next_sweep = now + Duration::from_secs(2);
+                log_line(hook, "entities: deletion still pending, backing off for 2s");
+                return;
+            }
+            self.sweep_stats.removed[index] += 1;
+        }
         self.mine.retain(|car| unsafe { exists(hook, *car) });
         // The host scans a radius around the player, even when the
         // snapshot is empty. Do not shrink it to a few nearby replicas.
@@ -4029,6 +4016,8 @@ impl Neighbourhood {
         // The host's street as drawn here is ours to keep too.
         let mut keep: Vec<Entity> = made.to_vec();
         keep.extend(self.mine.iter().copied());
+        self.deferred.retain(|e| unsafe { exists(hook, *e) });
+        keep.extend(self.deferred.iter().copied());
         for remote in self.puppets.values() {
             keep.push(remote.entity);
             keep.extend(remote.driver);
@@ -4036,10 +4025,9 @@ impl Neighbourhood {
         let pass = unsafe { sweep_city(hook, ped, radius, &keep, street) };
         let stats = &mut self.sweep_stats;
         for i in 0..2 {
-            stats.removed[i] += pass.removed[i];
             stats.kinds[i] |= pass.kinds[i];
         }
-        stats.failed += pass.failed;
+        stats.pending = pass.pending;
         if now.saturating_duration_since(self.noted) >= SWEEP_NOTE {
             let kinds = |mask: u32| (0..32).filter(|i| mask & (1u32 << i) != 0).collect::<Vec<_>>();
             let line = format!(
@@ -4051,7 +4039,7 @@ impl Neighbourhood {
                 log_line(hook, &line);
                 self.swept = line;
             }
-            *stats = Sweep::default();
+            *stats = Sweep { pending: stats.pending, ..Sweep::default() };
             self.noted = now;
         }
     }
