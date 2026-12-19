@@ -28,6 +28,8 @@ struct Scene {
     heading: f32,
     start: Instant,
     last: Option<Phase>,
+    hp: i32,
+    respawn: Option<Instant>,
 }
 
 impl Scene {
@@ -96,11 +98,35 @@ impl Scene {
             );
             self.last = Some(stage);
         }
+        // This headless host has no physics. Test the reported impact against
+        // a small standing target, never a ray continuing through a wall.
+        let target = self.point(0., 4.);
+        if self.respawn.is_some_and(|at| now >= at) {
+            self.hp = 200;
+            self.respawn = None;
+            println!("world: target respawned");
+        }
+        for (_, shot) in shared.take_shots() {
+            if self.hp <= 0 || shot.w == 0 || shot.dm <= 0 {
+                continue;
+            }
+            let [x, y, z] = shot.p;
+            let near = (x - target[0]).hypot(y - target[1]) <= 0.48;
+            if near && (-1.1..=1.9).contains(&(z - target[2])) {
+                self.hp = (self.hp - shot.dm.min(90)).max(0);
+                println!("world: simulated hit, target hp={}", self.hp);
+                if self.hp == 0 {
+                    self.respawn = Some(now + Duration::from_secs(5));
+                }
+            } else {
+                println!("world: shot received, impact outside target");
+            }
+        }
         shared.set_local(Some(Local {
-            p: self.point(0., 4.),
+            p: target,
             h: (self.heading + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU),
-            alive: true,
-            hp: 200,
+            alive: self.hp > 0,
+            hp: self.hp,
             at: now,
             vehicle: None,
             look: None,
@@ -141,6 +167,7 @@ impl Tail {
             let line = &self.partial[..end];
             if let Some(at) = line
                 .find("entities:")
+                .or_else(|| line.find("combat:"))
                 .or_else(|| line.find("no ped: entity "))
             {
                 println!("client: {}", line[at..].trim_end());
@@ -194,6 +221,8 @@ pub fn run(cfg: Config, seconds: u64, clock: bool, client_log: Option<String>) {
                         heading: p.h,
                         start: now,
                         last: None,
+                        hp: 200,
+                        respawn: None,
                     },
                 ));
                 println!("world: scene anchored at first client position");
@@ -235,7 +264,33 @@ mod tests {
             heading: 0.,
             start: Instant::now(),
             last: None,
+            hp: 200,
+            respawn: None,
         }
+    }
+
+    #[test]
+    fn simulated_target_counts_impacts_once_and_respawns() {
+        use kerosene_multi::proto::Shot;
+        let mut s = scene();
+        let shared = Shared::new();
+        let t = s.start;
+        let origin = s.origin;
+        let hit = Shot::new(1, origin, s.point(0., 4.), 80);
+        shared.push_shot("client", Shot::new(1, origin, s.point(0., 2.), 50));
+        shared.push_shot("client", hit);
+        s.publish(&shared, t, false);
+        assert_eq!(shared.local().unwrap().hp, 120);
+        s.publish(&shared, t, false);
+        assert_eq!(shared.local().unwrap().hp, 120);
+        for _ in 0..2 {
+            shared.push_shot("client", hit);
+        }
+        s.publish(&shared, t, false);
+        assert!(!shared.local().unwrap().alive);
+        s.publish(&shared, t + Duration::from_secs(5), false);
+        assert!(shared.local().unwrap().alive);
+        assert_eq!(shared.local().unwrap().hp, 200);
     }
 
     #[test]

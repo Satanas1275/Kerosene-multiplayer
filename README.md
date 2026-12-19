@@ -336,6 +336,12 @@ stays at the first live client's initial position and orientation.
 | 65–80 | Five actors again | The street is rebuilt. |
 | 80–95 | Street packets stop | Replicas expire. Local spawning stays suppressed until disconnect. |
 
+The host avatar stands four metres ahead of the joining position. Shoot it
+to test outgoing PvP events. The bot counts reported impacts near its body,
+logs its remaining health out of 200 and respawns five seconds after death.
+This simulates a target only. Testing actual cover and incoming damage
+requires a second game.
+
 The cycle repeats. The Banshee and Buffalo drive opposite each other around a 20 m diameter loop at 5 m/s. Pedestrians walk 20 m across the foreground. Drivers added by the
 client are separate from the five replicated entities. Mission entities and
 recent player vehicles can stay. Pass `--client-log /path/to/ViceHook.log`
