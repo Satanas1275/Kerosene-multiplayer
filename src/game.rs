@@ -2593,6 +2593,16 @@ struct Stride {
     to: [f32; 3],
 }
 
+fn stride_due(last: Option<&Stride>, pace: Pace, way: f32, goal: [f32; 3], now: Instant) -> bool {
+    last.is_none_or(|stride| {
+        now >= stride.at + STRIDE_PAUSE
+            && (stride.pace != pace
+                || shortest_angle(way - stride.way).abs() > STRIDE_TURN
+                || now >= stride.at + STRIDE_RENEW
+                || flat(goal, stride.to) < STRIDE_LEFT)
+    })
+}
+
 // ---- The legs test ---------------------------------------------------------
 //
 // `legs_test=1`: a double of our own, with no lobby and nothing dialled, that
@@ -3403,32 +3413,40 @@ unsafe fn seat_driver(
     }
 }
 
-/// Move only along the host segment. The gait is a motion state, never
-/// a destination for local AI. Always send a final zero velocity at rest.
+/// The player's stride keeps the gait alive. Position and velocity still
+/// stop at the host endpoint, even during a late packet or a blocked path.
 unsafe fn draw_street(hook: &Hook, remote: &mut Remote, cfg: &Config, now: Instant) {
     let (p, h, v) = remote.glide.street_pose(now);
-    let walking = remote.seen.k == entities::PED && cfg.peds_walk;
+    let entity = remote.entity;
+    let pace = remote.pacer.pace(now).filter(|_| {
+        remote.seen.k == entities::PED && cfg.peds_walk && remote.glide.speed() > 0.0
+    });
     unsafe {
-        if walking {
-            let speed = v[0].hypot(v[1]);
-            let state = if speed < 0.2 {
-                id::MOTION_IDLE
-            } else if speed < 2.2 {
-                id::MOTION_WALK
-            } else {
-                id::MOTION_RUN
-            };
-            carry_walking(hook, remote.entity, p, v);
-            if remote.motion != Some(state) {
-                force_motion(hook, remote.entity, state);
-                remote.motion = Some(state);
+        if let Some(pace) = pace
+            && let Some(to) = remote.glide.carrot(STRIDE_AHEAD)
+        {
+            let velocity = remote.glide.velocity();
+            let way = velocity[1].atan2(velocity[0]);
+            if stride_due(remote.stride.as_ref(), pace, way, p, now) {
+                if remote.stride.is_none() {
+                    keep_task(hook, entity);
+                }
+                task_stride(hook, entity, to, pace.blend(), walk_cells(1));
+                remote.stride = Some(Stride { pace, way, at: now, to });
             }
+            carry_walking(hook, entity, p, v);
+            force_motion(hook, entity, motion_of(pace));
         } else {
-            carry(hook, remote.entity, p, v);
+            if remote.stride.take().is_some() {
+                clear_tasks(hook, entity);
+                force_motion(hook, entity, id::MOTION_IDLE);
+            }
+            carry(hook, entity, p, v);
         }
-        set_heading(hook, remote.entity, h);
+        set_heading(hook, entity, h);
     }
-    remote.moving = v != [0.0; 3] || shortest_angle(h - remote.seen.h).abs() > 0.001;
+    remote.moving = remote.stride.is_some() || v != [0.0; 3]
+        || shortest_angle(h - remote.seen.h).abs() > 0.001;
 }
 
 /// How hard a peer's car is pulled onto the packets' position each second, and
@@ -3617,7 +3635,8 @@ struct Puppet {
 struct Remote {
     entity: Entity,
     glide: Glide,
-    motion: Option<u64>,
+    pacer: legs::Pacer,
+    stride: Option<Stride>,
     moving: bool,
     seen: entities::Seen,
     retry: Instant,
@@ -3891,12 +3910,15 @@ impl Neighbourhood {
                             let Some(slot) = self.tracker.slot(at) else { continue };
                             let mut glide = Glide::new(slot.seen.p, slot.seen.h, stamp);
                             glide.packet(slot.seen.p, slot.seen.h, stamp);
+                            let mut pacer = legs::Pacer::new();
+                            pacer.heard(slot.seen.p, stamp);
                             self.puppets.insert(
                                 at,
                                 Remote {
                                     entity: Entity::default(),
                                     glide,
-                                    motion: None,
+                                    pacer,
+                                    stride: None,
                                     moving: false,
                                     seen: slot.seen,
                                     retry: now,
@@ -3915,6 +3937,7 @@ impl Neighbourhood {
                             if let Some(remote) = self.puppets.get_mut(&at) {
                                 let limit = if slot.seen.k == entities::VEHICLE { 60.0 } else { 12.0 };
                                 remote.glide.street_packet(slot.seen.p, slot.seen.h, stamp, limit);
+                                remote.pacer.heard(slot.seen.p, stamp);
                                 remote.seen = slot.seen;
                                 remote.fresh = true;
                             }
@@ -3987,7 +4010,7 @@ impl Neighbourhood {
                         }
                         remote.entity = entity;
                         remote.driver = None;
-                        remote.motion = None;
+                        remote.stride = None;
                         remote.fresh = true;
                         remote.next_check = now;
                     }
@@ -4936,16 +4959,7 @@ unsafe fn tick(
             match going.filter(|_| mode != 0) {
                 Some(pace) => {
                     let way = velocity[1].atan2(velocity[0]);
-                    let due = match &puppet.stride {
-                        None => true,
-                        Some(stride) => {
-                            now >= stride.at + STRIDE_PAUSE
-                                && (stride.pace != pace
-                                    || shortest_angle(way - stride.way).abs() > STRIDE_TURN
-                                    || now >= stride.at + STRIDE_RENEW
-                                    || flat(goal, stride.to) < STRIDE_LEFT)
-                        }
-                    };
+                    let due = stride_due(puppet.stride.as_ref(), pace, way, goal, now);
                     if due && let Some(ahead) = puppet.glide.carrot(STRIDE_AHEAD) {
                         unsafe {
                             if puppet.stride.is_none() {
@@ -5484,6 +5498,17 @@ fn module_dir(module: Module) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn street_and_player_strides_survive_jitter_but_turn_and_change_pace() {
+        let start = Instant::now();
+        let stride = Stride { pace: Pace::Walk, way: 0.0, at: start, to: [60., 0., 0.] };
+        let due = |pace, way, delay| stride_due(Some(&stride), pace, way, [0.; 3], start + delay);
+        assert!(!due(Pace::Walk, 0.01, STRIDE_PAUSE));
+        assert!(!due(Pace::Walk, 3.0, Duration::from_millis(50)));
+        assert!(due(Pace::Walk, 3.0, STRIDE_PAUSE));
+        assert!(due(Pace::Run, 0.0, STRIDE_PAUSE));
+    }
 
     #[test]
     fn cleanup_follows_the_client_even_far_from_the_host() {

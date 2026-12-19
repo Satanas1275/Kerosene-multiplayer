@@ -172,10 +172,11 @@ pose if packets stop. A correction above 12 m/s for a pedestrian or 60 m/s
 for a car snaps to the new pose with zero velocity. Local physics can still
 affect a copy between updates.
 
-With `peds_walk=1`, the client requests idle, walking or running animation
-based on the segment speed. With `drivers=1`, a visual driver sits in each
-replicated car. Neither receives a navigation task. Switching either option
-off leaves the host trajectory unchanged.
+With `peds_walk=1`, pedestrians use the player pace tracker and stride
+orders to animate walking, running and sprinting. The client keeps each
+pedestrian on the host segment while preserving the animation task. With
+`drivers=1`, a visual driver sits in each replicated car. Cars receive no
+local driving orders.
 
 A remote player's packet gives
 a segment — where it was and where it is now, `sync_hz` apart — and the puppet
