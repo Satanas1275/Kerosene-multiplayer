@@ -134,7 +134,8 @@ either file by hand does the same thing.
 | Host / client | the player who created the lobby owns the world; the status line says which one it is |
 | Pedestrians and vehicles near the host | its own nearby list, 24 nearest within `ent_radius`, `ent_hz` times a second, rebuilt as puppets |
 | Their gait and their drivers | host positions and headings, optional ped locomotion (`peds_walk`) and visual drivers (`drivers`) |
-| Not (yet) | weapons, damage, what the peds and the drivers decide on their own, the mission and the story |
+| Player gunfire | crosshair impacts relayed separately. The receiving game tests the shot against local cover and applies damage |
+| Not (yet) | full NPC behaviour, missions and story progress |
 
 Both players need the updated Multi.asi for appearance sync. The adapter in
 `native/metaped.cpp` uses Kerosene’s wardrobe routines (see `native/LICENSE-Kerosene`).
@@ -241,6 +242,12 @@ the ped crossed over, it was tasked to walk after a car doing 30 m/s it could
 never catch, and the fallback put it back on the packet every couple of packets.
 The host's own car is left out of the nearby list for the same reason: it is
 already crossing over as a car, not as one more vehicle of the street.
+
+For PvP, update both games. A player's visible copy remains invulnerable.
+The player's own game resolves incoming shots, checks the first obstruction
+and caps damage by weapon group. A dead player's copy disappears until the
+next live state. There is no rewind for latency, so moving targets can differ
+between games.
 
 Each game still simulates local physics and damage, and retains
 the missions, the jobs and the story progress, which are the save's. A guest

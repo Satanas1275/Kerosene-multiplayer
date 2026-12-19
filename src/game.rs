@@ -314,7 +314,11 @@ mod id {
     pub const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
     /// The weapon's group, as `joaat("GROUP_…")`: which kind of gun it is.
     pub const GET_WEAPONTYPE_GROUP: u64 = 0xAE66_00DA_1235_EB35;
-    /// The way the ped is facing: the line its shot goes down.
+    pub const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
+    pub const GET_GAMEPLAY_CAM_ROT: u64 = 0xA7D6_A859_FDAD_2D4A;
+    pub const APPLY_DAMAGE_TO_PED: u64 = 0x29C0_E72B_968E_A831;
+    pub const IS_WEAPON_VALID: u64 = 0xA30C_CB4C_6C83_8EE9;
+    /// Fallback if no gameplay camera is available.
     pub const GET_ENTITY_FORWARD_VECTOR: u64 = 0xA44F_6468_DBED_263F;
     /// A synchronous line probe through the world: where a shot would land.
     pub const START_SHAPE_TEST_LOS: u64 = 0x5CE1_AA79_C886_F927;
@@ -2240,10 +2244,8 @@ unsafe fn rd32(p: u64) -> u32 {
 // burst is faster than ten packets a second, and a bullet that arrives with the
 // next packet lands where the player was, not where they are.  So a round is an
 // event of its own, sent the moment the trigger goes down, carrying the line the
-// shooter's own game would trace -- muzzle, impact, weapon, damage.  Every other
-// game fires that same round in its own world: the bullet, its flight, its
-// impact and its damage are then the game's own, not a drawing of somebody
-// else's, and they hit the copy of whatever the round went through.
+// shooter's own game would trace. Each receiver checks the first collision
+// against its own world before applying player damage or firing a projectile.
 
 /// The shortest gap between two rounds of one trigger hold: with `IS_PED_SHOOTING`
 /// held down for a whole burst, this is what keeps one round from being sent
@@ -2308,13 +2310,17 @@ fn unpack(cells: [u64; 2]) -> [f32; 3] {
     ]
 }
 
+#[repr(C, align(16))]
+#[derive(Default)]
+struct NativeOut([u64; 2]);
+
 /// The weapon in a ped's hands, as a hash (`0` when bare-handed).
 unsafe fn weapon_of(hook: &Hook, ped: Entity) -> u32 {
     let [a, b] = ped.cells();
-    let mut out = [0u64; 2];
-    let at = out.as_mut_ptr() as u64;
+    let mut out = NativeOut::default();
+    let at = out.0.as_mut_ptr() as u64;
     unsafe { call(hook, id::GET_CURRENT_PED_WEAPON, &[a, b, at, 0, 0]) };
-    (out[0] & 0xFFFF_FFFF) as u32
+    out.0[0] as u32
 }
 
 /// The gun a player has in hand and whether they are firing it, as the state
@@ -2325,7 +2331,7 @@ unsafe fn gun_of(hook: &Hook, ped: Entity) -> Gun {
     Gun { w: unsafe { weapon_of(hook, ped) }, sg: shooting }
 }
 
-/// The way an entity is facing: the line its shot goes down.
+/// Fallback for non-gameplay cameras.
 unsafe fn forward(hook: &Hook, e: Entity) -> [f32; 3] {
     let [a, b] = e.cells();
     let ret = unsafe { call(hook, id::GET_ENTITY_FORWARD_VECTOR, &[a, b]) };
@@ -2337,6 +2343,10 @@ unsafe fn forward(hook: &Hook, e: Entity) -> [f32; 3] {
 
 /// Where a line from `from` to `to` first hits something, ignoring `ignore`.
 unsafe fn probe(hook: &Hook, from: [f32; 3], to: [f32; 3], ignore: Entity) -> Option<[f32; 3]> {
+    unsafe { trace(hook, from, to, ignore) }.map(|hit| hit.0)
+}
+
+unsafe fn trace(hook: &Hook, from: [f32; 3], to: [f32; 3], ignore: Entity) -> Option<([f32; 3], Entity)> {
     let [fxy, fz] = pack(from);
     let [txy, tz] = pack(to);
     let [ia, ib] = ignore.cells();
@@ -2350,29 +2360,29 @@ unsafe fn probe(hook: &Hook, from: [f32; 3], to: [f32; 3], ignore: Entity) -> Op
     if handle == 0 {
         return None;
     }
-    let mut hit = [0u64; 2];
-    let mut end = [0u64; 2];
-    let mut normal = [0u64; 2];
-    let mut entity = [0u64; 2];
+    let mut hit = NativeOut::default();
+    let mut end = NativeOut::default();
+    let mut normal = NativeOut::default();
+    let mut entity = NativeOut::default();
     let status = unsafe {
         cell(
             hook,
             id::GET_SHAPE_TEST_RESULT,
             &[
                 handle,
-                hit.as_mut_ptr() as u64,
-                end.as_mut_ptr() as u64,
-                normal.as_mut_ptr() as u64,
-                entity.as_mut_ptr() as u64,
+                hit.0.as_mut_ptr() as u64,
+                end.0.as_mut_ptr() as u64,
+                normal.0.as_mut_ptr() as u64,
+                entity.0.as_mut_ptr() as u64,
                 0,
             ],
         )
     };
     // 2 is "complete": 0 is still running, 1 is nothing in the way.
-    if status != 2 || hit[0] & 0xFF == 0 {
+    if status as u32 != 2 || hit.0[0] & 0xFF == 0 {
         return None;
     }
-    Some(unpack(end))
+    Some((unpack(end.0), Entity { a: entity.0[0], b: entity.0[1] }))
 }
 
 /// What one round of `weapon` takes off, from the game's own weapon group.
@@ -2394,19 +2404,52 @@ fn damage_in_group(group: u32) -> i32 {
     DEFAULT_DAMAGE
 }
 
-/// The round this game would fire right now: from the chest, down the way the
-/// player is facing, to whatever the game's own line probe finds there.
+/// VIctory reports pitch and yaw in radians. Some builds use degrees.
+fn camera_direction([pitch, _, yaw]: [f32; 3]) -> [f32; 3] {
+    let degrees = pitch.abs() > std::f32::consts::FRAC_PI_2 || yaw.abs() > std::f32::consts::TAU;
+    let (pitch, yaw) = if degrees { (pitch.to_radians(), yaw.to_radians()) } else { (pitch, yaw) };
+    [-yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin()]
+}
+
+fn along(p: [f32; 3], dir: [f32; 3], metres: f32) -> [f32; 3] {
+    std::array::from_fn(|i| p[i] + dir[i] * metres)
+}
+
+unsafe fn camera_ray(hook: &Hook, at: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let read = |id, args: &[u64]| unsafe {
+        let ptr = call(hook, id, args);
+        if ptr.is_null() { return None; }
+        let v = unpack([*ptr, *ptr.add(1)]);
+        v.iter().all(|n| n.is_finite()).then_some(v)
+    };
+    let origin = read(id::GET_GAMEPLAY_CAM_COORD, &[])?;
+    if apart(origin, at) > 12.0 { return None; }
+    Some((origin, camera_direction(read(id::GET_GAMEPLAY_CAM_ROT, &[2])?)))
+}
+
+/// The sight determines the target. On the other machine the physical shot
+/// still starts at the shooter, so third-person aiming cannot bypass cover.
 unsafe fn aimed_shot(hook: &Hook, ped: Entity, gun: Gun) -> Shot {
     let at = unsafe { coords(hook, ped) };
-    let f = unsafe { forward(hook, ped) };
-    let muzzle = [at[0] + f[0] * 0.6, at[1] + f[1] * 0.6, at[2] + 1.15];
-    let far = [
-        muzzle[0] + f[0] * 120.0,
-        muzzle[1] + f[1] * 120.0,
-        muzzle[2] + f[2] * 120.0,
-    ];
-    let end = unsafe { probe(hook, muzzle, far, ped) }.unwrap_or(far);
+    let muzzle = [at[0], at[1], at[2] + 0.6];
+    let (eye, dir) = unsafe { camera_ray(hook, at) }
+        .unwrap_or_else(|| (muzzle, unsafe { forward(hook, ped) }));
+    let far = along(eye, dir, 300.0);
+    let end = unsafe { probe(hook, eye, far, ped) }.unwrap_or(far);
     Shot::new(gun.w, muzzle, end, unsafe { damage_of(hook, gun.w) })
+}
+
+/// End slightly beyond the surface of the shooter's replica so a second
+/// collision query can enter its hitbox. The first obstacle still wins.
+fn replay_end(shot: Shot, source: [f32; 3]) -> Option<[f32; 3]> {
+    let distance = apart(shot.p, shot.o);
+    if shot.w == 0 || shot.dm <= 0 || !(0.01..=320.0).contains(&distance)
+        || !(0.0..=12.0).contains(&apart(source, shot.o))
+    {
+        return None;
+    }
+    let dir = std::array::from_fn(|i| (shot.p[i] - shot.o[i]) / distance);
+    Some(along(shot.p, dir, 0.65))
 }
 
 /// Fires one round of another player's in this world, ignoring the puppet that
@@ -2427,8 +2470,8 @@ unsafe fn shoot_bullet(hook: &Hook, shot: Shot, ignore: Entity) {
                 u64::from(shot.dm as u32),
                 0,
                 u64::from(shot.w),
-                0,
-                0,
+                ia,
+                ib,
                 1,
                 u64::from(BULLET_SPEED.to_bits()),
                 1,
@@ -2441,19 +2484,37 @@ unsafe fn shoot_bullet(hook: &Hook, shot: Shot, ignore: Entity) {
     }
 }
 
-/// Fires the rounds the other players fired, here.  A round whose weapon this
-/// game does not know, or that takes nothing off, is dropped: a bullet is the
-/// game's, and a hash it cannot fire is not one.
-unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, Puppet>) {
-    for (from, shot) in shared.take_shots().into_iter().take(MAX_REPLAY) {
-        if shot.w == 0 || shot.dm <= 0 {
+/// Resolve PvP on the victim's game. One round either hits the local player
+/// directly or goes through the normal projectile path, never both.
+unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, Puppet>, me: Entity) {
+    let rounds = shared.take_shots();
+    if rounds.is_empty() || !me.valid() || !shared.status().connected {
+        return;
+    }
+    let peers = shared.peers();
+    for (from, mut shot) in rounds.into_iter().take(MAX_REPLAY) {
+        let Some((_, peer)) = peers.iter().find(|(uid, _)| uid == &from) else { continue };
+        if !peer.alive || peer.seen.elapsed() > Duration::from_secs(2) { continue; }
+        let Some(end) = replay_end(shot, peer.p) else { continue };
+        let Some(shooter) = puppets.get(&from).map(|p| p.entity) else { continue };
+        if !shooter.valid() || shooter == me || !unsafe { exists(hook, shooter) }
+            || unsafe { cell(hook, id::IS_WEAPON_VALID, &[u64::from(shot.w)]) } & 0xff == 0
+        {
             continue;
         }
-        let ignore = puppets
-            .get(&from)
-            .map(|puppet| puppet.entity)
-            .unwrap_or_default();
-        unsafe { shoot_bullet(hook, shot, ignore) };
+        shot.dm = shot.dm.min(unsafe { damage_of(hook, shot.w) });
+        if shot.dm <= 0 { continue; }
+        shot.p = end;
+        if unsafe { trace(hook, shot.o, end, shooter) }.is_some_and(|(_, hit)| hit == me) {
+            let [a, b] = me.cells();
+            let [sa, sb] = shooter.cells();
+            unsafe {
+                call(hook, id::APPLY_DAMAGE_TO_PED, &[a, b, shot.dm as u64, 0, sa, sb, 0, shot.w as u64]);
+            }
+            log_line(hook, &format!("combat: local hit weapon={:08X} damage={}", shot.w, shot.dm));
+        } else {
+            unsafe { shoot_bullet(hook, shot, shooter) };
+        }
     }
 }
 
@@ -4582,6 +4643,9 @@ unsafe fn tick(
     }
 
     let mut peers = shared.peers();
+    // The local owner decides death. Retire the invincible visual copy until
+    // the owner reports a respawn, using the same cleanup as a departure.
+    peers.retain(|(_, peer)| peer.alive);
     // How the doubles are given legs: what the settings say, or, in the legs
     // test, whichever way the test is on -- with a double of its own to watch.
     let mut mode = cfg.gait;
@@ -5114,7 +5178,7 @@ unsafe fn tick(
         false
     });
 
-    unsafe { replay_shots(hook, shared, puppets) };
+    unsafe { replay_shots(hook, shared, puppets, ped) };
     unsafe { hud(hook, shared) };
 }
 
@@ -5576,6 +5640,23 @@ mod tests {
         assert_eq!(trial_names(legs::Trial::Street), (id::SCRIPT_TASK_WALK_NAME, id::TASK_WALK_NAME));
         assert_eq!(status_names(9), (id::SCRIPT_TASK_FOLLOW_NAME, id::TASK_FOLLOW_NAME));
         assert_eq!(status_names(1), (id::SCRIPT_TASK_WALK_NAME, id::TASK_WALK_NAME));
+    }
+
+    #[test]
+    fn crosshair_tracks_pitch_and_yaw_independently_of_the_body() {
+        let dir = camera_direction([0.5, 0.0, std::f32::consts::FRAC_PI_2]);
+        assert!(dir[0] < -0.87 && dir[1].abs() < 0.001 && dir[2] > 0.47);
+        assert!(camera_direction([0., 0., 90.])[0] < -0.99);
+    }
+
+    #[test]
+    fn replay_crosses_the_surface_and_rejects_bad_rays() {
+        let shot = Shot::new(1, [0., 0., 1.], [0., 10., 1.], 18);
+        assert_eq!(replay_end(shot, [0.; 3]), Some([0., 10.65, 1.]));
+        assert!(replay_end(shot, [100.; 3]).is_none());
+        for p in [shot.o, [f32::NAN; 3], [500.; 3]] {
+            assert!(replay_end(Shot { p, ..shot }, [0.; 3]).is_none());
+        }
     }
 
     #[test]

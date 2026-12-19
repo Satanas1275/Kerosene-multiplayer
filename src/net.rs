@@ -432,6 +432,9 @@ fn relay(
     let Joined { ws, lobby, code, players, me, role, room, node_id, name } = joined;
     let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
     let (room, node_id, name) = (room.as_str(), node_id.as_str(), name.as_str());
+    // A round queued on the way out of a room must never reach the next one.
+    shared.take_fired();
+    shared.take_shots();
     shared.update(|s| {
         s.connected = true;
         s.lobby = lobby_id.to_string();
@@ -1071,6 +1074,17 @@ mod tests {
 
     fn relay_of(from: &str, data: &str) -> String {
         format!(r#"{{"v":1,"op":"data_relay","payload":{{"from":"{from}","data":{data}}}}}"#)
+    }
+
+    #[test]
+    fn relay_preserves_the_shooter_and_crosshair_hit_once() {
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let shot = Shot::new(0x5875_B5DC, [2., 3., 1.], [6., 7., 8.], 18);
+        let wire = relay_of("shooter", &shot.value().to_string());
+        handle(&shared, &wire, &mut Vec::new(), &mut 0, &log).unwrap();
+        assert_eq!(shared.take_shots(), vec![("shooter".into(), shot)]);
+        assert!(shared.take_shots().is_empty());
     }
 
     #[test]
