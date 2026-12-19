@@ -214,6 +214,7 @@ mod id {
     pub const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
     pub const DISABLE_AMBIENT_ROAD_POPULATION: u64 = 0x577D_A37A_3923_3D5C;
     pub const ENABLE_AMBIENT_ROAD_POPULATION: u64 = 0x1ADD_715E_436F_420B;
+    pub const SET_AMBIENT_VEHICLE_RANGE: u64 = 0xFA3F_F61B_2CBD_A50C;
     pub const SET_AMBIENT_PED_DENSITY: u64 = 0x1DF5_91DA_54F2_AAC0;
     // Per-frame density multipliers: stop calling them and the city comes back.
     pub const SET_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x20E1_0293_D13A_DD21;
@@ -1618,38 +1619,17 @@ unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config, skip: &[Entity]) -> Vec
 const MAX_REMOTE: usize = 24;
 
 /// At most one ambient entity per sweep, with deferred verification.
-const SWEEP_EVERY: Duration = Duration::from_millis(500);
+const SWEEP_EVERY: Duration = Duration::from_millis(100);
+const DELETE_GRACE: Duration = Duration::from_millis(500);
 
 /// How often the log says what the sweeps found.
 const SWEEP_NOTE: Duration = Duration::from_secs(10);
 /// How many cars the player has driven are remembered as the player's own.
 const MINE_MOST: usize = 8;
-/// The host's street as drawn here reaches this far past the outermost thing
-/// the host sent, and is never less than [`STREET_LEAST`] in radius, in metres.
-const STREET_MARGIN: f32 = 15.0;
-const STREET_LEAST: f32 = 40.0;
-
-/// Where the host's street is drawn on a client: the circle (centre and
-/// radius, on the ground plane) around what the host last sent.  Only there
-/// is the client's own street taken away: anywhere else nothing of the host's
-/// would stand in its place, and the client would be left an empty city.
-fn host_street(spots: &[[f32; 3]]) -> Option<([f32; 2], f32)> {
-    if spots.is_empty() || spots.iter().flatten().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let n = spots.len() as f32;
-    let centre = [spots.iter().map(|p| p[0]).sum::<f32>() / n, spots.iter().map(|p| p[1]).sum::<f32>() / n];
-    let reach = spots
-        .iter()
-        .map(|p| ((p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2)).sqrt())
-        .fold(0.0f32, f32::max);
-    Some((centre, (reach + STREET_MARGIN).max(STREET_LEAST)))
-}
-
-/// Whether `p` is on that street.
-fn on_street(street: ([f32; 2], f32), p: [f32; 3]) -> bool {
-    let (centre, radius) = street;
-    ((p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2)).sqrt() <= radius
+/// A client's own managed nearby lists follow the player across the map.
+/// ent_radius limits the host's snapshots only.
+fn ambient_candidate(kind: u32, at: [f32; 3], here: [f32; 3]) -> bool {
+    RANDOM_POPULATION.contains(&kind) && apart(here, at) <= 300.0
 }
 
 /// Type 6 occurs on the client's street alongside the lower ambient types.
@@ -1681,23 +1661,9 @@ unsafe fn protected_occupant(hook: &Hook, car: Entity, player: Entity, keep: &[E
     false
 }
 
-/// Takes the game's own pedestrians and traffic off a client's street, a few
-/// at a time: the per-frame density natives of [`quiet_city`] only hold on the
-/// frames the mod runs on, which under larp and VIctory is not all of them, so
-/// the client's city kept filling in beside the host's and it drew both.
-/// Only the engine's random population goes, and only on `street`, where the
-/// host's is drawn in its place (see [`host_street`]); `keep` (what this mod
-/// made, and the cars the player has driven), the player, the car the player
-/// is in, whoever rides in a car that stays, other players, and anything a
-/// script or a mission owns are left alone.  Returns how many it took, and
-/// the census by population type of what is around the player.
-unsafe fn sweep_city(
-    hook: &Hook,
-    ped: Entity,
-    radius: f32,
-    keep: &[Entity],
-    street: ([f32; 2], f32),
-) -> Sweep {
+/// Only remove local ambient actors. A single deletion per scan avoids
+/// reusing a list after changing it. Never take a protected car or passenger.
+unsafe fn sweep_city(hook: &Hook, ped: Entity, keep: &[Entity]) -> Sweep {
     let mut stats = Sweep::default();
     if !ped.valid() {
         return stats;
@@ -1727,13 +1693,10 @@ unsafe fn sweep_city(
             continue;
         }
         let at = unsafe { coords(hook, e) };
-        if apart(here, at) > radius {
-            continue;
-        }
         let kind = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &cells) } as u32;
         let index = usize::from(a_vehicle);
         stats.kinds[index] |= 1 << kind.min(31);
-        if !RANDOM_POPULATION.contains(&kind) || !on_street(street, at) {
+        if !ambient_candidate(kind, at, here) {
             continue;
         }
         if a_vehicle && unsafe { protected_occupant(hook, e, ped, keep) } {
@@ -1760,6 +1723,9 @@ unsafe fn quiet_city(hook: &Hook) {
     let zero = u64::from(0.0f32.to_bits());
     unsafe {
         call(hook, id::SET_AMBIENT_PED_DENSITY, &[zero]);
+        if hook.native_exists.is_some_and(|has| has(id::SET_AMBIENT_VEHICLE_RANGE) != 0) {
+            call(hook, id::SET_AMBIENT_VEHICLE_RANGE, &[zero]);
+        }
         call(hook, id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
         call(hook, id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
         call(hook, id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
@@ -3735,6 +3701,7 @@ struct Neighbourhood {
     /// which population types they saw since the log last said so, when that
     /// was, and what it said.
     next_sweep: Instant,
+    verify_by: Instant,
     sweep_stats: Sweep,
     deferred: Vec<Entity>,
     noted: Instant,
@@ -3759,6 +3726,7 @@ impl Neighbourhood {
             last_packet: None,
             next_read: Instant::now(),
             next_sweep: Instant::now(),
+            verify_by: Instant::now(),
             sweep_stats: Sweep::default(),
             deferred: Vec::new(),
             noted: Instant::now(),
@@ -3796,8 +3764,8 @@ impl Neighbourhood {
     }
 
     /// A client's own street, swept of the game's random peds and traffic
-    /// while the host's is coming in (see [`sweep_city`]).
-    unsafe fn sweep(&mut self, hook: &Hook, shared: &Shared, cfg: &Config, ped: Entity, made: &[Entity], now: Instant) {
+    /// throughout a joined session, including packet gaps.
+    unsafe fn sweep(&mut self, hook: &Hook, shared: &Shared, ped: Entity, made: &[Entity], now: Instant) {
         // A car the player has driven is the player's, in it or out of it,
         // in a lobby or before one: a stolen car is still the street's by its
         // population type, and would go the moment the player stepped out.
@@ -3810,13 +3778,16 @@ impl Neighbourhood {
                 self.mine.remove(0);
             }
         }
-        let hearing = self.heard.map(|at| now.duration_since(at) < HEARD_EVERY).unwrap_or(false);
-        if !cfg.entities || cfg.local_population || !hearing || now < self.next_sweep {
+        if self.road_block.is_none() || now < self.next_sweep || !shared.is_client() {
             return;
         }
         self.next_sweep = now + SWEEP_EVERY;
         if let Some((entity, index)) = self.sweep_stats.pending.take() {
             if unsafe { exists(hook, entity) } {
+                if now < self.verify_by {
+                    self.sweep_stats.pending = Some((entity, index));
+                    return;
+                }
                 self.sweep_stats.failed += 1;
                 self.deferred.push(entity);
                 self.next_sweep = now + Duration::from_secs(2);
@@ -3826,21 +3797,6 @@ impl Neighbourhood {
             self.sweep_stats.removed[index] += 1;
         }
         self.mine.retain(|car| unsafe { exists(hook, *car) });
-        // The host scans a radius around the player, even when the
-        // snapshot is empty. Do not shrink it to a few nearby replicas.
-        if shared.client_street().is_none() {
-            return;
-        }
-        let radius = cfg.ent_radius.clamp(20.0, 300.0);
-        let peers = shared.peers();
-        let host = peers.iter().find(|(_, p)| p.is_host && p.seen.elapsed() < HEARD_EVERY);
-        let street = if let Some((_, p)) = host {
-            ([p.p[0], p.p[1]], radius)
-        } else {
-            let spots: Vec<_> = self.puppets.values().map(|r| r.seen.p).collect();
-            let Some(street) = host_street(&spots) else { return };
-            street
-        };
         // The host's street as drawn here is ours to keep too.
         let mut keep: Vec<Entity> = made.to_vec();
         keep.extend(self.mine.iter().copied());
@@ -3850,7 +3806,10 @@ impl Neighbourhood {
             keep.push(remote.entity);
             keep.extend(remote.driver);
         }
-        let pass = unsafe { sweep_city(hook, ped, radius, &keep, street) };
+        let pass = unsafe { sweep_city(hook, ped, &keep) };
+        if pass.pending.is_some() {
+            self.verify_by = now + DELETE_GRACE;
+        }
         let stats = &mut self.sweep_stats;
         for i in 0..2 {
             stats.kinds[i] |= pass.kinds[i];
@@ -3883,9 +3842,9 @@ impl Neighbourhood {
         now: Instant,
     ) {
         let packet = if cfg.entities { shared.client_street() } else { None };
-        // An empty snapshot also owns the street. Apply the block on the first
-        // packet, and release it even when the script has no local ped.
-        if packet.is_some() && !cfg.local_population {
+        // Street snapshots expire independently of population ownership.
+        // Never repopulate during a loading screen or a silent host phase.
+        if shared.suppress_population(cfg.entities, cfg.local_population) {
             if self.road_block.is_none() {
                 let supported = hook.native_exists.is_some_and(|has| unsafe {
                     has(id::DISABLE_AMBIENT_ROAD_POPULATION) != 0
@@ -3902,6 +3861,9 @@ impl Neighbourhood {
             if blocked {
                 unsafe { call(hook, id::ENABLE_AMBIENT_ROAD_POPULATION, &[]) };
             }
+            self.sweep_stats = Sweep::default();
+            self.deferred.clear();
+            self.next_sweep = now;
             log_line(hook, "entities: released local population");
         }
         match packet {
@@ -4568,7 +4530,7 @@ unsafe fn tick(
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, occupied, now) };
-    unsafe { neighbourhood.sweep(hook, shared, cfg, ped, &made, now) };
+    unsafe { neighbourhood.sweep(hook, shared, ped, &made, now) };
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
         log_line(hook, &note);
@@ -5524,26 +5486,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hosts_street_is_the_circle_around_what_it_sent() {
-        // Nothing sent: no street, and nothing of the client's is taken.
-        assert_eq!(host_street(&[]), None);
-        assert_eq!(host_street(&[[f32::NAN, 0.0, 0.0]]), None);
-        // One thing: a circle of the least radius around it.
-        let (centre, radius) = host_street(&[[100.0, 200.0, 5.0]]).unwrap();
-        assert_eq!((centre, radius), ([100.0, 200.0], STREET_LEAST));
-        // A street's worth: centred on them, reaching past the outermost.
-        let spots = [[0.0, 0.0, 0.0], [100.0, 0.0, 3.0], [50.0, 60.0, 9.0], [50.0, -60.0, 1.0]];
-        let street = host_street(&spots).unwrap();
-        assert_eq!(street.0, [50.0, 0.0]);
-        assert!((street.1 - (60.0 + STREET_MARGIN)).abs() < 1e-3, "{street:?}");
-        for spot in spots {
-            assert!(on_street(street, spot));
+    fn cleanup_follows_the_client_even_far_from_the_host() {
+        let player = [2000.0, -3000.0, 0.0];
+        let nearby = [2090.0, -3000.0, 0.0];
+        for kind in 1..=6 {
+            assert!(ambient_candidate(kind, nearby, player));
         }
-        // Height is no part of it; a block away is off it, and so is a
-        // client's own street on the far side of the map.
-        assert!(on_street(street, [50.0, 0.0, 400.0]));
-        assert!(!on_street(street, [50.0, 80.0, 0.0]));
-        assert!(!on_street(street, [2000.0, -3000.0, 0.0]));
+        for kind in [0, 7, 8, 99] {
+            assert!(!ambient_candidate(kind, nearby, player));
+        }
+        assert!(!ambient_candidate(4, [f32::NAN; 3], player));
+        assert!(!ambient_candidate(6, [0.0; 3], player));
     }
 
     #[test]

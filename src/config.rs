@@ -46,10 +46,7 @@ pub struct Config {
     pub ent_radius: f32,
     /// Neighbourhood packets per second (1..=10).
     pub ent_hz: u32,
-    /// Whether a client keeps its own pedestrians and traffic.  Off: while the
-    /// host's world is being received, the game's own population is held at
-    /// zero, so what the client draws is the host's street and not a second
-    /// copy of its own.  It comes back the moment the host goes quiet.
+    /// Keep local ambient traffic alongside the host's for the entire session.
     pub local_population: bool,
     /// Request gait changes while following the host's pedestrian path.
     pub peds_walk: bool,
@@ -263,8 +260,8 @@ impl Config {
              # Neighbourhood packets per second (1-10).\n\
              ent_hz={}\n\
              # A client's own pedestrians and traffic: 1 keeps its own city (so\n\
-             # the host's entities can be seen twice), 0 empties it while the\n\
-             # host's world is coming in, so the street is the host's.\n\
+             # the host's entities can be seen twice), 0 suppresses it for the\n\
+             # whole client session, including gaps between snapshots.\n\
              local_population={}\n\
              # Enable pedestrian gait changes and visible vehicle drivers.\n\
              # The host supplies movement with either setting.\n\

@@ -339,7 +339,11 @@ impl Shared {
         self.status.lock().is_ok_and(|s| s.connected && s.role == "client")
     }
 
-    /// Only a joined client may give control of its population to a peer.
+    pub fn suppress_population(&self, entities: bool, local_population: bool) -> bool {
+        entities && !local_population && self.is_client()
+    }
+
+    /// Only joined clients draw fresh street snapshots.
     pub fn client_street(&self) -> Option<(Vec<Seen>, Instant)> {
         if self.is_client() {
             self.remotes_stamped()
@@ -461,7 +465,24 @@ mod tests {
     }
 
     #[test]
-    fn only_a_connected_client_with_a_live_snapshot_yields_population() {
+    fn client_population_stays_off_before_during_and_after_street_packets() {
+        let s = Shared::new();
+        s.update(|status| status.role = "client".into());
+        assert!(!s.suppress_population(true, false));
+        s.update(|status| status.connected = true);
+        assert!(s.suppress_population(true, false));
+        s.set_remotes(vec![]);
+        assert!(s.suppress_population(true, false));
+        s.clear_remotes();
+        assert!(s.suppress_population(true, false));
+        assert!(!s.suppress_population(false, false));
+        assert!(!s.suppress_population(true, true));
+        s.update(|status| status.role = "host".into());
+        assert!(!s.suppress_population(true, false));
+    }
+
+    #[test]
+    fn only_a_connected_client_draws_live_snapshots() {
         let s = Shared::new();
         s.update(|status| status.role = "client".into());
         s.set_remotes(vec![]);

@@ -216,11 +216,12 @@ simply a new one.
 
 With `local_population=0` (default), a connected client blocks ambient road
 population when ViceHook supports both disable and restore. It also sets six
-density multipliers to zero each frame. This starts with the first street
-snapshot, even an empty one, and ends on disconnect, role change or two
-seconds without snapshots. The selective sweep handles remaining local
-traffic and skips replicas and their drivers. Set `local_population=1` to
-keep local traffic alongside the host's.
+density multipliers and the ambient vehicle range (when supported) to zero
+each frame. Suppression lasts from joining as a client until disconnect or
+role change, even before the first snapshot and during packet loss. A
+selective sweep follows the client, protecting replicas, drivers and player
+cars. Outside the host's streamed area the street may be empty. Set
+`local_population=1` to keep local traffic alongside the host's.
 
 ## Shared cars
 
@@ -320,12 +321,12 @@ stays at the first live client's initial position and orientation.
 
 | Seconds | Host street | Check on the client |
 | --- | --- | --- |
-| 0–10 | No street packets | Normal local traffic |
+| 0–10 | No street packets | Local suppression starts on join. Existing traffic clears. |
 | 10–40 | Three walking peds and two cars | Local ambient traffic clears nearby. The host avatar is separate. |
 | 40–55 | One ped and one car | Three replicas disappear after three missing updates. |
 | 55–65 | Empty snapshots | No host street actors remain. The host still controls population density. |
 | 65–80 | Five actors again | The street is rebuilt. |
-| 80–95 | Street packets stop | Replicas expire and local spawning resumes after the client timeout. |
+| 80–95 | Street packets stop | Replicas expire. Local spawning stays suppressed until disconnect. |
 
 The cycle repeats. The Banshee and Buffalo drive opposite each other around a 20 m diameter loop at 5 m/s. Pedestrians walk 20 m across the foreground. Drivers added by the
 client are separate from the five replicated entities. Mission entities and
