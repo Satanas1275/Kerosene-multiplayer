@@ -51,11 +51,9 @@ pub struct Config {
     /// zero, so what the client draws is the host's street and not a second
     /// copy of its own.  It comes back the moment the host goes quiet.
     pub local_population: bool,
-    /// Whether a replicated pedestrian walks on its own legs: the packet then
-    /// sets where it is going and the game plays the gait.
+    /// Request gait changes while following the host's pedestrian path.
     pub peds_walk: bool,
-    /// Seat a driver in every replicated car and let it drive the packet's
-    /// route, so the wheels and the engine are the game's.
+    /// Seat a visual driver in replicated cars without local navigation.
     pub drivers: bool,
     /// How a remote player's double is given legs while its peer moves.
     /// `0`: carried on the segment, no task (it slides).  `1`: a long walk
@@ -268,9 +266,8 @@ impl Config {
              # the host's entities can be seen twice), 0 empties it while the\n\
              # host's world is coming in, so the street is the host's.\n\
              local_population={}\n\
-             # Replicated pedestrians walk on their own legs and every\n\
-             # replicated car gets a driver who drives it, instead of both being\n\
-             # carried from packet to packet.  0: carried, no tasks.\n\
+             # Enable pedestrian gait changes and visible vehicle drivers.\n\
+             # The host supplies movement with either setting.\n\
              peds_walk={}\n\
              drivers={}\n\
              # A remote player's legs.  0: the double is carried and slides.\n\

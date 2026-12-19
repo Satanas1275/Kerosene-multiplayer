@@ -54,6 +54,27 @@ impl Glide {
         self.seen = true;
     }
 
+    /// Street actors have no local navigation. Drop implausible velocities
+    /// after a stall, a teleport or two packets delivered in one burst.
+    pub fn street_packet(&mut self, p: [f32; 3], h: f32, at: Instant, max_speed: f32) {
+        let span = at.saturating_duration_since(self.at).as_secs_f32();
+        self.packet(p, h, at);
+        self.span = span.clamp(0.05, 1.0);
+        if span > 1.2 || self.speed() > max_speed {
+            self.from = p;
+            self.from_h = h;
+        }
+    }
+
+    /// Stop at the last confirmed pose, including when a packet goes missing.
+    pub fn street_pose(&self, now: Instant) -> ([f32; 3], f32, [f32; 3]) {
+        if now.saturating_duration_since(self.at).as_secs_f32() >= self.span {
+            return (self.to, self.to_h, [0.0; 3]);
+        }
+        let (p, h) = self.sample(now);
+        (p, h, self.velocity())
+    }
+
     /// Where the puppet is drawn now, and which way it faces.
     pub fn sample(&self, now: Instant) -> ([f32; 3], f32) {        if !self.seen {
             return (self.to, self.to_h);
@@ -128,6 +149,33 @@ pub fn shortest_angle(delta: f32) -> f32 {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn street_motion_stops_at_the_host_and_turns_the_short_way() {
+        let now = Instant::now();
+        let mut g = Glide::new([0.0; 3], 6.2, now);
+        g.street_packet([0.0; 3], 6.2, now, 60.0);
+        let at = now + Duration::from_millis(200);
+        g.street_packet([4.0, 0.0, 0.0], 0.1, at, 60.0);
+        let (p, h, v) = g.street_pose(at + Duration::from_millis(100));
+        assert_eq!(p, [2.0, 0.0, 0.0]);
+        assert!(shortest_angle(h).abs() < 0.02);
+        assert_eq!(v, [20.0, 0.0, 0.0]);
+        assert_eq!(g.street_pose(at + Duration::from_secs(2)), ([4.0, 0.0, 0.0], 0.1, [0.0; 3]));
+    }
+
+    #[test]
+    fn street_corrections_never_launch_a_ped() {
+        let t = Instant::now();
+        let mut g = Glide::new([0.0; 3], 0.0, t);
+        g.street_packet([0.0; 3], 0.0, t, 12.0);
+        let at = t + Duration::from_millis(5);
+        g.street_packet([8.0; 3], 1.0, at, 12.0);
+        assert_eq!(g.street_pose(at), ([8.0; 3], 1.0, [0.0; 3]));
+        let later = at + Duration::from_secs(3);
+        g.street_packet([9.0; 3], 2.0, later, 12.0);
+        assert_eq!(g.street_pose(later), ([9.0; 3], 2.0, [0.0; 3]));
+    }
 
     #[test]
     fn a_puppet_walks_the_segment_between_two_packets() {

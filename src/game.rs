@@ -295,7 +295,6 @@ mod id {
     pub const TASK_WANDER_NAME: u64 = 0xAF59_151A;
     pub const SCRIPT_TASK_FOLLOW_NAME: u64 = 0x3EF8_67F4;
     pub const TASK_FOLLOW_NAME: u64 = 0x2DF5_A6AC;
-    pub const TASK_VEHICLE_DRIVE_TO_COORD: u64 = 0x9A62_8858_1D5D_55D0;
     pub const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
     pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
     pub const SET_PED_CAN_PLAY_AMBIENT_ANIMS: u64 = 0x66DA_58F1_9C8C_2ECB;
@@ -1418,68 +1417,6 @@ unsafe fn ride_of(hook: &Hook, car: Entity, puppets: &HashMap<String, Puppet>) -
 unsafe fn start_engine(hook: &Hook, car: Entity) {
     let [v, w] = car.cells();
     unsafe { call(hook, id::SET_VEHICLE_ENGINE_ON, &[v, w, 1, 1, 0]) };
-}
-
-/// `TASK_GO_STRAIGHT_TO_COORD`: the ped walks to the packet's position on its
-/// own legs, so its locomotion plays.  The speed is a move-blend ratio, not
-/// metres per second: 1 is a walk, 2 a jog, 3 a run.
-unsafe fn task_walk(hook: &Hook, ped: Entity, to: [f32; 3], speed: f32) {
-    let [a, b] = ped.cells();
-    let blend = (speed / 1.4).clamp(0.5, 3.0);
-    unsafe {
-        call(
-            hook,
-            id::TASK_GO_STRAIGHT_TO_COORD,
-            &[
-                a,
-                b,
-                u64::from(to[0].to_bits()),
-                u64::from(to[1].to_bits()),
-                u64::from(to[2].to_bits()),
-                u64::from(blend.to_bits()),
-                3_000, // how long the walk may take, in game time
-                0,
-                0,
-                u64::from(0.5f32.to_bits()),
-                u64::from(0.5f32.to_bits()),
-                0,
-            ],
-        );
-    }
-}
-
-/// What the game's own traffic drives like (`786603`: normal, no shortcuts
-/// through walls, obeying the road).
-const DRIVING_STYLE: u64 = 786_603;
-
-/// `TASK_VEHICLE_DRIVE_TO_COORD`: the seated driver drives the car to the
-/// packet's position, so the wheels, the engine and the suspension are the
-/// game's rather than a shape sliding over the tarmac.
-unsafe fn task_drive(hook: &Hook, driver: Entity, car: Entity, to: [f32; 3], speed: f32) {
-    let [a, b] = driver.cells();
-    let [v, w] = car.cells();
-    let xy = (to[0].to_bits() as u64) | ((to[1].to_bits() as u64) << 32);
-    let zw = u64::from(to[2].to_bits());
-    unsafe {
-        call(
-            hook,
-            id::TASK_VEHICLE_DRIVE_TO_COORD,
-            &[
-                a,
-                b,
-                v,
-                w,
-                xy,
-                zw,
-                u64::from(speed.clamp(1.0, 30.0).to_bits()),
-                0,
-                0, // this vehicle's own model
-                DRIVING_STYLE,
-                u64::from(3.0f32.to_bits()), // how close it stops
-                u64::from(0.0f32.to_bits()), // no straight-line shortcut
-            ],
-        );
-    }
 }
 
 /// Deletes any entity: a ped, a vehicle, what this mod made.
@@ -2650,23 +2587,8 @@ static LIST_KEY: AtomicU32 = AtomicU32::new(0);
 static LAST_NOTE: Mutex<String> = Mutex::new(String::new());
 static LAST_SPAWN: Mutex<String> = Mutex::new(String::new());
 
-// ---- Making a puppet move itself ------------------------------------------
-//
-// A puppet that is only placed every packet slides: the model has no gait.  The
-// engine animates what it moves itself, so a replicated ped is given a walk task
-// to the packet's position and a replicated car is given a driver and a drive
-// task -- the packets steer instead of carrying.  Placement is what is left for
-// what the game cannot walk its way out of: a teleport, a ped stuck behind a
-// wall, a car that ended up where a driver cannot get out of.
+// ---- Player locomotion ----------------------------------------------------
 
-/// How far a walking puppet may be from the packet's position before it is put
-/// there: past this, walking the error away would take longer than hiding it.
-const WALK_RESYNC: f32 = 8.0;
-/// How far a packet must have moved before the ped is tasked again: one task per
-/// packet restarts the gait ten times a second, which reads as a stutter.
-const WALK_STEP: f32 = 1.5;
-/// The shortest time between two walk tasks.
-const WALK_COMMAND: Duration = Duration::from_millis(500);
 /// How far past the peer a double's walk is aimed: it must never arrive, or it
 /// stands at the end of a finished task.  Long, too, because a walk of a metre
 /// is one the engine does not start.
@@ -3463,87 +3385,13 @@ unsafe fn legs_banner(hook: &Hook, banner: &Banner) {
     }
 }
 
-/// How long a ped may make no progress before it is put where it should be.
-const WALK_STUCK: Duration = Duration::from_millis(1600);
-/// The same, for a car that is no longer on its way.
-const DRIVE_RESYNC: f32 = 20.0;
-const DRIVE_STEP: f32 = 6.0;
-const DRIVE_COMMAND: Duration = Duration::from_millis(1000);
-const DRIVE_STUCK: Duration = Duration::from_millis(3000);
 /// The driver's seat of a vehicle.
 const DRIVER_SEAT: i32 = -1;
 /// The ped a replicated car is driven by: an ambient one, so a street full of
 /// the host's traffic does not fill up with protagonists.
 const DRIVER_MODEL: &str = "g_m_m_guardia_00";
 
-/// Where a puppet was last told to go, and how that is going.
-#[derive(Debug, Clone, Copy)]
-struct Walk {
-    /// The position of the last task.
-    to: [f32; 3],
-    /// When that task was given.
-    at: Instant,
-    /// The smallest gap seen since: a gap that stops shrinking is a ped behind
-    /// a wall, or a car against a kerb.
-    gap: f32,
-    /// When that gap last got smaller.
-    since: Instant,
-}
-
-impl Walk {
-    fn new(p: [f32; 3], now: Instant) -> Walk {
-        Walk { to: p, at: now, gap: f32::MAX, since: now }
-    }
-
-    /// A new start: the progress tracker begins again from here.
-    fn commanded(&mut self, to: [f32; 3], gap: f32, now: Instant) {
-        self.to = to;
-        self.at = now;
-        self.gap = gap;
-        self.since = now;
-    }
-}
-
-/// Walks a ped towards `to`, or puts it there when walking cannot close the gap.
-unsafe fn walk_to(
-    hook: &Hook,
-    ped: Entity,
-    to: [f32; 3],
-    h: f32,
-    walk: &mut Walk,
-    speed: f32,
-    now: Instant,
-) {
-    let here = unsafe { coords(hook, ped) };
-    let gap = apart(here, to);
-    let stuck = gap > 2.0 && now.duration_since(walk.since) > WALK_STUCK;
-    if gap > WALK_RESYNC || stuck {
-        unsafe {
-            place(hook, ped, to);
-            set_heading(hook, ped, h);
-        }
-        walk.commanded(to, gap, now);
-        return;
-    }
-    if gap + 0.25 < walk.gap {
-        walk.gap = gap;
-        walk.since = now;
-    }
-    // Close enough to be standing in it: only the facing is left to copy.
-    if gap < 1.0 {
-        unsafe { set_heading(hook, ped, h) };
-        return;
-    }
-    if apart(walk.to, to) > WALK_STEP && now.duration_since(walk.at) > WALK_COMMAND {
-        unsafe { task_walk(hook, ped, to, speed) };
-        // A moving target never makes the gap shrink: without this the "no
-        // progress" check teleported a running player every WALK_STUCK.
-        walk.commanded(to, gap, now);
-    }
-}
-
-/// Seats a driver in a replicated car, once, and lets it drive; a car whose
-/// model never streams in, or a lobby with `drivers=0`, keeps being carried.
+/// The seated driver is visual only. The host supplies the car's path.
 unsafe fn seat_driver(
     hook: &Hook,
     stream: &mut Stream,
@@ -3589,56 +3437,32 @@ unsafe fn seat_driver(
     }
 }
 
-/// Drives, or carries, one of the host's cars: the driver follows the packets
-/// until the two worlds have drifted further than a car can make up.
-unsafe fn drive_to(hook: &Hook, remote: &mut Remote, dt: f32, now: Instant, fresh: bool) {
-    let car = remote.entity;
-    let Some(driver) = remote.driver else {
-        // No driver, so nothing animates it: ease it along, and leave it alone
-        // once it sits where the packets put it.
-        let before = remote.p;
-        let before_h = remote.h;
-        let k = (dt * 12.0).min(1.0);
-        for i in 0..3 {
-            remote.p[i] += (remote.seen.p[i] - remote.p[i]) * k;
-        }
-        let delta = shortest_angle(remote.seen.h - remote.h);
-        remote.h = (remote.h + delta * k).rem_euclid(std::f32::consts::TAU);
-        if apart(before, remote.p) > 0.001 || shortest_angle(remote.h - before_h).abs() > 0.001 {
-            unsafe {
-                place(hook, car, remote.p);
-                set_heading(hook, car, remote.h);
+/// Move only along the host segment. The gait is a motion state, never
+/// a destination for local AI. Always send a final zero velocity at rest.
+unsafe fn draw_street(hook: &Hook, remote: &mut Remote, cfg: &Config, now: Instant) {
+    let (p, h, v) = remote.glide.street_pose(now);
+    let walking = remote.seen.k == entities::PED && cfg.peds_walk;
+    unsafe {
+        if walking {
+            let speed = v[0].hypot(v[1]);
+            let state = if speed < 0.2 {
+                id::MOTION_IDLE
+            } else if speed < 2.2 {
+                id::MOTION_WALK
+            } else {
+                id::MOTION_RUN
+            };
+            carry_walking(hook, remote.entity, p, v);
+            if remote.motion != Some(state) {
+                force_motion(hook, remote.entity, state);
+                remote.motion = Some(state);
             }
+        } else {
+            carry(hook, remote.entity, p, v);
         }
-        return;
-    };
-    // A driver keeps the car on its way between two packets: there is nothing
-    // to do until one arrives, and re-tasking it here is what made it stutter.
-    if !fresh {
-        return;
+        set_heading(hook, remote.entity, h);
     }
-    let here = unsafe { coords(hook, car) };
-    let gap = apart(here, remote.seen.p);
-    let stuck = gap > 6.0 && now.duration_since(remote.walk.since) > DRIVE_STUCK;
-    if gap > DRIVE_RESYNC || stuck {
-        unsafe {
-            place(hook, car, remote.seen.p);
-            set_heading(hook, car, remote.seen.h);
-        }
-        remote.walk.commanded(remote.seen.p, gap, now);
-        return;
-    }
-    if gap + 0.5 < remote.walk.gap {
-        remote.walk.gap = gap;
-        remote.walk.since = now;
-    }
-    if apart(remote.walk.to, remote.seen.p) > DRIVE_STEP
-        && now.duration_since(remote.walk.at) > DRIVE_COMMAND
-    {
-        unsafe { task_drive(hook, driver, car, remote.seen.p, remote.speed) };
-        // Same as for a walker: a moving car's gap does not shrink either.
-        remote.walk.commanded(remote.seen.p, gap, now);
-    }
+    remote.moving = v != [0.0; 3] || shortest_angle(h - remote.seen.h).abs() > 0.001;
 }
 
 /// How hard a peer's car is pulled onto the packets' position each second, and
@@ -3826,8 +3650,9 @@ struct Puppet {
 /// like in the last packet, and where it is drawn.
 struct Remote {
     entity: Entity,
-    p: [f32; 3],
-    h: f32,
+    glide: Glide,
+    motion: Option<u64>,
+    moving: bool,
     seen: entities::Seen,
     retry: Instant,
     /// The weapon this copy has been given, when to try again, and the health
@@ -3835,17 +3660,11 @@ struct Remote {
     gun: u32,
     gun_at: Instant,
     hp: i32,
-    /// The walk or drive task in flight.
-    walk: Walk,
     /// The ped seated in a replicated car, when one was made.
     driver: Option<Entity>,
     /// When to try seating a driver again.
     driver_retry: Instant,
-    /// How fast the last packet says it was going, in metres per second.
-    speed: f32,
-    /// Whether a packet has changed this copy since it was last moved: the
-    /// engine animates what it drives and walks, so a packet that repeats
-    /// itself leaves the entity alone.
+    /// Apply new snapshots even when the last segment has ended.
     fresh: bool,
     /// When the entity is looked at even without a new packet.
     next_check: Instant,
@@ -3853,9 +3672,11 @@ struct Remote {
 
 /// Takes a client's copy of one of the host's entities away: the car and the
 /// ped sitting in it.
-unsafe fn retire(hook: &Hook, remote: &mut Remote) {
+unsafe fn retire(hook: &Hook, remote: &mut Remote, occupied: Option<Entity>) {
     unsafe {
-        delete(hook, remote.entity);
+        if Some(remote.entity) != occupied {
+            delete(hook, remote.entity);
+        }
         if let Some(driver) = remote.driver.take() {
             delete(hook, driver);
         }
@@ -4058,7 +3879,7 @@ impl Neighbourhood {
         spawner: &mut create::Spawner,
         shared: &Shared,
         cfg: &Config,
-        dt: f32,
+        occupied: Option<Entity>,
         now: Instant,
     ) {
         let packet = if cfg.entities { shared.client_street() } else { None };
@@ -4091,11 +3912,6 @@ impl Neighbourhood {
                 // frame, read every speed as 0 and counted misses in frames.
                 // Step once per host packet.
                 let fresh_packet = self.last_packet != Some(stamp);
-                let packet_gap = self
-                    .last_packet
-                    .map(|at| stamp.saturating_duration_since(at).as_secs_f32())
-                    .unwrap_or(0.0)
-                    .clamp(0.05, 1.0);
                 self.last_packet = Some(stamp);
                 let drawing = self.puppets.values().filter(|r| r.entity.valid()).count();
                 ent_line(
@@ -4111,21 +3927,22 @@ impl Neighbourhood {
                     match change {
                         entities::Change::Born(at) => {
                             let Some(slot) = self.tracker.slot(at) else { continue };
+                            let mut glide = Glide::new(slot.seen.p, slot.seen.h, stamp);
+                            glide.packet(slot.seen.p, slot.seen.h, stamp);
                             self.puppets.insert(
                                 at,
                                 Remote {
                                     entity: Entity::default(),
-                                    p: slot.seen.p,
-                                    h: slot.seen.h,
+                                    glide,
+                                    motion: None,
+                                    moving: false,
                                     seen: slot.seen,
                                     retry: now,
                                     gun: 0,
                                     gun_at: now,
                                     hp: 0,
-                                    walk: Walk::new(slot.seen.p, now),
                                     driver: None,
                                     driver_retry: now,
-                                    speed: 1.0,
                                     fresh: true,
                                     next_check: now,
                                 },
@@ -4134,17 +3951,15 @@ impl Neighbourhood {
                         entities::Change::Moved(at) => {
                             let Some(slot) = self.tracker.slot(at) else { continue };
                             if let Some(remote) = self.puppets.get_mut(&at) {
-                                // How fast the host's world has it going, from
-                                // the distance between two packets.
-                                let gone = apart(remote.seen.p, slot.seen.p);
-                                remote.speed = (gone / packet_gap).clamp(1.0, 30.0);
+                                let limit = if slot.seen.k == entities::VEHICLE { 60.0 } else { 12.0 };
+                                remote.glide.street_packet(slot.seen.p, slot.seen.h, stamp, limit);
                                 remote.seen = slot.seen;
                                 remote.fresh = true;
                             }
                         }
                         entities::Change::Died(at) => {
                             if let Some(mut remote) = self.puppets.remove(&at) {
-                                unsafe { retire(hook, &mut remote) };
+                                unsafe { retire(hook, &mut remote, occupied) };
                             }
                         }
                     }
@@ -4162,7 +3977,7 @@ impl Neighbourhood {
                         if let entities::Change::Died(at) = change
                             && let Some(mut remote) = self.puppets.remove(&at)
                         {
-                            unsafe { retire(hook, &mut remote) };
+                            unsafe { retire(hook, &mut remote, occupied) };
                         }
                     }
                 }
@@ -4210,7 +4025,7 @@ impl Neighbourhood {
                         }
                         remote.entity = entity;
                         remote.driver = None;
-                        remote.walk = Walk::new(remote.seen.p, now);
+                        remote.motion = None;
                         remote.fresh = true;
                         remote.next_check = now;
                     }
@@ -4218,22 +4033,28 @@ impl Neighbourhood {
                 }
                 continue;
             }
-            // A packet is the only thing worth a native call: between two of
-            // them the engine animates what it drives and walks, so touching the
-            // entity every frame only cost the fiber its rate.
-            let fresh = std::mem::take(&mut remote.fresh);
-            if !fresh && now < remote.next_check {
+            // A player taking the wheel overrides the ambient street copy.
+            if Some(remote.entity) == occupied {
+                continue;
+            }
+            let check = std::mem::take(&mut remote.fresh) || now >= remote.next_check;
+            if !check && !remote.moving {
+                continue;
+            }
+            if !unsafe { exists(hook, remote.entity) } {
+                remote.entity = Entity::default();
+                if let Some(driver) = remote.driver.take() {
+                    unsafe { delete(hook, driver) };
+                }
+                continue;
+            }
+            unsafe { draw_street(hook, remote, cfg, now) };
+            if !check {
                 continue;
             }
             remote.next_check = now + Duration::from_millis(500);
-            if !unsafe { exists(hook, remote.entity) } {
-                remote.entity = Entity::default();
-                remote.driver = None;
-                continue;
-            }
             if remote.seen.k == entities::VEHICLE {
                 unsafe { seat_driver(hook, stream, spawner, remote, cfg, now) };
-                unsafe { drive_to(hook, remote, dt, now, fresh) };
             } else {
                 // What the host's ped has left, and what it is carrying: the
                 // health is what makes a body fall here too, the weapon is
@@ -4248,19 +4069,6 @@ impl Neighbourhood {
                     if unsafe { arm_puppet(hook, spawner, remote.entity, remote.seen.w) } {
                         remote.gun = remote.seen.w;
                     }
-                }
-                if fresh {
-                    unsafe {
-                        walk_to(
-                            hook,
-                            remote.entity,
-                            remote.seen.p,
-                            remote.seen.h,
-                            &mut remote.walk,
-                            remote.speed,
-                            now,
-                        )
-                    };
                 }
             }
         }
@@ -4709,12 +4517,14 @@ unsafe fn tick(
     // The same player, when alive and on foot: who the legs test is laid for.
     let mut on_foot = None;
     let mut local_car = None;
+    let mut occupied = None;
     if ped.valid() {
         let p = unsafe { coords(hook, ped) };
         let h = unsafe { heading(hook, ped) };
         let hp = unsafe { health(hook, ped) };
         let dead = unsafe { dead_or_dying(hook, ped) };
-        local_car = unsafe { vehicle_in(hook, ped) }.and_then(|car| {
+        occupied = unsafe { vehicle_in(hook, ped) };
+        local_car = occupied.and_then(|car| {
             unsafe { ride_of(hook, car, puppets) }.map(|ride| (ride, car))
         });
         let vehicle = local_car.map(|(ride, _)| ride);
@@ -4757,7 +4567,7 @@ unsafe fn tick(
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
-    unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
+    unsafe { neighbourhood.follow(hook, spawner, shared, cfg, occupied, now) };
     unsafe { neighbourhood.sweep(hook, shared, cfg, ped, &made, now) };
 
     if let Some(note) = unsafe { models.poll(hook, now) } {

@@ -14,8 +14,8 @@ what makes it work behind NAT without anyone hosting anything.
 Inside a lobby one player is the **host**: the one who created it. Its game also
 owns the world the others copy — the clock, the sky and the wanted level — so the
 police and the time of day are the same on every screen. Each client stays the
-only authority on its own ped; nobody is authoritative on the pedestrians, the
-traffic or the story, which each game simulates from its own save.
+only authority on its own ped. The host supplies nearby street movement.
+Each game keeps its own story progress.
 
 ## Installing the release ZIP
 
@@ -133,7 +133,7 @@ either file by hand does the same thing.
 | Clock, weather, wanted level | read in the host's game, in every packet, applied by the clients |
 | Host / client | the player who created the lobby owns the world; the status line says which one it is |
 | Pedestrians and vehicles near the host | its own nearby list, 24 nearest within `ent_radius`, `ent_hz` times a second, rebuilt as puppets |
-| Their gait and their drivers | every replicated ped walks its own way with `TASK_GO_STRAIGHT_TO_COORD`, every replicated car holds a driver who drives it with `TASK_VEHICLE_DRIVE_TO_COORD` (`peds_walk`, `drivers`) |
+| Their gait and their drivers | host positions and headings, optional ped locomotion (`peds_walk`) and visual drivers (`drivers`) |
 | Not (yet) | weapons, damage, what the peds and the drivers decide on their own, the mission and the story |
 
 Both players need the updated Multi.asi for appearance sync. The adapter in
@@ -166,25 +166,18 @@ within `ent_radius`, and sends them `ent_hz` times a second. A client
 create — peds and vehicles both, the vehicle cells being Kerosene's — and
 deletes it when the host has not had it for three packets.
 
-What moves them is the game, not this mod. A puppet that is only placed every
-packet slides: the model has no gait. So a replicated pedestrian is given
-`TASK_GO_STRAIGHT_TO_COORD` towards the packet's position, with a move-blend
-ratio derived from how fast the host's ped is going (under 1.4 m/s it walks,
-above it jogs, above ~4 m/s it runs), and it is re-tasked only when the packet
-has moved more than `WALK_STEP` — re-tasking every frame would restart the gait
-every frame. A replicated car gets a driver: an ambient ped is spawned, seated
-with `SET_PED_INTO_VEHICLE` in the driver's seat, its engine is turned over with
-`SET_VEHICLE_ENGINE_ON`, and it is told `TASK_VEHICLE_DRIVE_TO_COORD` to the
-packet's next position in the game's own normal driving style. The wheels turn,
-the suspension works, the engine sounds, and the seat is not empty.
+The client interpolates each street actor between two host snapshots and
+applies position, heading and velocity. Movement stops at the last confirmed
+pose if packets stop. A correction above 12 m/s for a pedestrian or 60 m/s
+for a car snaps to the new pose with zero velocity. Local physics can still
+affect a copy between updates.
 
-Both fall back to `SET_ENTITY_COORDS_NO_OFFSET` when the game cannot walk or
-drive the error away: a teleport (more than 6 m for a ped, 15 m for a car), a
-ped that has made no progress for 1.6 s — behind a wall — or a car stuck for
-2.5 s. That placement is also what a lobby with `peds_walk=0` or `drivers=0`
-uses for everything, which is the old, carried behaviour.
+With `peds_walk=1`, the client requests idle, walking or running animation
+based on the segment speed. With `drivers=1`, a visual driver sits in each
+replicated car. Neither receives a navigation task. Switching either option
+off leaves the host trajectory unchanged.
 
-**The other players are not carried like that.** A remote player's packet gives
+A remote player's packet gives
 a segment — where it was and where it is now, `sync_hz` apart — and the puppet
 is placed *inside* that segment on every frame ([`src/glide.rs`](src/glide.rs)):
 a peer walking the street is drawn walking at the game's own frame rate, not
@@ -247,8 +240,7 @@ never catch, and the fallback put it back on the packet every couple of packets.
 The host's own car is left out of the nearby list for the same reason: it is
 already crossing over as a car, not as one more vehicle of the street.
 
-What is still each player's own: weapons and damage, what a replicated ped or
-driver decides on its own (the walk and the drive are ours, not their AI), and
+Each game still simulates local physics and damage, and retains
 the missions, the jobs and the story progress, which are the save's. A guest
 script cannot carry the story machine from one game to another.
 
