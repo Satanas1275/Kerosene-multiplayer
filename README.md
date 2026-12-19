@@ -22,8 +22,8 @@ Each game keeps its own story progress.
 Close the game. Install Kerosene 0.10.0-alpha or newer with ViceHook.
 Copy `Multi.asi` directly into `%LOCALAPPDATA%\victory\mods`. On a fresh
 install also copy `Multi/settings.ini` into the corresponding subfolder.
-When upgrading, keep your settings. Update everyone in the lobby to 1.2.0
-for shared cars and appearance sync. Continue at step 2 below.
+When upgrading, keep your settings. Update everyone in the lobby to 1.3.0
+for street replication and PvP fixes. Continue at step 2 below.
 
 ## Playing
 
