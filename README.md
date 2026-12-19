@@ -221,11 +221,13 @@ within `MATCH_RANGE` ([`src/entities.rs`](src/entities.rs)): a car that drives
 keeps its puppet, one that has moved further than that between two packets is
 simply a new one.
 
-`local_population=0` (the default) then holds the client's own pedestrians and
-traffic at zero while the host's world is actually coming in — the density
-natives are per-frame, so the client's city comes back by itself the moment the
-host goes quiet, and a player alone in a lobby keeps their own world. Set it to
-1 to keep both cities, at the price of seeing the host's cars and peds twice.
+With `local_population=0` (default), a connected client blocks ambient road
+population when ViceHook supports both disable and restore. It also sets six
+density multipliers to zero each frame. This starts with the first street
+snapshot, even an empty one, and ends on disconnect, role change or two
+seconds without snapshots. The selective sweep handles remaining local
+traffic and skips replicas and their drivers. Set `local_population=1` to
+keep local traffic alongside the host's.
 
 ## Shared cars
 

@@ -335,6 +335,19 @@ impl Shared {
         Some((list.clone(), *at))
     }
 
+    pub fn is_client(&self) -> bool {
+        self.status.lock().is_ok_and(|s| s.connected && s.role == "client")
+    }
+
+    /// Only a joined client may give control of its population to a peer.
+    pub fn client_street(&self) -> Option<(Vec<Seen>, Instant)> {
+        if self.is_client() {
+            self.remotes_stamped()
+        } else {
+            None
+        }
+    }
+
     pub fn clear_remotes(&self) {
         if let Ok(mut slot) = self.remotes.lock() {
             *slot = None;
@@ -445,6 +458,24 @@ mod tests {
         assert_eq!(s.local_remotes().unwrap()[0].m, 2);
         s.clear_remotes();
         assert!(s.remotes().is_none());
+    }
+
+    #[test]
+    fn only_a_connected_client_with_a_live_snapshot_yields_population() {
+        let s = Shared::new();
+        s.update(|status| status.role = "client".into());
+        s.set_remotes(vec![]);
+        assert!(s.client_street().is_none());
+        s.update(|status| status.connected = true);
+        assert!(s.client_street().unwrap().0.is_empty());
+        s.update(|status| status.role = "host".into());
+        assert!(s.client_street().is_none());
+        s.update(|status| status.role = "client".into());
+        s.remotes.lock().unwrap().as_mut().unwrap().1 -= super::REMOTES_ALIVE;
+        assert!(s.client_street().is_none());
+        s.set_remotes(vec![]);
+        s.clear_remotes();
+        assert!(s.client_street().is_none());
     }
 
     #[test]

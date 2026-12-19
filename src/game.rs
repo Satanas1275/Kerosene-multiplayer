@@ -212,6 +212,9 @@ mod id {
     /// The nearest ped around a point: the fallback when the game's
     /// own list cannot be read.
     pub const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
+    pub const DISABLE_AMBIENT_ROAD_POPULATION: u64 = 0x577D_A37A_3923_3D5C;
+    pub const ENABLE_AMBIENT_ROAD_POPULATION: u64 = 0x1ADD_715E_436F_420B;
+    pub const SET_AMBIENT_PED_DENSITY: u64 = 0x1DF5_91DA_54F2_AAC0;
     // Per-frame density multipliers: stop calling them and the city comes back.
     pub const SET_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x20E1_0293_D13A_DD21;
     pub const SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x5E3F_C767_85AA_9EBC;
@@ -1819,6 +1822,7 @@ unsafe fn sweep_city(
 unsafe fn quiet_city(hook: &Hook) {
     let zero = u64::from(0.0f32.to_bits());
     unsafe {
+        call(hook, id::SET_AMBIENT_PED_DENSITY, &[zero]);
         call(hook, id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
         call(hook, id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
         call(hook, id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
@@ -3895,6 +3899,8 @@ const HEARD_EVERY: Duration = Duration::from_secs(4);
 /// The peds and vehicles of the lobby's world.  The host reads what is around
 /// it and sends it; a client drops its own and rebuilds the host's.
 struct Neighbourhood {
+    // Some(false) means the runtime only supports the density fallback.
+    road_block: Option<bool>,
     tracker: entities::Tracker,
     puppets: HashMap<usize, Remote>,
     stream: Stream,
@@ -3924,6 +3930,7 @@ struct Neighbourhood {
 impl Neighbourhood {
     fn new() -> Neighbourhood {
         Neighbourhood {
+            road_block: None,
             tracker: entities::Tracker::new(),
             puppets: HashMap::new(),
             stream: Stream::default(),
@@ -4000,7 +4007,7 @@ impl Neighbourhood {
         self.mine.retain(|car| unsafe { exists(hook, *car) });
         // The host scans a radius around the player, even when the
         // snapshot is empty. Do not shrink it to a few nearby replicas.
-        if shared.status().role != "client" || shared.remotes_stamped().is_none() {
+        if shared.client_street().is_none() {
             return;
         }
         let radius = cfg.ent_radius.clamp(20.0, 300.0);
@@ -4054,18 +4061,31 @@ impl Neighbourhood {
         dt: f32,
         now: Instant,
     ) {
-        if !cfg.entities {
-            return;
-        }
-        // The client's own city goes quiet only while the host's world is
-        // actually coming in: alone, or with the host gone, it is its own again.
-        let hearing = self.heard.map(|at| now.duration_since(at) < HEARD_EVERY).unwrap_or(false);
-        if !cfg.local_population && hearing {
+        let packet = if cfg.entities { shared.client_street() } else { None };
+        // An empty snapshot also owns the street. Apply the block on the first
+        // packet, and release it even when the script has no local ped.
+        if packet.is_some() && !cfg.local_population {
+            if self.road_block.is_none() {
+                let supported = hook.native_exists.is_some_and(|has| unsafe {
+                    has(id::DISABLE_AMBIENT_ROAD_POPULATION) != 0
+                        && has(id::ENABLE_AMBIENT_ROAD_POPULATION) != 0
+                });
+                if supported {
+                    unsafe { call(hook, id::DISABLE_AMBIENT_ROAD_POPULATION, &[1, 1]) };
+                }
+                self.road_block = Some(supported);
+                log_line(hook, &format!("entities: suppressing local population, road block={supported}"));
+            }
             unsafe { quiet_city(hook) };
+        } else if let Some(blocked) = self.road_block.take() {
+            if blocked {
+                unsafe { call(hook, id::ENABLE_AMBIENT_ROAD_POPULATION, &[]) };
+            }
+            log_line(hook, "entities: released local population");
         }
-        match shared.remotes_stamped() {
+        match packet {
             Some((list, stamp)) => {
-                self.heard = Some(now);
+                self.heard = Some(stamp);
                 // `remotes()` returns the same list every frame: stepping the
                 // tracker on it each frame marked every entity "fresh" each
                 // frame, read every speed as 0 and counted misses in frames.
@@ -4134,7 +4154,9 @@ impl Neighbourhood {
                 // The host went quiet: take its traffic away rather than leave
                 // it standing in our world.
                 let stale = self.heard.map(|at| now.duration_since(at) > HEARD_EVERY).unwrap_or(false);
-                if stale {
+                let left = self.heard.is_some() && (!cfg.entities || !shared.is_client());
+                if stale || left {
+                    self.last_packet = None;
                     self.heard = None;
                     for change in self.tracker.clear() {
                         if let entities::Change::Died(at) = change
