@@ -194,6 +194,13 @@ mod id {
     pub const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
     pub const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
     pub const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
+    pub const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46F1_79E0_F2F9_2ADD;
+    pub const GET_ENTITY_CAN_BE_DAMAGED: u64 = 0x0D0F_FA02_8A20_618C;
+    pub const SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP: u64 = 0x79B6_1FEA_F10E_504E;
+    pub const GET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x9D26_A0FB_8242_2FB7;
+    pub const SET_PED_RELATIONSHIP_GROUP_HASH: u64 = 0x7D62_226D_37F5_8B53;
+    pub const SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH: u64 = 0xAE78_6617_524C_0DF9;
+    pub const SET_PED_CONFIG_FLAG: u64 = 0x40BE_3B9C_E6EC_01B3;
     pub const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
     pub const DELETE_ENTITY: u64 = 0x42E6_5B68_B32C_7387;
     pub const DELETE_PED: u64 = 0x066C_9A3A_33F1_0EBF;
@@ -1341,13 +1348,17 @@ unsafe fn set_heading(hook: &Hook, e: Entity, h: f32) {
 }
 
 unsafe fn show_ped(hook: &Hook, e: Entity) {
+    unsafe { show_copy(hook, e, true) }
+}
+
+unsafe fn show_copy(hook: &Hook, e: Entity, invincible: bool) {
     let [a, b] = e.cells();
     unsafe {
         // The game's own async create leaves a new ped invisible, and a
         // mission entity is not cleared away by the world's cleanup.
         call(hook, id::SET_ENTITY_AS_MISSION_ENTITY, &[a, b, 1, 1]);
         call(hook, id::SET_ENTITY_VISIBLE, &[a, b, 1]);
-        call(hook, id::SET_ENTITY_INVINCIBLE, &[a, b, 1]);
+        call(hook, id::SET_ENTITY_INVINCIBLE, &[a, b, invincible as u64]);
     }
 }
 
@@ -2549,11 +2560,49 @@ unsafe fn set_health(hook: &Hook, e: Entity, hp: i32) {
     };
 }
 
-/// Lets a ped take damage: a copy of the host's ped is not the invincible
-/// mission entity a player's puppet is.
+/// Undo the invincibility used when showing protected copies.
 unsafe fn damageable(hook: &Hook, e: Entity) {
     let [a, b] = e.cells();
     unsafe { call(hook, id::SET_ENTITY_INVINCIBLE, &[a, b, 0]) };
+}
+
+// The non-police Guardia group measured by Kerosene on build 1.0.2.1
+// (research/bodyguards/POLICE.md). Never change the global relationship table.
+const REMOTE_SIDE: u32 = 0x2B2C_5C38;
+
+fn pvp_copy(uid: &str, me: Entity, copy: Entity) -> bool {
+    me.valid() && copy.valid() && copy != me && !uid.starts_with("legs-test-")
+}
+
+/// Player models can inherit the story partner's side and damage protection.
+/// Only touch a network puppet, never the player or a story actor. The
+/// companion flag is documented in No Restricted Areas, restricted.cpp.
+unsafe fn enable_pvp(hook: &Hook, me: Entity, copy: Entity, report: bool) {
+    let [a, b] = copy.cells();
+    unsafe {
+        let local = cell(hook, id::GET_PED_RELATIONSHIP_GROUP_HASH, &me.cells()) as u32;
+        let side = if local == REMOTE_SIDE { joaat("CIVMALE") } else { REMOTE_SIDE };
+        let old = cell(hook, id::GET_PED_RELATIONSHIP_GROUP_HASH, &[a, b]) as u32;
+        if report || old != side {
+            call(hook, id::SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH, &[a, b, side as u64]);
+            call(hook, id::SET_PED_RELATIONSHIP_GROUP_HASH, &[a, b, side as u64]);
+        }
+        let group = entity_of(hook, id::GET_PED_GROUP_INDEX, &me.cells());
+        if group.valid() && in_group(hook, copy, group) {
+            call(hook, id::REMOVE_PED_FROM_GROUP, &[a, b]);
+        }
+        call(hook, id::SET_PED_CONFIG_FLAG, &[a, b, 0x1CF, 0]);
+        damageable(hook, copy);
+        call(hook, id::SET_ENTITY_CAN_BE_DAMAGED, &[a, b, 1]);
+        if local != 0 {
+            call(hook, id::SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP, &[a, b, 1, local as u64]);
+        }
+        if report {
+            let new = cell(hook, id::GET_PED_RELATIONSHIP_GROUP_HASH, &[a, b]) as u32;
+            let vulnerable = cell(hook, id::GET_ENTITY_CAN_BE_DAMAGED, &[a, b]) & 0xff != 0;
+            log_line(hook, &format!("combat: peer side {old:08X}->{new:08X} local={local:08X} damageable={vulnerable}"));
+        }
+    }
 }
 
 /// What this game fires while the trigger is held.
@@ -4643,7 +4692,7 @@ unsafe fn tick(
     }
 
     let mut peers = shared.peers();
-    // The local owner decides death. Retire the invincible visual copy until
+    // The local owner decides death. Retire the visual copy until
     // the owner reports a respawn, using the same cleanup as a departure.
     peers.retain(|(_, peer)| peer.alive);
     // How the doubles are given legs: what the settings say, or, in the legs
@@ -4775,9 +4824,13 @@ unsafe fn tick(
                 match spawner.ped(hook, key, peer.p, peer.h) {
                     Ok(entity) => {
                         unsafe {
-                            show_ped(hook, entity);
+                            let target = pvp_copy(uid, ped, entity);
+                            show_copy(hook, entity, !target);
                             give_body(hook, entity);
                             give_gait(hook, entity);
+                            if target {
+                                enable_pvp(hook, ped, entity, true);
+                            }
                         }
                         puppet.entity = entity;
                         puppet.drawn_model = key;
@@ -4833,8 +4886,9 @@ unsafe fn tick(
             // here, and the frame sits at the head of the next.
             puppet.glide.packet(peer.p, peer.h, now);
         }
-        if fresh || now >= puppet.checked {
-            puppet.checked = now + Duration::from_millis(1000);
+        // Moving every frame must not postpone the periodic protection check.
+        let periodic = now >= puppet.checked;
+        if fresh || periodic {
             if !unsafe { exists(hook, puppet.entity) } {
                 if let Some(car) = puppet.ride.take() {
                     unsafe { delete(hook, car) };
@@ -4842,6 +4896,29 @@ unsafe fn tick(
                 unsafe { drop_guide(hook, Entity::default(), puppet.guide.take()) };
                 puppet.entity = Entity::default();
                 continue;
+            }
+        }
+        if periodic {
+            puppet.checked = now + Duration::from_secs(1);
+            if pvp_copy(uid, ped, puppet.entity) {
+                // A local impact can kill a visual copy before its owner's
+                // state arrives. Keep the vehicle, replace just that ped.
+                if unsafe { dead_or_dying(hook, puppet.entity) } {
+                    unsafe {
+                        drop_guide(hook, puppet.entity, puppet.guide.take());
+                        delete(hook, puppet.entity);
+                    }
+                    puppet.entity = Entity::default();
+                    puppet.retry = now;
+                    puppet.seat_at = now;
+                    continue;
+                }
+                unsafe {
+                    enable_pvp(hook, ped, puppet.entity, false);
+                    if peer.hp > 0 && health(hook, puppet.entity) != peer.hp {
+                        set_health(hook, puppet.entity, peer.hp.clamp(1, 1000));
+                    }
+                }
             }
         }
         if probing && uid.starts_with("legs-test-") {
@@ -5640,6 +5717,17 @@ mod tests {
         assert_eq!(trial_names(legs::Trial::Street), (id::SCRIPT_TASK_WALK_NAME, id::TASK_WALK_NAME));
         assert_eq!(status_names(9), (id::SCRIPT_TASK_FOLLOW_NAME, id::TASK_FOLLOW_NAME));
         assert_eq!(status_names(1), (id::SCRIPT_TASK_WALK_NAME, id::TASK_WALK_NAME));
+    }
+
+    #[test]
+    fn pvp_only_targets_valid_network_doubles() {
+        let me = Entity { a: 1, b: 2 };
+        let copy = Entity { a: 3, b: 4 };
+        assert!(pvp_copy("world-bot", me, copy));
+        assert!(!pvp_copy("legs-test-near", me, copy));
+        assert!(!pvp_copy("peer", me, me));
+        assert!(!pvp_copy("peer", Entity::default(), copy));
+        assert!(!pvp_copy("peer", me, Entity::default()));
     }
 
     #[test]

@@ -243,7 +243,9 @@ never catch, and the fallback put it back on the packet every couple of packets.
 The host's own car is left out of the nearby list for the same reason: it is
 already crossing over as a car, not as one more vehicle of the street.
 
-For PvP, update both games. A player's visible copy remains invulnerable.
+For PvP, update both games. Remote player copies accept hits and use a
+separate relationship group so the game can allow firing at a protagonist.
+The client refreshes these settings and the reported health once a second.
 The player's own game resolves incoming shots, checks the first obstruction
 and caps damage by weapon group. A dead player's copy disappears until the
 next live state. There is no rewind for latency, so moving targets can differ
