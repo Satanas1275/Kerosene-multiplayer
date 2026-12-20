@@ -458,3 +458,17 @@ What it links against keeps its own terms: ViceHook is MIT, and the natives it
 exposes (`sdk/inc/natives.h`) are CC BY 4.0. The emulator and the game are not
 this repository's, and neither is their licence.
 
+
+## Discord Rich Presence
+
+With `discord_rpc=1` (default), the desktop Discord client displays your role,
+public/private lobby type, player count and elapsed time. The mod never
+sends the lobby code, node, player names or join links to Discord. Set
+`discord_rpc=0` to opt out. The VI Multi icon is in `assets/vi-multi.png`.
+
+Windows and Wine with a Discord IPC bridge use the named pipe directly.
+For native Linux Discord without a bridge, run `./discord-wine.sh` from the
+mod source directory alongside the game. It uses the same local Discord IPC
+protocol and clears the activity if the game's status file stops updating.
+Pass the path to `Multi/status.ini` for a nonstandard prefix. Use only one
+bridge at a time.

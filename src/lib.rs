@@ -19,6 +19,7 @@
 
 pub mod appearance;
 pub mod config;
+pub mod discord;
 pub mod entities;
 pub mod glide;
 pub mod legs;

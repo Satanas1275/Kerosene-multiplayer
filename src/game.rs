@@ -4388,6 +4388,18 @@ unsafe fn boot(module: Module) {
         None => Live::new(PathBuf::new(), PathBuf::new(), cfg.clone()),
     });
     let _ = LIVE.set(Arc::clone(&live));
+    let presence = shared.clone();
+    let switches = live.clone();
+    let _ = std::thread::Builder::new().name("multi-discord".into()).spawn(move || {
+        crate::discord::run(|| {
+            let state = presence.status();
+            (state.enabled && state.connected && switches.config().discord_rpc).then(|| crate::discord::Lobby {
+                host: state.role == "host",
+                public: !state.room.is_empty(),
+                count: state.players.len().max(presence.peers().len() + 1),
+            })
+        })
+    });
     let published = Arc::clone(&live);
     let watched = Arc::clone(&shared);
     let _ = std::thread::Builder::new()

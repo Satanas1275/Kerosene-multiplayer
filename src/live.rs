@@ -109,9 +109,13 @@ impl Live {
                 && at.elapsed() < std::time::Duration::from_secs(3))
             .map(|(_, line)| one_line(line)).unwrap_or_default();
         let players = if status.connected { peers.max(1) } else { 0 };
+        let discord_rpc = u8::from(self.config().discord_rpc);
+        let lobby_size = if status.connected { status.players.len().max(peers + 1) } else { 0 };
         let text = format!(
             "# Kerosene Multi: what the mod is doing.  Rewritten once a second; Kerosene's\n\
              # Multiplayer tab reads it and the mod itself never does.\n\
+             discord_rpc={discord_rpc}\n\
+             lobby_size={lobby_size}\n\
              state={state}\n\
              role={}\n\
              node={}\n\

@@ -5,6 +5,7 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    pub discord_rpc: bool,
     /// Run at all: the switch Kerosene's Addons page turns.  Off until the
     /// player turns it on: a mod that dials out on its
     /// own the first time it is installed does not.
@@ -88,6 +89,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            discord_rpc: true,
             enabled: false,
             // The service the game's own node list is published at.
             nodes_url: "https://online-services.rocknite-studio.com/nodes.json".into(),
@@ -128,6 +130,7 @@ impl Config {
             let key = key.trim().to_ascii_lowercase();
             let value = value.trim().trim_matches('"').trim();
             match key.as_str() {
+                "discord_rpc" => cfg.discord_rpc = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
                 "enabled" | "on" => {
                     cfg.enabled = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
                 }
@@ -215,6 +218,8 @@ impl Config {
              \n\
              # Off until you turn it on: open Addons > Kerosene Multi.  0: nothing\n\
              # is sent and no ped is drawn.\n\
+             # Show lobby type, player count and elapsed time on Discord.\n\
+             discord_rpc={}\n\
              enabled={}\n\
              # Where the node list comes from (no account needed: players without\n\
              # one are placed in the `crack` lobby, which is what this mod uses).\n\
@@ -299,6 +304,7 @@ impl Config {
              # them.  Read when the game starts.\n\
              legs_test={}\n\
 ",
+            u8::from(c.discord_rpc),
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
             c.game_id,
