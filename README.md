@@ -22,8 +22,9 @@ Each game keeps its own story progress.
 Close the game. Install Kerosene 0.10.0-alpha or newer with ViceHook.
 Copy `Multi.asi` directly into `%LOCALAPPDATA%\victory\mods`. On a fresh
 install also copy `Multi/settings.ini` into the corresponding subfolder.
-When upgrading, keep your settings. Update everyone in the lobby to 1.3.0
-for street replication and PvP fixes. Continue at step 2 below.
+When upgrading, keep your settings. Update everyone in the lobby to 1.4.0
+for text and voice chat. Use Kerosene 0.13.5 or later for movable widgets
+and rebindable hotkeys. Continue at step 2 below.
 
 ## Playing
 
@@ -483,6 +484,11 @@ mod source directory alongside the game. It uses the same local Discord IPC
 protocol and clears the activity if the game's status file stops updating.
 Pass the path to `Multi/status.ini` for a nonstandard prefix. Use only one
 bridge at a time.
+
+The release ZIP includes an optional Linux helper. Copy the contents of
+`linux/` into `apps/kerosene-multi/` under VIctory, make `discord-play.sh`,
+`discord-wine.sh` and `target/release/multi-discord` executable, then append
+`discord-run.conf` once to VIctory's `run.conf`. Skip this if already set up.
 
 For automatic startup on Linux with the mod checkout at `apps/kerosene-multi`,
 build `cargo build --release --locked --bin multi-discord` and append the
