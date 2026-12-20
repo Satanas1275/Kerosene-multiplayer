@@ -110,6 +110,7 @@ pub enum Command {
 }
 
 pub struct Shared {
+    pub chat: crate::chat::Chat,
     local: Mutex<Option<Local>>,
     /// What this player's own game says: the fiber writes it, the net thread
     /// sends it when this player is the host.
@@ -156,6 +157,7 @@ impl Default for Shared {
 impl Shared {
     pub fn new() -> Shared {
         Shared {
+            chat: Default::default(),
             local: Mutex::new(None),
             local_world: Mutex::new(None),
             world: Mutex::new(None),
@@ -365,6 +367,12 @@ impl Shared {
             }
             peers.insert(uid.to_string(), peer);
         }
+    }
+
+    pub fn peer_name(&self, uid: &str) -> Option<String> {
+        let peers = self.peers.lock().ok()?;
+        let peer = peers.get(uid)?;
+        (peer.seen.elapsed() < Duration::from_secs(5)).then(|| peer.name.clone())
     }
 
     pub fn drop_peer(&self, uid: &str) {

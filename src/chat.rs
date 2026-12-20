@@ -1,0 +1,130 @@
+//! Lobby-scoped transient chat. Names come from peer state, never from chat payloads.
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+const LIMIT: usize = 120;
+const RATE: Duration = Duration::from_millis(650);
+#[derive(Default)]
+struct State {
+    active: bool,
+    pending: VecDeque<String>,
+    history: VecDeque<(Instant, String)>,
+    recent: HashMap<String, Instant>,
+}
+#[derive(Default)]
+pub struct Chat(Mutex<State>);
+
+fn clean(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(*c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'~')
+        })
+        .take(LIMIT)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+impl Chat {
+    pub fn reset(&self, active: bool) {
+        if let Ok(mut s) = self.0.lock() {
+            *s = State {
+                active,
+                ..State::default()
+            }
+        }
+    }
+    pub fn send(&self, text: &str) -> Result<(), &'static str> {
+        self.post("", "You", text)
+    }
+    pub fn receive(&self, id: &str, name: &str, text: &str) {
+        if !id.is_empty() && id.len() <= 128 && text.len() <= LIMIT * 4 {
+            let _ = self.post(id, name, text);
+        }
+    }
+    fn post(&self, id: &str, name: &str, text: &str) -> Result<(), &'static str> {
+        let mut s = self.0.lock().map_err(|_| "Chat unavailable")?;
+        if !s.active {
+            return Err("Join a lobby and enable chat first");
+        }
+        let msg = clean(text);
+        if msg.is_empty() {
+            return Err("Empty message");
+        }
+        if text.chars().count() > LIMIT {
+            return Err("Use at most 120 characters");
+        }
+        let now = Instant::now();
+        s.recent.retain(|_, at| now.duration_since(*at) < RATE);
+        if s.recent.contains_key(id) || s.recent.len() >= 64 {
+            return Err("Slow down");
+        }
+        if id.is_empty() {
+            if s.pending.len() >= 4 {
+                return Err("Chat queue full");
+            }
+            s.pending.push_back(msg.clone());
+        }
+        s.recent.insert(id.to_owned(), now);
+        let who: String = clean(name).chars().take(20).collect();
+        if s.history.len() >= 24 {
+            s.history.pop_front();
+        }
+        s.history.push_back((now, format!("{who}: {msg}")));
+        Ok(())
+    }
+    pub fn take(&self) -> Option<String> {
+        self.0.lock().ok()?.pending.pop_front()
+    }
+    pub fn lines(&self, expanded: bool) -> Vec<String> {
+        let Ok(s) = self.0.lock() else { return vec![] };
+        let mut lines = vec![];
+        for (at, line) in s.history.iter().rev() {
+            if !expanded && at.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+            let chars: Vec<_> = line.chars().collect();
+            for chunk in chars.chunks(48).rev() {
+                lines.push(chunk.iter().collect());
+            }
+            if lines.len() >= if expanded { 12 } else { 4 } {
+                break;
+            }
+        }
+        lines.reverse();
+        lines
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_cross_lobby_messages() {
+        let c = Chat::default();
+        assert!(c.send("hey").is_err());
+        c.reset(true);
+        c.send("hello").unwrap();
+        assert!(c.send("spam").is_err());
+        assert_eq!(c.take().as_deref(), Some("hello"));
+        assert!(c.take().is_none());
+        c.reset(true);
+        c.send("cancel").unwrap();
+        c.reset(false);
+        assert!(c.take().is_none());
+        assert!(c.lines(true).is_empty());
+    }
+    #[test]
+    fn filter_controls_and_floods() {
+        let c = Chat::default();
+        c.reset(true);
+        c.receive("a", "Lou", "salut\nça\0 va ?");
+        c.receive("a", "Lou", "spam");
+        c.receive("b", "Jim", &"x".repeat(121));
+        assert_eq!(c.lines(false), vec!["Lou: salut ça va ?"]);
+    }
+}

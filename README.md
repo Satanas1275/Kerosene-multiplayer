@@ -472,3 +472,11 @@ mod source directory alongside the game. It uses the same local Discord IPC
 protocol and clears the activity if the game's status file stops updating.
 Pass the path to `Multi/status.ini` for a nonstandard prefix. Use only one
 bridge at a time.
+
+## Lobby chat
+
+Open **Addons → Kerosene Multi → Multiplayer → Lobby chat** and submit
+a message of up to 120 characters. Everyone in the lobby with chat enabled
+can read it. Hold **F6** to see recent lines. History is kept in memory
+and cleared when the lobby changes. Set `chat=0` to disable text chat.
+Messages go through the lobby relay and are not end-to-end encrypted.

@@ -5386,6 +5386,20 @@ mod ink {
 
 unsafe fn hud(hook: &Hook, shared: &Shared) {
     let status = shared.status();
+    if status.connected {
+        let expanded = unsafe { GetAsyncKeyState(0x75) } as u16 & 0x8000 != 0;
+        let lines = shared.chat.lines(expanded);
+        if !lines.is_empty() {
+            let height = lines.len() as f32 * 0.024 + 0.016;
+            unsafe {
+                rect(hook, 0.018, 0.67 - height, 0.43, height, ink::GLASS);
+                rect(hook, 0.018, 0.67 - height, 0.002, height, ink::ACCENT);
+                for (i, line) in lines.iter().enumerate() {
+                    text(hook, line, 0.027, 0.678 - height + i as f32 * 0.024, 0.016, ink::TEXT, 0);
+                }
+            }
+        }
+    }
     // One notification per status change, not one per frame.
     if !status.note.is_empty() {
         if let Ok(mut last) = LAST_NOTE.lock() {

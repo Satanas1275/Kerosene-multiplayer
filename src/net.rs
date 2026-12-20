@@ -432,6 +432,14 @@ fn relay(
     let Joined { ws, lobby, code, players, me, role, room, node_id, name } = joined;
     let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
     let (room, node_id, name) = (room.as_str(), node_id.as_str(), name.as_str());
+    struct Session<'a>(&'a Shared);
+    impl Drop for Session<'_> {
+        fn drop(&mut self) {
+            self.0.chat.reset(false);
+        }
+    }
+    let _session = Session(shared);
+    shared.chat.reset(cfg.chat);
     // A round queued on the way out of a room must never reach the next one.
     shared.take_fired();
     shared.take_shots();
@@ -500,6 +508,10 @@ fn relay(
                     json!({ "lobby_id": lobby_id, "data": packet.value() }),
                 ))?;
             }
+        }
+        if let Some(text) = shared.chat.take() {
+            ws.send_text(&proto::envelope("relay",
+                json!({"lobby_id":lobby_id,"data":{"t":"chat","text":text}})))?;
         }
         // The rounds fired since the last pass, on their own messages: a burst
         // is faster than the state rate, and a bullet that waited for the next
@@ -748,6 +760,14 @@ fn handle(
         "data_relay" => {
             let from = message.text("from");
             let data = message.payload.get("data").cloned().unwrap_or(Value::Null);
+            if data["t"] == "chat" {
+                if let Some(text) = data["text"].as_str()
+                    && let Some(name) = shared.peer_name(&from)
+                {
+                    shared.chat.receive(&from, &name, text);
+                }
+                return Ok(false);
+            }
             // A round another player fired: the fiber fires it in this world,
             // so the bullet, the impact and the damage are this game's own.
             if data.get("t").and_then(Value::as_str) == Some("f") {
@@ -1074,6 +1094,17 @@ mod tests {
 
     fn relay_of(from: &str, data: &str) -> String {
         format!(r#"{{"v":1,"op":"data_relay","payload":{{"from":"{from}","data":{data}}}}}"#)
+    }
+
+    #[test]
+    fn chat_relay_uses_sender_identity() {
+        let shared = Shared::new();
+        shared.chat.reset(true);
+        let log: Log = Arc::new(|_| {});
+        for data in [r#"{"t":"s","n":"Lou"}"#, r#"{"t":"chat","n":"Fake","text":"hey"}"#] {
+            handle(&shared, &relay_of("u", data), &mut Vec::new(), &mut 0, &log).unwrap();
+        }
+        assert_eq!(shared.chat.lines(false), vec!["Lou: hey"]);
     }
 
     #[test]

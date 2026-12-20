@@ -187,6 +187,7 @@ const _: [(); 8 * 4 + 36 * 8] = [(); size_of::<ApiV1>()];
 
 static API: AtomicPtr<ApiV1> = AtomicPtr::new(core::ptr::null_mut());
 static ON: AtomicI32 = AtomicI32::new(0);
+static CHAT_ROW: AtomicI32 = AtomicI32::new(0);
 static HUD_ROW: AtomicI32 = AtomicI32::new(0);
 /// The values seen last, so a change made elsewhere (a hand-edited
 /// `settings.ini`) moves the rows here too.
@@ -229,6 +230,20 @@ fn ctx(api: &ApiV1) -> *mut c_void {
 unsafe extern "C" fn on_toggle(_user: *mut c_void, value: i32) {
     if let Some(shared) = crate::game::shared() {
         shared.ask(Command::Enabled(value != 0));
+    }
+}
+
+unsafe extern "C" fn on_chat(_user: *mut c_void, value: *const c_char) {
+    let line = unsafe { text_of(value) };
+    if let Some(api) = api()
+        && api.size as usize >= field_end(offset_of!(ApiV1, item_set_text))
+    {
+        unsafe { (api.item_set_text)(ctx(api), CHAT_ROW.load(Ordering::Relaxed) as Item, c"".as_ptr()) };
+    }
+    if let Some(shared) = crate::game::shared()
+        && let Err(reason) = shared.chat.send(&line)
+    {
+        unsafe { notify(reason) };
     }
 }
 
@@ -440,6 +455,14 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
         )
     };
     ON.store(on as i32, Ordering::Relaxed);
+    let chat = unsafe {
+        (api.add_text_input)(
+            context, page, c"Lobby chat".as_ptr(),
+            c"Send to everyone in this lobby. Hold F6 to read recent messages.".as_ptr(),
+            c"Message (120 characters)".as_ptr(), c"".as_ptr(), on_chat, core::ptr::null_mut(),
+        )
+    };
+    CHAT_ROW.store(chat as i32, Ordering::Relaxed);
     SEEN_ON.store(if cfg.enabled { 1 } else { 0 }, Ordering::Relaxed);
 
     let _ = unsafe {
