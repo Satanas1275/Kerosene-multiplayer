@@ -9,6 +9,7 @@ const RATE: Duration = Duration::from_millis(650);
 #[derive(Default)]
 struct State {
     active: bool,
+    draft: Option<String>,
     pending: VecDeque<String>,
     history: VecDeque<(Instant, String)>,
     recent: HashMap<String, Instant>,
@@ -39,6 +40,53 @@ impl Chat {
             }
         }
     }
+    pub fn active(&self) -> bool {
+        self.0.lock().is_ok_and(|s| s.active)
+    }
+    pub fn draft(&self) -> Option<String> {
+        self.0.lock().ok()?.draft.clone()
+    }
+    pub fn begin(&self) {
+        if let Ok(mut s) = self.0.lock()
+            && s.active
+        {
+            s.draft = Some(String::new())
+        }
+    }
+    pub fn cancel(&self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.draft = None;
+        }
+    }
+    pub fn edit(&self, text: &str, backspace: bool) {
+        if let Ok(mut s) = self.0.lock()
+            && let Some(line) = s.draft.as_mut()
+        {
+            if backspace {
+                line.pop();
+            }
+            let left = LIMIT.saturating_sub(line.chars().count());
+            line.extend(
+                text.chars()
+                    .filter(|c| !c.is_control() && *c != '~')
+                    .take(left),
+            );
+        }
+    }
+    pub fn submit(&self) -> Result<(), &'static str> {
+        let mut s = self.0.lock().map_err(|_| "Chat unavailable")?;
+        let Some(line) = s.draft.take() else {
+            return Ok(());
+        };
+        if line.trim().is_empty() {
+            return Ok(());
+        }
+        if let Err(reason) = Self::append(&mut s, "", "You", &line) {
+            s.draft = Some(line);
+            return Err(reason);
+        }
+        Ok(())
+    }
     pub fn send(&self, text: &str) -> Result<(), &'static str> {
         self.post("", "You", text)
     }
@@ -49,6 +97,9 @@ impl Chat {
     }
     fn post(&self, id: &str, name: &str, text: &str) -> Result<(), &'static str> {
         let mut s = self.0.lock().map_err(|_| "Chat unavailable")?;
+        Self::append(&mut s, id, name, text)
+    }
+    fn append(s: &mut State, id: &str, name: &str, text: &str) -> Result<(), &'static str> {
         if !s.active {
             return Err("Join a lobby and enable chat first");
         }
@@ -103,6 +154,23 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_chat_is_unicode_and_clears_on_session_change() {
+        let c = Chat::default();
+        c.reset(true);
+        c.begin();
+        c.edit("Ça va !", false);
+        c.edit("?", true);
+        c.submit().unwrap();
+        assert_eq!(c.take().as_deref(), Some("Ça va ?"));
+        c.begin();
+        c.edit(&"é".repeat(150), false);
+        assert_eq!(c.draft().unwrap().chars().count(), 120);
+        c.reset(false);
+        c.reset(true);
+        c.submit().unwrap();
+        assert!(c.take().is_none());
+    }
     #[test]
     fn no_cross_lobby_messages() {
         let c = Chat::default();

@@ -17,6 +17,8 @@
 
 #![allow(dead_code)]
 
+mod input;
+
 use core::ffi::{CStr, c_char, c_void};
 use std::ffi::CString;
 use core::mem::{offset_of, size_of};
@@ -375,7 +377,9 @@ unsafe extern "C" fn list_text(_user: *mut c_void, out: *mut c_char, capacity: u
 /// (`settings.ini` edited by hand), and keeps the public lobby list current.
 unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
     if let Some(shared) = crate::game::shared() {
-        shared.voice.foreground(!menu_open());
+        let menu = menu_open();
+        let typing = input::tick(&shared.chat, menu);
+        shared.voice.foreground(!menu && !typing);
     }
     let started = START.get_or_init(Instant::now);
     let now = started.elapsed().as_millis() as u64;
@@ -473,7 +477,7 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
         (api.add_text_input)(
             context, page, c"Lobby chat".as_ptr(),
             c"Send to everyone in this lobby. Hold F6 to read recent messages.".as_ptr(),
-            c"Message (120 characters)".as_ptr(), c"".as_ptr(), on_chat, core::ptr::null_mut(),
+            c"Message (short text)".as_ptr(), c"".as_ptr(), on_chat, core::ptr::null_mut(),
         )
     };
     CHAT_ROW.store(chat as i32, Ordering::Relaxed);
@@ -633,6 +637,7 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
     HUD_ROW.store(hud as i32, Ordering::Relaxed);
     SEEN_HUD.store(if crate::game::hud_shown() { 1 } else { 0 }, Ordering::Relaxed);
 
+    input::init();
     let _ = unsafe { (api.register_tick)(context, on_tick, core::ptr::null_mut()) };
     OK
 }

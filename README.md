@@ -475,8 +475,11 @@ bridge at a time.
 
 ## Lobby chat
 
-Open **Addons → Kerosene Multi → Multiplayer → Lobby chat** and submit
-a message of up to 120 characters. Everyone in the lobby with chat enabled
+With Kerosene 0.13.5 or later, press **T** in a lobby, type up to 120
+characters, then **Enter** to send or **Esc** to cancel. Rebind a conflicting
+key under **Settings → Hotkeys → Addon Hotkeys**. The menu also accepts
+short messages via **Addons → Kerosene Multi → Multiplayer → Lobby chat**,
+including on older versions. Everyone in the lobby with chat enabled
 can read it. Hold **F6** to see recent lines. History is kept in memory
 and cleared when the lobby changes. Set `chat=0` to disable text chat.
 Messages go through the lobby relay and are not end-to-end encrypted.

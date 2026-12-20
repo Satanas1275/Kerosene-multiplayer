@@ -5398,7 +5398,17 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
                 text(hook, &line, 0.027, 0.685, 0.016, ink::OK, 0);
             }
         }
-        let expanded = unsafe { GetAsyncKeyState(0x75) } as u16 & 0x8000 != 0;
+        let draft = shared.chat.draft();
+        if let Some(line) = &draft {
+            let tail: String = line.chars().skip(line.chars().count().saturating_sub(42)).collect();
+            unsafe {
+                rect(hook, 0.018, 0.718, 0.43, 0.056, ink::GLASS);
+                text(hook, &format!("> {tail}_"), 0.027, 0.725, 0.016, ink::TEXT, 0);
+                text(hook, &format!("ENTER  send     ESC  cancel     {}/120", line.chars().count()),
+                    0.027, 0.748, 0.014, ink::ACCENT, 0);
+            }
+        }
+        let expanded = draft.is_some() || unsafe { GetAsyncKeyState(0x75) } as u16 & 0x8000 != 0;
         let lines = shared.chat.lines(expanded);
         if !lines.is_empty() {
             let height = lines.len() as f32 * 0.024 + 0.016;
