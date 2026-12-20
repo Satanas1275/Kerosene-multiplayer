@@ -190,6 +190,11 @@ const _: [(); 8 * 4 + 36 * 8] = [(); size_of::<ApiV1>()];
 
 static API: AtomicPtr<ApiV1> = AtomicPtr::new(core::ptr::null_mut());
 static ON: AtomicI32 = AtomicI32::new(0);
+static UI_NOTES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn ui_notes() -> bool {
+    UI_NOTES.load(Ordering::Acquire)
+}
+
 static CHAT_ROW: AtomicI32 = AtomicI32::new(0);
 static HUD_ROW: AtomicI32 = AtomicI32::new(0);
 /// The values seen last, so a change made elsewhere (a hand-edited
@@ -386,6 +391,13 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
 
     if let Some(cfg) = crate::game::live_config() {
         set_row(api, context, &SEEN_ON, &ON, if cfg.enabled { 1 } else { 0 });
+    }
+    // Kerosene UI functions must run on its own fiber.
+    if let Some(shared) = crate::game::shared()
+        && let Some(note) = crate::game::changed_note(&shared.status().note)
+        && unsafe { (api.get_state)(context) } & 2 == 0 // clean recording mode
+    {
+        unsafe { notify(&note) };
     }
     let hud = if crate::game::hud_shown() { 1 } else { 0 };
     set_row(api, context, &SEEN_HUD, &HUD_ROW, hud);
@@ -619,8 +631,18 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
     HUD_ROW.store(hud as i32, Ordering::Relaxed);
     SEEN_HUD.store(if crate::game::hud_shown() { 1 } else { 0 }, Ordering::Relaxed);
 
-    let _ = unsafe { (api.register_tick)(context, on_tick, core::ptr::null_mut()) };
+    let tick = unsafe { (api.register_tick)(context, on_tick, core::ptr::null_mut()) };
+    UI_NOTES.store(tick == OK, Ordering::Release);
     OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kerosene_addon_shutdown() {
+    API.store(core::ptr::null_mut(), Ordering::SeqCst);
+    if let Some(shared) = crate::game::shared() {
+        shared.chat.cancel();
+        shared.voice.foreground(false, Some(false));
+    }
 }
 
 // ---- Wording and small conversions ---------------------------------------

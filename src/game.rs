@@ -5403,6 +5403,15 @@ mod ink {
     pub const BAD: u32 = 0xFF6E6EFF;
 }
 
+pub(crate) fn changed_note(note: &str) -> Option<String> {
+    let mut last = LAST_NOTE.lock().ok()?;
+    if *last == note {
+        return None;
+    }
+    note.clone_into(&mut last);
+    (!note.is_empty()).then(|| note.to_owned())
+}
+
 unsafe fn hud(hook: &Hook, shared: &Shared) {
     let status = shared.status();
     if status.connected {
@@ -5436,18 +5445,12 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
             }
         }
     }
-    // One notification per status change, not one per frame.
-    if !status.note.is_empty() {
-        if let Ok(mut last) = LAST_NOTE.lock() {
-            if *last != status.note {
-                *last = status.note.clone();
-                if let Some(notify) = hook.notify {
-                    if let Ok(text) = CString::new(status.note.replace('\0', "")) {
-                        unsafe { notify(text.as_ptr() as *const u8) };
-                    }
-                }
-            }
-        }
+    if !crate::addon::ui_notes()
+        && let Some(notify) = hook.notify
+        && let Some(note) = changed_note(&status.note)
+        && let Ok(text) = CString::new(note.replace('\0', ""))
+    {
+        unsafe { notify(text.as_ptr().cast()) };
     }
     if !HUD.load(Ordering::Relaxed) {
         return;
