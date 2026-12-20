@@ -20,5 +20,15 @@ fn main() {
     let path = std::env::args_os()
         .nth(1)
         .expect("usage: multi-discord /path/to/Multi/status.ini");
-    discord::run(|| read(Path::new(&path)))
+    // The launcher stays alive through warm-up and execs itself on restart.
+    let launcher = std::env::args()
+        .nth(2)
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|pid| std::path::PathBuf::from(format!("/proc/{pid}")));
+    discord::run(|| {
+        if launcher.as_ref().is_some_and(|p| !p.exists()) {
+            std::process::exit(0); // closing IPC removes the activity
+        }
+        read(Path::new(&path))
+    })
 }

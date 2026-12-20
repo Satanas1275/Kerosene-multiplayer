@@ -473,6 +473,12 @@ protocol and clears the activity if the game's status file stops updating.
 Pass the path to `Multi/status.ini` for a nonstandard prefix. Use only one
 bridge at a time.
 
+For automatic startup on Linux with the mod checkout at `apps/kerosene-multi`,
+build `cargo build --release --locked --bin multi-discord` and append the
+contents of `discord-run.conf` once to VIctory's local `run.conf`. The helper
+follows the launcher PID during `./run.sh play` and exits with it. Remove
+that block to disable automatic startup.
+
 ## Lobby chat
 
 With Kerosene 0.13.5 or later, press **T** in a lobby, type up to 120
