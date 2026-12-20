@@ -5,11 +5,13 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    pub voice: bool,
+    pub voice_key: String,
+    pub chat: bool,
     pub discord_rpc: bool,
     /// Run at all: the switch Kerosene's Addons page turns.  Off until the
     /// player turns it on: a mod that dials out on its
     /// own the first time it is installed does not.
-    pub chat: bool,
     pub enabled: bool,
     /// Where the node list comes from.
     pub nodes_url: String,
@@ -92,6 +94,8 @@ impl Default for Config {
         Config {
             discord_rpc: true,
             chat: true,
+            voice: false,
+            voice_key: "n".into(),
             enabled: false,
             // The service the game's own node list is published at.
             nodes_url: "https://online-services.rocknite-studio.com/nodes.json".into(),
@@ -134,6 +138,8 @@ impl Config {
             match key.as_str() {
                 "discord_rpc" => cfg.discord_rpc = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
                 "chat" => cfg.chat = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
+                "voice_key" => cfg.voice_key = value.to_ascii_lowercase(),
+                "voice" => cfg.voice = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
                 "enabled" | "on" => {
                     cfg.enabled = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
                 }
@@ -225,6 +231,9 @@ impl Config {
              discord_rpc={}\n\
              # Lobby text chat. Hold F6 for recent messages.\n\
              chat={}\n\
+             # Enable lobby voice. Hold N to talk. Can also be enabled in the menu.\n\
+             voice_key={}\n\
+             voice={}\n\
              enabled={}\n\
              # Where the node list comes from (no account needed: players without\n\
              # one are placed in the `crack` lobby, which is what this mod uses).\n\
@@ -311,6 +320,8 @@ impl Config {
 ",
             u8::from(c.discord_rpc),
             u8::from(c.chat),
+            c.voice_key,
+            u8::from(c.voice),
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
             c.game_id,

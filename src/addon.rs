@@ -322,7 +322,18 @@ unsafe extern "C" fn refresh_list(_user: *mut c_void) {
     }
 }
 
-/// The status line, which the overlay's F8 hides and shows.
+/// Opt in to reception and push-to-talk for this run.
+unsafe extern "C" fn on_voice(_user: *mut c_void, value: i32) {
+    if let Some(shared) = crate::game::shared() {
+        shared.voice.enable(value != 0);
+    }
+}
+
+fn menu_open() -> bool {
+    api().is_some_and(|api| api.size as usize >= field_end(offset_of!(ApiV1, get_state))
+        && unsafe { (api.get_state)(ctx(api)) } & MENU_OPEN != 0)
+}
+
 unsafe extern "C" fn on_hud(_user: *mut c_void, value: i32) {
     if let Some(shared) = crate::game::shared() {
         crate::game::set_ui(shared, value != 0);
@@ -363,6 +374,9 @@ unsafe extern "C" fn list_text(_user: *mut c_void, out: *mut c_char, capacity: u
 /// Moves the switch and the status-line row when something else changed them
 /// (`settings.ini` edited by hand), and keeps the public lobby list current.
 unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
+    if let Some(shared) = crate::game::shared() {
+        shared.voice.foreground(!menu_open());
+    }
     let started = START.get_or_init(Instant::now);
     let now = started.elapsed().as_millis() as u64;
     if now.saturating_sub(LAST_TICK.load(Ordering::Relaxed)) < 250 {
@@ -463,6 +477,11 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
         )
     };
     CHAT_ROW.store(chat as i32, Ordering::Relaxed);
+    let voice_help = cstring(&format!("Hold {} to talk to everyone in the lobby with the menu closed.", cfg.voice_key.to_uppercase()));
+    let _ = unsafe {
+        (api.add_toggle)(context, page, c"Voice chat".as_ptr(), voice_help.as_ptr(),
+            i32::from(cfg.voice), on_voice, core::ptr::null_mut())
+    };
     SEEN_ON.store(if cfg.enabled { 1 } else { 0 }, Ordering::Relaxed);
 
     let _ = unsafe {

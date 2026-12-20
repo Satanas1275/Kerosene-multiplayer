@@ -31,6 +31,7 @@ pub mod netio;
 pub mod proto;
 pub mod share;
 pub mod ws;
+pub mod voice;
 
 #[cfg(windows)]
 mod addon;

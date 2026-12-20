@@ -436,10 +436,12 @@ fn relay(
     impl Drop for Session<'_> {
         fn drop(&mut self) {
             self.0.chat.reset(false);
+            self.0.voice.session(false);
         }
     }
     let _session = Session(shared);
     shared.chat.reset(cfg.chat);
+    shared.voice.session(true);
     // A round queued on the way out of a room must never reach the next one.
     shared.take_fired();
     shared.take_shots();
@@ -508,6 +510,10 @@ fn relay(
                     json!({ "lobby_id": lobby_id, "data": packet.value() }),
                 ))?;
             }
+        }
+        if let Some(audio) = shared.voice.take() {
+            ws.send_text(&proto::envelope("relay",
+                json!({"lobby_id":lobby_id,"data":{"t":"opus16","audio":audio}})))?;
         }
         if let Some(text) = shared.chat.take() {
             ws.send_text(&proto::envelope("relay",
@@ -760,6 +766,14 @@ fn handle(
         "data_relay" => {
             let from = message.text("from");
             let data = message.payload.get("data").cloned().unwrap_or(Value::Null);
+            if data["t"] == "opus16" {
+                if let Some(audio) = data["audio"].as_str()
+                    && let Some(name) = shared.peer_name(&from)
+                {
+                    shared.voice.receive(&from, &name, audio);
+                }
+                return Ok(false);
+            }
             if data["t"] == "chat" {
                 if let Some(text) = data["text"].as_str()
                     && let Some(name) = shared.peer_name(&from)
@@ -1094,6 +1108,27 @@ mod tests {
 
     fn relay_of(from: &str, data: &str) -> String {
         format!(r#"{{"v":1,"op":"data_relay","payload":{{"from":"{from}","data":{data}}}}}"#)
+    }
+
+    #[test]
+    fn audio_requires_a_known_peer_and_explicit_opt_in() {
+        let shared = Shared::new();
+        shared.voice.session(true);
+        let log: Log = Arc::new(|_| {});
+        let send = |data: &str| {
+            handle(&shared, &relay_of("u", data), &mut Vec::new(), &mut 0, &log).unwrap();
+        };
+        let frame = r#"{"t":"opus16","audio":"YQ=="}"#;
+        send(frame);
+        assert!(shared.voice.indicator().is_none());
+        send(r#"{"t":"s","n":"Lou"}"#);
+        send(frame);
+        assert!(shared.voice.indicator().is_none());
+        shared.voice.enable(true);
+        send(frame);
+        assert_eq!(shared.voice.indicator().as_deref(), Some("VOICE   Lou"));
+        shared.voice.session(false);
+        assert!(shared.voice.indicator().is_none());
     }
 
     #[test]

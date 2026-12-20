@@ -111,6 +111,7 @@ pub enum Command {
 
 pub struct Shared {
     pub chat: crate::chat::Chat,
+    pub voice: crate::voice::Voice,
     local: Mutex<Option<Local>>,
     /// What this player's own game says: the fiber writes it, the net thread
     /// sends it when this player is the host.
@@ -158,6 +159,7 @@ impl Shared {
     pub fn new() -> Shared {
         Shared {
             chat: Default::default(),
+            voice: Default::default(),
             local: Mutex::new(None),
             local_world: Mutex::new(None),
             world: Mutex::new(None),

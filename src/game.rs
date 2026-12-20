@@ -4388,6 +4388,11 @@ unsafe fn boot(module: Module) {
         None => Live::new(PathBuf::new(), PathBuf::new(), cfg.clone()),
     });
     let _ = LIVE.set(Arc::clone(&live));
+    shared.voice.enable(cfg.voice);
+    let audio = shared.clone();
+    let key = crate::config::key_code(&cfg.voice_key) as i32;
+    let _ = std::thread::Builder::new().name("multi-voice".into()).stack_size(8 * 1024 * 1024)
+        .spawn(move || crate::voice::run(audio, key));
     let presence = shared.clone();
     let switches = live.clone();
     let _ = std::thread::Builder::new().name("multi-discord".into()).spawn(move || {
@@ -5387,6 +5392,12 @@ mod ink {
 unsafe fn hud(hook: &Hook, shared: &Shared) {
     let status = shared.status();
     if status.connected {
+        if let Some(line) = shared.voice.indicator() {
+            unsafe {
+                rect(hook, 0.018, 0.678, 0.31, 0.032, ink::GLASS);
+                text(hook, &line, 0.027, 0.685, 0.016, ink::OK, 0);
+            }
+        }
         let expanded = unsafe { GetAsyncKeyState(0x75) } as u16 & 0x8000 != 0;
         let lines = shared.chat.lines(expanded);
         if !lines.is_empty() {

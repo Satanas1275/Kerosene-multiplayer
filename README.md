@@ -480,3 +480,18 @@ a message of up to 120 characters. Everyone in the lobby with chat enabled
 can read it. Hold **F6** to see recent lines. History is kept in memory
 and cleared when the lobby changes. Set `chat=0` to disable text chat.
 Messages go through the lobby relay and are not end-to-end encrypted.
+
+## Voice chat
+
+Turn on **Multiplayer → Voice chat** for this game session to hear the lobby.
+Close the menu and hold **N** to speak. Release to close the microphone.
+The HUD shows the microphone or the last speaker. Switch voice off to mute
+both directions. The default devices are the ones Windows or Wine exposes.
+Use `voice=1` for voice on at startup and `voice_key=n` to choose another
+key in `Multi/settings.ini`. Restart after editing.
+
+Everyone in the lobby with voice enabled can hear you. Audio is relayed
+without end-to-end encryption. The mod does not record it to disk.
+Both ends need a build with voice support. The codec is Opus at 16 kHz
+mono, using [opus-pure](https://crates.io/crates/opus-pure) under the
+[BSD-3-Clause license](LICENSE-opus-pure).
