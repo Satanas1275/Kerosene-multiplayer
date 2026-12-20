@@ -481,23 +481,29 @@ that block to disable automatic startup.
 
 ## Lobby chat
 
-With Kerosene 0.13.5 or later, press **T** in a lobby, type up to 120
-characters, then **Enter** to send or **Esc** to cancel. Rebind a conflicting
-key under **Settings → Hotkeys → Addon Hotkeys**. The menu also accepts
-short messages via **Addons → Kerosene Multi → Multiplayer → Lobby chat**,
-including on older versions. Everyone in the lobby with chat enabled
-can read it. Hold **F6** to see recent lines. History is kept in memory
-and cleared when the lobby changes. Set `chat=0` to disable text chat.
-Messages go through the lobby relay and are not end-to-end encrypted.
+Open **Addons → Kerosene Multi → Multiplayer → Chat**. Toggle **Text chat**
+to send and receive messages. Switching off clears the history and draft.
+With Kerosene 0.14, select **Open chat** (T) or **Chat history** (hold F6)
+to rebind them directly on this page. Kerosene remembers the bindings.
+Press Enter to send up to 120 characters or Esc to cancel. **Lobby chat**
+also accepts short messages on older versions. Everyone in the lobby with
+chat enabled can read them. History stays in memory until you leave.
+Messages go through the lobby relay without end-to-end encryption.
 
 ## Voice chat
 
-Turn on **Multiplayer → Voice chat** for this game session to hear the lobby.
-Close the menu and hold **N** to speak. Release to close the microphone.
-The HUD shows the microphone or the last speaker. Switch voice off to mute
-both directions. The default devices are the ones Windows or Wine exposes.
-Use `voice=1` for voice on at startup and `voice_key=n` to choose another
-key in `Multi/settings.ini`. Restart after editing.
+On the same page choose **Disabled** (default, also mutes reception),
+**Push to talk** (hold N by default), or **Open mic** (broadcast while
+playing). Your choice persists across launches. The HUD shows the mic
+or last speaker. The menu, typing and losing focus pause capture.
+Select **Push-to-talk key** to rebind it on Kerosene 0.14.
+
+**Input device** and **Output device** list Windows or Wine audio endpoints.
+Choose **System default** to follow your system settings. Restart to refresh
+the list after connecting hardware. If a selected device is unavailable,
+choose another one. Settings are saved in Multi/settings.ini as
+`voice=0`, `voice=1` or `voice=open`, plus `voice_input` and `voice_output`.
+`voice_key` is the initial binding and the fallback on older Kerosene.
 
 Everyone in the lobby with voice enabled can hear you. Audio is relayed
 without end-to-end encryption. The mod does not record it to disk.

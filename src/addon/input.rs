@@ -23,7 +23,8 @@ struct InputApi {
     remove: usize,
     state: Option<unsafe extern "C" fn(Ctx, u32) -> u32>,
     enable: Option<unsafe extern "C" fn(Ctx, u32, i32) -> i32>,
-    info: [usize; 2],
+    info: usize,
+    row: Option<unsafe extern "C" fn(Ctx, u32, u32) -> u32>,
     key: Option<unsafe extern "C" fn(Ctx, u32) -> u32>,
     modifiers: usize,
     typed: Option<unsafe extern "C" fn(Ctx, *mut c_char, u32) -> u32>,
@@ -31,6 +32,9 @@ struct InputApi {
     capture: Option<unsafe extern "C" fn(Ctx, u32) -> u32>,
 }
 static CHAT: AtomicU32 = AtomicU32::new(0);
+static TALK: AtomicU32 = AtomicU32::new(0);
+static HISTORY: AtomicU32 = AtomicU32::new(0);
+static EXPANDED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 fn table() -> Option<(&'static InputApi, Ctx)> {
     let base = api()?;
@@ -40,36 +44,83 @@ fn table() -> Option<(&'static InputApi, Ctx)> {
     let ptr = API.load(Ordering::SeqCst).cast::<InputApi>();
     Some((unsafe { ptr.as_ref() }?, ctx(base)))
 }
-pub(super) fn init() {
-    CHAT.store(0, Ordering::Relaxed);
-    ACTIVE.store(false, Ordering::Relaxed);
+fn bind(page: u32, slot: &AtomicU32, id: &CStr, name: &CStr, help: &CStr, key: u32) {
+    slot.store(0, Ordering::Relaxed);
     let Some((a, c)) = table() else { return };
-    let (Some(register), Some(enable), Some(_), Some(_), Some(_), Some(_)) =
-        (a.register, a.enable, a.state, a.key, a.typed, a.capture)
-    else {
+    let (Some(register), Some(enable), Some(_)) = (a.register, a.enable, a.state) else {
         return;
     };
     let desc = Hotkey {
         size: size_of::<Hotkey>() as u32,
-        id: c"lobby-chat".as_ptr(),
-        name: c"Lobby chat".as_ptr(),
-        description: c"Type a message for this lobby".as_ptr(),
-        key: b'T' as u32,
+        id: id.as_ptr(),
+        name: name.as_ptr(),
+        description: help.as_ptr(),
+        key,
         mods: 0,
         pad: 0,
         flags: 0,
         callback: None,
         user: core::ptr::null_mut(),
     };
-    let id = unsafe { register(c, &desc) };
-    if id != 0 {
-        unsafe { enable(c, id, 0) };
-        CHAT.store(id, Ordering::Relaxed);
+    let handle = unsafe { register(c, &desc) };
+    if handle != 0 {
+        if let Some(row) = a.row {
+            unsafe { row(c, page, handle) };
+        }
+        if !core::ptr::eq(slot, &TALK) {
+            unsafe { enable(c, handle, 0) };
+        }
+        slot.store(handle, Ordering::Relaxed);
     }
+}
+use core::ffi::CStr;
+pub(super) fn text_keys(page: u32) {
+    ACTIVE.store(false, Ordering::Relaxed);
+    bind(
+        page,
+        &CHAT,
+        c"lobby-chat",
+        c"Open chat",
+        c"Type a message for this lobby",
+        b'T' as u32,
+    );
+    bind(
+        page,
+        &HISTORY,
+        c"chat-history",
+        c"Chat history",
+        c"Hold to read recent messages",
+        0x75,
+    );
+}
+pub(super) fn voice_key(page: u32, key: u32) {
+    bind(
+        page,
+        &TALK,
+        c"voice-talk",
+        c"Push-to-talk key",
+        c"Hold to speak in push-to-talk mode",
+        key,
+    );
+}
+fn held(slot: &AtomicU32) -> Option<bool> {
+    let (a, c) = table()?;
+    let id = slot.load(Ordering::Relaxed);
+    if id == 0 {
+        return Some(false);
+    }
+    Some(unsafe { (a.state?)(c, id) } & 1 != 0)
+}
+pub(super) fn talk() -> Option<bool> {
+    held(&TALK)
+}
+pub(crate) fn expanded() -> Option<bool> {
+    (HISTORY.load(Ordering::Relaxed) != 0).then(|| EXPANDED.load(Ordering::Relaxed))
 }
 
 // Called on Kerosene's UI fiber, including when its menu is closed.
 pub(super) fn tick(chat: &crate::chat::Chat, menu: bool) -> bool {
+    EXPANDED.store(!menu && held(&HISTORY) == Some(true), Ordering::Relaxed);
     let id = CHAT.load(Ordering::Relaxed);
     if id == 0 {
         return false;
@@ -83,6 +134,10 @@ pub(super) fn tick(chat: &crate::chat::Chat, menu: bool) -> bool {
     let active = chat.active();
     if ACTIVE.swap(active, Ordering::Relaxed) != active {
         unsafe { enable(c, id, active as i32) };
+        let history = HISTORY.load(Ordering::Relaxed);
+        if history != 0 {
+            unsafe { enable(c, history, active as i32) };
+        }
     }
     if !active || menu {
         chat.cancel();
@@ -122,6 +177,7 @@ mod tests {
     fn layout_matches_kerosene_1_3() {
         assert_eq!(size_of::<Hotkey>(), 64);
         assert_eq!(std::mem::offset_of!(InputApi, register), 608);
+        assert_eq!(std::mem::offset_of!(InputApi, row), 648);
         assert_eq!(std::mem::offset_of!(InputApi, key), 656);
         assert_eq!(std::mem::offset_of!(InputApi, typed), 672);
         assert_eq!(std::mem::offset_of!(InputApi, capture), 712);

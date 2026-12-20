@@ -9,6 +9,7 @@ const RATE: Duration = Duration::from_millis(650);
 #[derive(Default)]
 struct State {
     active: bool,
+    joined: bool,
     draft: Option<String>,
     pending: VecDeque<String>,
     history: VecDeque<(Instant, String)>,
@@ -32,10 +33,23 @@ fn clean(raw: &str) -> String {
 }
 
 impl Chat {
-    pub fn reset(&self, active: bool) {
+    pub fn reset(&self, joined: bool) {
+        self.session(joined, true);
+    }
+    pub fn enable(&self, enabled: bool) {
         if let Ok(mut s) = self.0.lock() {
             *s = State {
-                active,
+                joined: s.joined,
+                active: enabled && s.joined,
+                ..State::default()
+            };
+        }
+    }
+    pub fn session(&self, joined: bool, enabled: bool) {
+        if let Ok(mut s) = self.0.lock() {
+            *s = State {
+                joined,
+                active: joined && enabled,
                 ..State::default()
             }
         }
@@ -153,6 +167,21 @@ impl Chat {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_switch_drops_drafts_and_never_joins_a_session() {
+        let c = super::Chat::default();
+        c.enable(true);
+        assert!(!c.active());
+        c.session(true, false);
+        c.enable(true);
+        c.send("hello").unwrap();
+        c.begin();
+        c.enable(false);
+        assert!(c.draft().is_none() && c.take().is_none() && !c.active());
+        c.enable(true);
+        assert!(c.active() && c.lines(true).is_empty());
+    }
+
     use super::*;
     #[test]
     fn typed_chat_is_unicode_and_clears_on_session_change() {

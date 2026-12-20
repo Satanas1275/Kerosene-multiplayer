@@ -2652,6 +2652,19 @@ pub(crate) fn live_config() -> Option<Config> {
         .or_else(|| CONFIG.get().cloned())
 }
 
+pub(crate) fn edit_chat(edit: impl FnOnce(&mut Config)) {
+    if let (Some(live), Some(shared)) = (LIVE.get(), shared()) {
+        let mut cfg = live.config();
+        let before = cfg.chat;
+        edit(&mut cfg);
+        if cfg.chat != before {
+            shared.chat.enable(cfg.chat);
+        }
+        shared.voice.configure(&cfg);
+        live.save(&cfg);
+    }
+}
+
 /// Whether the status line is on; the addon page's switch mirrors it.
 pub(crate) fn hud_shown() -> bool {
     HUD.load(Ordering::Relaxed)
@@ -4388,11 +4401,10 @@ unsafe fn boot(module: Module) {
         None => Live::new(PathBuf::new(), PathBuf::new(), cfg.clone()),
     });
     let _ = LIVE.set(Arc::clone(&live));
-    shared.voice.enable(cfg.voice);
+    shared.voice.configure(&cfg);
     let audio = shared.clone();
-    let key = crate::config::key_code(&cfg.voice_key) as i32;
     let _ = std::thread::Builder::new().name("multi-voice".into()).stack_size(8 * 1024 * 1024)
-        .spawn(move || crate::voice::run(audio, key));
+        .spawn(move || crate::voice::run(audio));
     let presence = shared.clone();
     let switches = live.clone();
     let _ = std::thread::Builder::new().name("multi-discord".into()).spawn(move || {
@@ -4410,7 +4422,9 @@ unsafe fn boot(module: Module) {
     let _ = std::thread::Builder::new()
         .name("multi-live".into())
         .spawn(move || loop {
-            published.reload();
+            if published.reload() {
+                watched.voice.configure(&published.config());
+            }
             published.publish(&watched.status(), watched.peers().len());
             std::thread::sleep(Duration::from_millis(1000));
         });
@@ -5408,7 +5422,8 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
                     0.027, 0.748, 0.014, ink::ACCENT, 0);
             }
         }
-        let expanded = draft.is_some() || unsafe { GetAsyncKeyState(0x75) } as u16 & 0x8000 != 0;
+        let expanded = draft.is_some() || crate::addon::input::expanded()
+            .unwrap_or_else(|| unsafe { GetAsyncKeyState(0x75) } as u16 & 0x8000 != 0);
         let lines = shared.chat.lines(expanded);
         if !lines.is_empty() {
             let height = lines.len() as f32 * 0.024 + 0.016;

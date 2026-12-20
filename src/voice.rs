@@ -15,11 +15,29 @@ const MAX: usize = 400;
 const STALE: Duration = Duration::from_millis(300);
 #[cfg(any(windows, test))]
 type Pcm = [i16; FRAME];
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+#[repr(i32)]
+pub enum Mode {
+    #[default]
+    Off,
+    Push,
+    Open,
+}
+#[cfg(any(windows, test))]
+impl Mode {
+    fn transmitting(self, permitted: bool, armed: bool, down: bool) -> bool {
+        permitted && (self == Self::Open || (self == Self::Push && armed && down))
+    }
+}
 #[derive(Default)]
 pub struct Voice(Mutex<State>);
 #[derive(Default)]
 struct State {
-    enabled: bool,
+    mode: Mode,
+    input: String,
+    output: String,
+    key: i32,
+    held: Option<bool>,
     joined: bool,
     generation: u64,
     outgoing: VecDeque<(Instant, String)>,
@@ -31,22 +49,35 @@ struct State {
 }
 
 impl State {
+    #[cfg(any(windows, test))]
+    fn enqueue(&mut self, encoded: String) {
+        if self.outgoing.len() >= 3 {
+            self.outgoing.pop_front();
+        }
+        self.outgoing.push_back((Instant::now(), encoded));
+    }
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.outgoing.clear();
         self.incoming.clear();
         self.focus = None;
+        self.held = Some(false);
         self.mic = false;
         self.speaker = None;
         self.error = None;
     }
     fn active(&self) -> Option<u64> {
-        (self.enabled && self.joined).then_some(self.generation)
+        (self.mode != Mode::Off && self.joined).then_some(self.generation)
     }
 }
 impl Voice {
-    pub fn foreground(&self, ready: bool) {
+    pub fn foreground(&self, ready: bool, held: Option<bool>) {
         if let Ok(mut s) = self.0.lock() {
+            if !ready || (s.mode == Mode::Push && held == Some(false)) {
+                s.outgoing.clear();
+                s.mic = false;
+            }
+            s.held = held;
             s.focus = ready.then(Instant::now)
         }
     }
@@ -56,10 +87,26 @@ impl Voice {
             s.joined = joined
         }
     }
+    pub fn configure(&self, cfg: &crate::config::Config) {
+        let key = crate::config::key_code(&cfg.voice_key) as i32;
+        if let Ok(mut s) = self.0.lock()
+            && (s.mode != cfg.voice
+                || s.input != cfg.voice_input
+                || s.output != cfg.voice_output
+                || s.key != key)
+        {
+            s.clear();
+            s.mode = cfg.voice;
+            s.input.clone_from(&cfg.voice_input);
+            s.output.clone_from(&cfg.voice_output);
+            s.key = key;
+        }
+    }
+    #[cfg(test)]
     pub fn enable(&self, enabled: bool) {
         if let Ok(mut s) = self.0.lock() {
             s.clear();
-            s.enabled = enabled
+            s.mode = if enabled { Mode::Push } else { Mode::Off }
         }
     }
     pub fn take(&self) -> Option<String> {
@@ -102,7 +149,14 @@ impl Voice {
             return Some(e.into());
         }
         if s.mic {
-            return Some("MIC   Talking".into());
+            return Some(
+                if s.mode == Mode::Open {
+                    "MIC   Open"
+                } else {
+                    "MIC   Talking"
+                }
+                .into(),
+            );
         }
         s.speaker
             .as_ref()
@@ -162,14 +216,12 @@ mod audio {
 }
 #[cfg(any(test, windows))]
 impl Voice {
+    #[cfg(test)]
     fn capture(&self, generation: u64, encoded: String) {
         if let Ok(mut s) = self.0.lock()
             && s.active() == Some(generation)
         {
-            if s.outgoing.len() >= 3 {
-                s.outgoing.pop_front();
-            }
-            s.outgoing.push_back((Instant::now(), encoded));
+            s.enqueue(encoded);
         }
     }
     fn packets(&self, generation: u64) -> Vec<(String, Vec<u8>)> {
@@ -191,10 +243,28 @@ impl Voice {
     }
 }
 #[cfg(windows)]
-pub use device::run;
+pub use device::{devices, run};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mode_and_device_changes_cancel_pending_audio() {
+        assert!(!Mode::Off.transmitting(true, true, true));
+        assert!(!Mode::Push.transmitting(true, false, true));
+        assert!(Mode::Push.transmitting(true, true, true));
+        assert!(!Mode::Open.transmitting(false, true, true));
+        assert!(Mode::Open.transmitting(true, false, false));
+        let v = Voice::default();
+        v.session(true);
+        let mut cfg = crate::config::Config::parse("voice=open");
+        v.configure(&cfg);
+        let g = v.0.lock().unwrap().active().unwrap();
+        v.capture(g, "old".into());
+        cfg.voice_input = "USB".into();
+        v.configure(&cfg);
+        v.capture(g, "stale".into());
+        assert!(v.take().is_none());
+    }
     #[test]
     fn speech_roundtrip_and_lobby_isolation() {
         let v = Voice::default();

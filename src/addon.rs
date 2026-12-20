@@ -17,7 +17,8 @@
 
 #![allow(dead_code)]
 
-mod input;
+pub(crate) mod input;
+mod chat_menu;
 
 use core::ffi::{CStr, c_char, c_void};
 use std::ffi::CString;
@@ -324,13 +325,6 @@ unsafe extern "C" fn refresh_list(_user: *mut c_void) {
     }
 }
 
-/// Opt in to reception and push-to-talk for this run.
-unsafe extern "C" fn on_voice(_user: *mut c_void, value: i32) {
-    if let Some(shared) = crate::game::shared() {
-        shared.voice.enable(value != 0);
-    }
-}
-
 fn menu_open() -> bool {
     api().is_some_and(|api| api.size as usize >= field_end(offset_of!(ApiV1, get_state))
         && unsafe { (api.get_state)(ctx(api)) } & MENU_OPEN != 0)
@@ -379,7 +373,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
     if let Some(shared) = crate::game::shared() {
         let menu = menu_open();
         let typing = input::tick(&shared.chat, menu);
-        shared.voice.foreground(!menu && !typing);
+        shared.voice.foreground(!menu && !typing, input::talk());
     }
     let started = START.get_or_init(Instant::now);
     let now = started.elapsed().as_millis() as u64;
@@ -473,19 +467,7 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
         )
     };
     ON.store(on as i32, Ordering::Relaxed);
-    let chat = unsafe {
-        (api.add_text_input)(
-            context, page, c"Lobby chat".as_ptr(),
-            c"Send to everyone in this lobby. Hold F6 to read recent messages.".as_ptr(),
-            c"Message (short text)".as_ptr(), c"".as_ptr(), on_chat, core::ptr::null_mut(),
-        )
-    };
-    CHAT_ROW.store(chat as i32, Ordering::Relaxed);
-    let voice_help = cstring(&format!("Hold {} to talk to everyone in the lobby with the menu closed.", cfg.voice_key.to_uppercase()));
-    let _ = unsafe {
-        (api.add_toggle)(context, page, c"Voice chat".as_ptr(), voice_help.as_ptr(),
-            i32::from(cfg.voice), on_voice, core::ptr::null_mut())
-    };
+    chat_menu::build(api, context, page, &cfg);
     SEEN_ON.store(if cfg.enabled { 1 } else { 0 }, Ordering::Relaxed);
 
     let _ = unsafe {
@@ -637,7 +619,6 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
     HUD_ROW.store(hud as i32, Ordering::Relaxed);
     SEEN_HUD.store(if crate::game::hud_shown() { 1 } else { 0 }, Ordering::Relaxed);
 
-    input::init();
     let _ = unsafe { (api.register_tick)(context, on_tick, core::ptr::null_mut()) };
     OK
 }

@@ -440,7 +440,7 @@ fn relay(
         }
     }
     let _session = Session(shared);
-    shared.chat.reset(cfg.chat);
+    shared.chat.session(true, live.config().chat);
     shared.voice.session(true);
     // A round queued on the way out of a room must never reach the next one.
     shared.take_fired();

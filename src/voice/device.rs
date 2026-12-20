@@ -22,8 +22,65 @@ struct Device {
     queue: VecDeque<*mut Block>,
 }
 
+// WinMM names are limited to 31 UTF-16 characters. Keep the actual ID
+// even if a driver fails to report capabilities for a preceding device.
+pub fn devices(input: bool) -> Vec<(u32, String)> {
+    let count = unsafe {
+        if input {
+            waveInGetNumDevs()
+        } else {
+            waveOutGetNumDevs()
+        }
+    };
+    let mut list = Vec::new();
+    for id in 0..count {
+        let raw = unsafe {
+            if input {
+                let mut caps = WAVEINCAPSW::default();
+                if waveInGetDevCapsW(id as usize, &mut caps, size_of::<WAVEINCAPSW>() as u32) != 0 {
+                    continue;
+                }
+                caps.szPname
+            } else {
+                let mut caps = WAVEOUTCAPSW::default();
+                if waveOutGetDevCapsW(id as usize, &mut caps, size_of::<WAVEOUTCAPSW>() as u32) != 0
+                {
+                    continue;
+                }
+                caps.szPname
+            }
+        };
+        let name =
+            String::from_utf16_lossy(&raw[..raw.iter().position(|&x| x == 0).unwrap_or(raw.len())]);
+        let name = name
+            .trim()
+            .trim_matches('"')
+            .trim()
+            .replace(char::is_control, " ");
+        if name.is_empty() {
+            continue;
+        }
+        let mut label = name.clone();
+        let mut n = 1;
+        while list.iter().any(|(_, v)| v == &label) {
+            n += 1;
+            label = format!("{name} ({n})");
+        }
+        list.push((id, label));
+    }
+    list
+}
 impl Device {
-    fn open(input: bool) -> Option<Self> {
+    fn open(input: bool, name: &str) -> Option<Self> {
+        // Never silently switch to a different microphone when the chosen one disappears.
+        let id = if name.is_empty() {
+            WAVE_MAPPER
+        } else {
+            devices(input)
+                .into_iter()
+                .find(|(_, label)| label == name)?
+                .0
+        };
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: 1,
@@ -36,9 +93,9 @@ impl Device {
         let mut handle = ptr::null_mut();
         let err = unsafe {
             if input {
-                waveInOpen(&mut handle, WAVE_MAPPER, &format, 0, 0, 0)
+                waveInOpen(&mut handle, id, &format, 0, 0, 0)
             } else {
-                waveOutOpen(&mut handle, WAVE_MAPPER, &format, 0, 0, 0)
+                waveOutOpen(&mut handle, id, &format, 0, 0, 0)
             }
         };
         if err != 0 {
@@ -158,11 +215,19 @@ fn fail(voice: &Voice, generation: u64, error: &'static str) {
     }
 }
 
-pub fn run(shared: Arc<Shared>, key: i32) {
+pub fn run(shared: Arc<Shared>) {
     let voice = &shared.voice;
     loop {
         std::thread::sleep(Duration::from_millis(100));
-        let Some(generation) = voice.0.lock().ok().and_then(|s| s.active()) else {
+        let Some((generation, source, sink, key, mode)) = voice.0.lock().ok().and_then(|s| {
+            Some((
+                s.active()?,
+                s.input.clone(),
+                s.output.clone(),
+                s.key,
+                s.mode,
+            ))
+        }) else {
             continue;
         };
         let mut input: Option<Device> = None;
@@ -178,7 +243,9 @@ pub fn run(shared: Arc<Shared>, key: i32) {
             if s.active() != Some(generation) {
                 break;
             }
-            let down = key != 0 && unsafe { GetAsyncKeyState(key) } < 0;
+            let down = s
+                .held
+                .unwrap_or_else(|| key != 0 && unsafe { GetAsyncKeyState(key) } < 0);
             let permitted = focused()
                 && s.focus
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
@@ -187,7 +254,7 @@ pub fn run(shared: Arc<Shared>, key: i32) {
             } else if !down {
                 armed = true
             }
-            let talk = down && armed && permitted;
+            let talk = mode.transmitting(permitted, armed, down);
             s.mic = talk && input.is_some();
             drop(s);
             if !talk {
@@ -195,7 +262,7 @@ pub fn run(shared: Arc<Shared>, key: i32) {
                 enc = None;
             } else if input.is_none() {
                 enc = audio::encoder();
-                input = Device::open(true);
+                input = Device::open(true, &source);
                 if enc.is_none() || input.is_none() {
                     fail(voice, generation, "Microphone unavailable");
                     break;
@@ -208,9 +275,22 @@ pub fn run(shared: Arc<Shared>, key: i32) {
                     Ok(Some(samples)) => {
                         if let Some(data) = audio::encode(codec, &samples)
                             && focused()
-                            && unsafe { GetAsyncKeyState(key) } < 0
                         {
-                            voice.capture(generation, data)
+                            if let Ok(mut s) = voice.0.lock()
+                                && s.active() == Some(generation)
+                                && s.mic
+                                && s.focus
+                                    .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+                                && mode.transmitting(
+                                    true,
+                                    armed,
+                                    s.held.unwrap_or_else(|| {
+                                        key != 0 && unsafe { GetAsyncKeyState(key) } < 0
+                                    }),
+                                )
+                            {
+                                s.enqueue(data);
+                            }
                         }
                     }
                     Ok(None) => {}
@@ -238,7 +318,7 @@ pub fn run(shared: Arc<Shared>, key: i32) {
             }
             if let Some(pcm) = mixer.mix(packets) {
                 if output.is_none() {
-                    output = Device::open(false)
+                    output = Device::open(false, &sink)
                 }
                 if output.as_mut().and_then(|dev| dev.submit(pcm)).is_none() {
                     fail(voice, generation, "Speaker unavailable");

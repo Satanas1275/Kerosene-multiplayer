@@ -5,7 +5,9 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    pub voice: bool,
+    pub voice: crate::voice::Mode,
+    pub voice_input: String,
+    pub voice_output: String,
     pub voice_key: String,
     pub chat: bool,
     pub discord_rpc: bool,
@@ -94,7 +96,9 @@ impl Default for Config {
         Config {
             discord_rpc: true,
             chat: true,
-            voice: false,
+            voice: Default::default(),
+            voice_input: String::new(),
+            voice_output: String::new(),
             voice_key: "n".into(),
             enabled: false,
             // The service the game's own node list is published at.
@@ -139,7 +143,13 @@ impl Config {
                 "discord_rpc" => cfg.discord_rpc = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
                 "chat" => cfg.chat = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
                 "voice_key" => cfg.voice_key = value.to_ascii_lowercase(),
-                "voice" => cfg.voice = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
+                "voice_input" => cfg.voice_input = value.into(),
+                "voice_output" => cfg.voice_output = value.into(),
+                "voice" => cfg.voice = match value.to_ascii_lowercase().as_str() {
+                    "1" | "yes" | "on" | "true" | "ptt" => crate::voice::Mode::Push,
+                    "open" => crate::voice::Mode::Open,
+                    _ => crate::voice::Mode::Off,
+                },
                 "enabled" | "on" => {
                     cfg.enabled = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
                 }
@@ -231,7 +241,9 @@ impl Config {
              discord_rpc={}\n\
              # Lobby text chat. Hold F6 for recent messages.\n\
              chat={}\n\
-             # Enable lobby voice. Hold N to talk. Can also be enabled in the menu.\n\
+             # Voice: 0 off, 1 push-to-talk, open for open mic. Empty devices use system defaults.\n\
+             voice_input={}\n\
+             voice_output={}\n\
              voice_key={}\n\
              voice={}\n\
              enabled={}\n\
@@ -320,8 +332,14 @@ impl Config {
 ",
             u8::from(c.discord_rpc),
             u8::from(c.chat),
+            c.voice_input,
+            c.voice_output,
             c.voice_key,
-            u8::from(c.voice),
+            match c.voice {
+                crate::voice::Mode::Off => "0",
+                crate::voice::Mode::Push => "1",
+                crate::voice::Mode::Open => "open",
+            },
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
             c.game_id,
@@ -407,6 +425,16 @@ pub fn key_code(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_requires_explicit_open_and_preserves_devices() {
+        use crate::voice::Mode;
+        assert_eq!(Config::parse("voice=1").voice, Mode::Push);
+        assert_eq!(Config::parse("voice=2").voice, Mode::Off);
+        let cfg = Config::parse("voice=open\nvoice_input=USB Microphone\nvoice_output=Écouteurs");
+        assert_eq!(cfg.voice, Mode::Open);
+        assert_eq!(Config::parse(&cfg.to_text()), cfg);
+    }
 
     #[test]
     fn the_defaults_are_the_game_and_the_service() {
