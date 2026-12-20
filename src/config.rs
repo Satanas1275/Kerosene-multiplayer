@@ -276,7 +276,7 @@ impl Config {
              # The default is the protagonist, so a remote player looks like Jason\n\
              # or Lucia; any name from Kerosene's ped list works too.\n\
              ped_model={}\n\
-             # The status line at the top of the screen (F8 hides/shows it).\n\
+             # Lobby status. Ctrl+H on Kerosene 0.13.5+, F8 on older versions.\n\
              hud={}\n\
              # The key held down to show the player list: alt, tab, shift,\n\
              # ctrl, f1-f12, a letter, a digit, or 0x.. for any other virtual\n\

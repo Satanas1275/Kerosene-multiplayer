@@ -19,6 +19,7 @@
 
 pub(crate) mod input;
 mod chat_menu;
+pub(crate) mod widgets;
 
 use core::ffi::{CStr, c_char, c_void};
 use std::ffi::CString;
@@ -378,6 +379,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
     if let Some(shared) = crate::game::shared() {
         let menu = menu_open();
         let typing = input::tick(&shared.chat, menu);
+        input::display_tick(!menu && !typing);
         shared.voice.foreground(!menu && !typing, input::talk());
     }
     let started = START.get_or_init(Instant::now);
@@ -622,7 +624,7 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
             context,
             page,
             c"Status line".as_ptr(),
-            c"The line at the top of the screen (F8).".as_ptr(),
+            c"Toggle lobby status. Move and resize it in Settings > HUD Widgets.".as_ptr(),
             i32::from(crate::game::hud_shown()),
             on_hud,
             core::ptr::null_mut(),
@@ -631,6 +633,10 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
     HUD_ROW.store(hud as i32, Ordering::Relaxed);
     SEEN_HUD.store(if crate::game::hud_shown() { 1 } else { 0 }, Ordering::Relaxed);
 
+    widgets::init();
+    if widgets::native() {
+        input::display_keys(page, crate::config::key_code(&cfg.players_key));
+    }
     let tick = unsafe { (api.register_tick)(context, on_tick, core::ptr::null_mut()) };
     UI_NOTES.store(tick == OK, Ordering::Release);
     OK

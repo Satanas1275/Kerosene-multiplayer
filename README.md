@@ -61,24 +61,37 @@ network namespace with no interface — nothing it loads can dial out — so a m
 that does fails on every address, IPv4 included. Set `VICTORY_NET=1` in the
 emulator's `run.conf` (or run `VICTORY_NET=1 ./run.sh play` once).
 
-`F8` shows and hides the status line (the page's `Status line` row does the
-same, and remembers it). It sits at the top centre, in a box of a fixed width,
-and says what matters at a glance: the lobby code, how many players are in it,
-whether you are the host or a client, and the node. **Hold `players_key`** —
-`alt` by default — to list who is there; let go and the list goes away again.
-Any key name works (`tab`, `shift`, `f7`, `p`, `0x12`).
+## HUD widgets
+
+With Kerosene 0.13.5 or later, open **Settings → HUD Widgets** to move,
+resize, fade or hide each Multi widget. The editor uses sample data so you
+can position everything before joining a lobby.
+
+- **Lobby** shows connection, code, count, role and server. Ctrl+H toggles
+  it for this session. The Multiplayer page's **Status line** switch
+  remembers the setting. Both that switch and the widget must be enabled.
+- **Players** appears while you hold the player list key (initially
+  `players_key`, Alt by default), independently of the lobby bar.
+- **Chat** includes recent lines, history and the message editor. Hiding
+  it disables keyboard entry. The menu still accepts short messages.
+- **Voice** shows the live microphone, current speaker or audio errors.
+  Hiding this indicator does not mute the microphone.
+
+Use **Settings → Hotkeys → Addon Hotkeys** to check or reassign all five
+shortcuts, including any left unbound due to conflicts. Clean recording
+mode hides widgets by default. Lobby changes use Kerosene notifications.
+Older versions retain the ViceHook overlay and F8 shortcut.
 
 ## The menu (Addons > Kerosene Multi)
 
 The mod is an **addon**: Kerosene's own menu carries it, under
 **Addons > Kerosene Multi > Multiplayer**. The public lobby list is one row
-further, on its own page. There is no second menu of the mod's own any more:
-the status line and the player list are all it draws in the game.
+further, on its own page. The **Chat** submenu holds text and voice settings.
 
 | Entry | What it does |
 |---|---|
 | `On` | The switch. Off: nothing is sent, no ped is drawn. It is `enabled=` in the file, so it survives a restart. |
-| `Status line` | Hides the line at the top of the screen (the same as `F8`), and remembers it. |
+| `Status line` | Shows or hides the lobby status and remembers it. |
 | `Name` | Your name, as the others see it. Changing it disconnects you from the lobby and dials **that same lobby** again under the new name — by its code if it is private, by its id if it is public. If the lobby no longer exists (host gone, last player left, admin deleted it), it does **not** make a new one: you stay offline until you pick a lobby. |
 | `Create a private lobby` | A lobby of your own with a 6-character code, shown at the top of the screen. |
 | `Create a public lobby` | A lobby of your own, listed for everyone: no code. |
@@ -434,8 +447,6 @@ target/x86_64-pc-windows-msvc/release/multiprobe.exe --create --seconds 30
 - The menu takes the keyboard while it is open: the game does not walk, drive
   or fire on the keys it reads, and it keeps them until the keys that closed it
   are released. Kerosene's own menu blocks input the same way.
-- The status line and the player list are drawn by ViceHook, over Kerosene's
-  menu when it is open, which is harmless.
 - The default `game_id` is `america`, the product the node list carries for this
   mod. A node that still only knows `gta-vi` will not take it.
 - A play run inside an isolated network namespace cannot reach the nodes; run it

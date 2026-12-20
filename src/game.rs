@@ -4459,8 +4459,8 @@ fn list_held() -> bool {
 /// F8 shows and hides the status line.
 unsafe extern "system" fn on_key(key: u32, _repeats: u16, _scan: u8, _extended: i32, _alt: i32, was_down: i32, up_now: i32) {
     const VK_F8: u32 = 0x77;
-    if key == VK_F8 && was_down == 0 && up_now != 0 {
-        HUD.fetch_xor(true, Ordering::Relaxed);
+    if !crate::addon::widgets::native() && key == VK_F8 && was_down == 0 && up_now != 0 {
+        toggle_status();
     }
 }
 
@@ -5389,7 +5389,7 @@ fn clock_apart(a: [i32; 2], b: [i32; 2]) -> i32 {
 /// The overlay's palette.  ViceHook takes colours as `0xRRGGBBAA` -- red in
 /// the top byte, alpha in the bottom -- so every box this mod draws is one of
 /// these, and none of them is written the other way round.
-mod ink {
+pub(crate) mod ink {
     pub const GLASS: u32 = 0x080B12CC;
     /// Hairlines, and the row under the cursor.
     pub const LINE: u32 = 0xFFFFFF18;
@@ -5412,7 +5412,18 @@ pub(crate) fn changed_note(note: &str) -> Option<String> {
     (!note.is_empty()).then(|| note.to_owned())
 }
 
+pub(crate) fn capacity() -> u32 {
+    CONFIG.get().map_or(8, |cfg| cfg.max_players)
+}
+
+pub(crate) fn toggle_status() {
+    HUD.fetch_xor(true, Ordering::Relaxed);
+}
+
 unsafe fn hud(hook: &Hook, shared: &Shared) {
+    if crate::addon::widgets::native() {
+        return;
+    }
     let status = shared.status();
     if status.connected {
         if let Some(line) = shared.voice.indicator() {
@@ -5588,7 +5599,7 @@ pub(crate) fn set_ui(shared: &Shared, shown: bool) {
         live.save(&cfg);
     }
     shared.update(|s| {
-        s.note = if shown { "Multi: UI shown" } else { "Multi: UI hidden (F8 shows it)" }.into()
+        s.note = if shown { "Multi: UI shown" } else { "Multi: status hidden" }.into()
     });
 }
 
@@ -5603,7 +5614,7 @@ fn clip(text: &str, chars: usize) -> String {
 
 /// What the status pill says, and in which colour: the bar's colour, the line
 /// itself, and its tint.
-fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32) {
+pub(crate) fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32) {
     if !status.enabled {
         return (ink::MUTED, "off    Addons > Kerosene Multi".into(), ink::DIM);
     }
@@ -5703,6 +5714,16 @@ fn module_dir(module: Module) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notifications_only_repeat_after_a_change() {
+        super::changed_note("");
+        assert_eq!(super::changed_note("Ready").as_deref(), Some("Ready"));
+        assert_eq!(super::changed_note("Ready"), None);
+        assert_eq!(super::changed_note(""), None);
+        assert_eq!(super::changed_note("Ready").as_deref(), Some("Ready"));
+        super::changed_note("");
+    }
+
     use super::*;
 
     #[test]

@@ -32,6 +32,9 @@ struct InputApi {
     capture: Option<unsafe extern "C" fn(Ctx, u32) -> u32>,
 }
 static CHAT: AtomicU32 = AtomicU32::new(0);
+static LIST: AtomicU32 = AtomicU32::new(0);
+static STATUS: AtomicU32 = AtomicU32::new(0);
+static LIST_DOWN: AtomicBool = AtomicBool::new(false);
 static TALK: AtomicU32 = AtomicU32::new(0);
 static HISTORY: AtomicU32 = AtomicU32::new(0);
 static EXPANDED: AtomicBool = AtomicBool::new(false);
@@ -56,7 +59,8 @@ fn bind(page: u32, slot: &AtomicU32, id: &CStr, name: &CStr, help: &CStr, key: u
         name: name.as_ptr(),
         description: help.as_ptr(),
         key,
-        mods: 0,
+        // Ctrl+H leaves F8 to Kerosene clean recording mode.
+        mods: u32::from(core::ptr::eq(slot, &STATUS)),
         pad: 0,
         flags: 0,
         callback: None,
@@ -67,7 +71,7 @@ fn bind(page: u32, slot: &AtomicU32, id: &CStr, name: &CStr, help: &CStr, key: u
         if let Some(row) = a.row {
             unsafe { row(c, page, handle) };
         }
-        if !core::ptr::eq(slot, &TALK) {
+        if core::ptr::eq(slot, &CHAT) || core::ptr::eq(slot, &HISTORY) {
             unsafe { enable(c, handle, 0) };
         }
         slot.store(handle, Ordering::Relaxed);
@@ -111,6 +115,39 @@ fn held(slot: &AtomicU32) -> Option<bool> {
     }
     Some(unsafe { (a.state?)(c, id) } & 1 != 0)
 }
+pub(super) fn display_keys(page: u32, key: u32) {
+    bind(
+        page,
+        &STATUS,
+        c"multi-toggle",
+        c"Toggle status",
+        c"Show or hide the lobby status",
+        b'H' as u32,
+    );
+    bind(
+        page,
+        &LIST,
+        c"multi-list",
+        c"Player list",
+        c"Hold to see the other players",
+        key,
+    );
+}
+pub(super) fn display_tick(ready: bool) {
+    LIST_DOWN.store(ready && held(&LIST) == Some(true), Ordering::Relaxed);
+    let id = STATUS.load(Ordering::Relaxed);
+    if ready
+        && id != 0
+        && let Some((a, c)) = table()
+        && let Some(state) = a.state
+        && unsafe { state(c, id) } & 2 != 0
+    {
+        crate::game::toggle_status();
+    }
+}
+pub(super) fn players_held() -> bool {
+    LIST_DOWN.load(Ordering::Relaxed)
+}
 pub(super) fn talk() -> Option<bool> {
     held(&TALK)
 }
@@ -131,7 +168,9 @@ pub(super) fn tick(chat: &crate::chat::Chat, menu: bool) -> bool {
     else {
         return false;
     };
-    let active = chat.active();
+    let active = chat.active()
+        && super::widgets::chat_visible()
+        && !api().is_some_and(|a| unsafe { (a.get_state)(ctx(a)) } & 2 != 0);
     if ACTIVE.swap(active, Ordering::Relaxed) != active {
         unsafe { enable(c, id, active as i32) };
         let history = HISTORY.load(Ordering::Relaxed);
