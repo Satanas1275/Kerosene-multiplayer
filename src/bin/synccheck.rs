@@ -641,6 +641,22 @@ fn print_rows(rows: &[Row]) -> bool {
     failed == 0
 }
 
+/// A diagnostic client observes the owner and ignores copies of its own orbit.
+fn relay_data(msg: &Message, owner: &str, me: &str) -> Option<(String, Value)> {
+    let mut from = msg.text("from");
+    let mut data = msg.payload.get("data")?;
+    if data["t"] == "multi_forward" {
+        if owner.is_empty() || from != owner { return None; }
+        from = data["uid"].as_str()?.to_owned();
+        if from == me || from == owner { return None; }
+        data = data.get("packet")?;
+    }
+    if !owner.is_empty() && from != owner && (data["r"] == "host" || data["t"] == "e") {
+        return None;
+    }
+    Some((from, data.clone()))
+}
+
 fn run(options: &Options) -> Result<Vec<Row>, String> {
             let cfg = Config {
         lobby_code: options.code.clone(),
@@ -666,6 +682,7 @@ fn run(options: &Options) -> Result<Vec<Row>, String> {
             "game_id": cfg.game_id,
             "client_kind": "modded",
             "modded_client": true,
+            "lobby_controls": true,
         }),
     ))?;
     let ack = wait_for(&mut ws, "hello_ack", Duration::from_secs(10))?;
@@ -685,6 +702,8 @@ fn run(options: &Options) -> Result<Vec<Row>, String> {
     ws.send_text(&proto::envelope("join", join))?;
     let info = wait_for(&mut ws, "lobby_info", Duration::from_secs(10))?;
     let lobby = info.text("lobby_id");
+    let me = info.text("player_uid");
+    let mut owner = String::new();
     if lobby.is_empty() {
         return Err("the node joined us to no lobby".into());
     }
@@ -730,9 +749,17 @@ fn run(options: &Options) -> Result<Vec<Row>, String> {
                     if let Some((code, why)) = message.error() {
                         return Err(format!("{code}: {why}"));
                     }
+                    if message.op == "kicked" {
+                        return Err(format!("removed from lobby: {}", message.text("reason")));
+                    }
+                    if message.op == "lobby_state" && message.text("lobby_id") == lobby {
+                        owner = message.text("owner_uid");
+                        if !me.is_empty() && owner == me {
+                            return Err("diagnostic client elected host, leaving to allow migration".into());
+                        }
+                    }
                     if message.op == "data_relay" {
-                        let from = message.text("from");
-                        let data = message.payload.get("data").cloned().unwrap_or(Value::Null);
+                        let Some((from, data)) = relay_data(&message, &owner, &me) else { continue };
                         match data.get("t").and_then(Value::as_str) {
                             Some("s") => {
                                 if let Ok(state) = serde_json::from_value::<State>(data) {
@@ -779,6 +806,17 @@ fn run(options: &Options) -> Result<Vec<Row>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_only_accepts_forwarded_clients_from_the_owner() {
+        let msg = Message::parse(&proto::envelope("data_relay", json!({
+            "from":"host","data":{"t":"multi_forward","uid":"guest","packet":{"t":"s"}}
+        }))).unwrap();
+        assert_eq!(relay_data(&msg, "host", "bot").unwrap().0, "guest");
+        assert!(relay_data(&msg, "host", "guest").is_none());
+        assert!(relay_data(&msg, "other", "bot").is_none());
+        assert!(relay_data(&msg, "", "bot").is_none());
+    }
 
     #[test]
     fn the_usage_needs_a_code() {
