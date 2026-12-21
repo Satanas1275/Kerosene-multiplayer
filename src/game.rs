@@ -4424,7 +4424,7 @@ unsafe fn boot(module: Module) {
             (state.enabled && state.connected && switches.config().discord_rpc).then(|| crate::discord::Lobby {
                 host: state.role == "host",
                 public: !state.room.is_empty(),
-                count: state.players.len().max(presence.peers().len() + 1),
+                count: state.lobby_size(|| presence.peers().len()),
             })
         })
     });
@@ -5481,9 +5481,9 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     if !HUD.load(Ordering::Relaxed) {
         return;
     }
-    let peers = shared.peers();
+    let peers = shared.remote_labels(&status);
     let max = CONFIG.get().map(|c| c.max_players).unwrap_or(0);
-    let players = peers.len() + 1;
+    let players = status.lobby_size(|| peers.len());
 
     // The status is one pill at the top centre: a bar of the state's colour,
     // the mod's name, then what the lobby is -- and, on the right and dimmed,
@@ -5521,7 +5521,7 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     // block and neither moves under the other.
     let mut names: Vec<(&str, bool)> = Vec::with_capacity(players);
     names.push(("you", true));
-    names.extend(peers.iter().map(|(_, peer)| (peer.name.as_str(), false)));
+    names.extend(peers.iter().map(|(_, name)| (name.as_str(), false)));
     let top = top + STATUS_HEIGHT + 0.006;
     let height = LIST_HEAD + names.len() as f32 * LIST_LINE + 0.006;
     unsafe {

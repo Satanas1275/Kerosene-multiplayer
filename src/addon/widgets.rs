@@ -245,7 +245,7 @@ unsafe extern "C" fn status(_: Ctx, f: *const Frame) {
             ink::TEXT,
         )
     } else {
-        game::status_parts(&s, s.players.len().max(1), game::capacity())
+        game::status_parts(&s, s.lobby_size(|| game::shared().map_or(0, |g| g.peers().len())), game::capacity())
     };
     v.panel(0., v.h, edge);
     v.label(18., 22., 82., 19., ink::ACCENT, "MULTI");
@@ -278,7 +278,7 @@ unsafe extern "C" fn players(_: Ctx, f: *const Frame) {
         if !s.role.is_empty() {
             names[0] = format!("You   /   {}", s.role);
         }
-        names.extend(shared.peers().into_iter().take(63).map(|(_, p)| p.name));
+        names.extend(shared.remote_labels(&s).into_iter().take(63).map(|(_, name)| name));
     }
     let columns = names.len().div_ceil(16);
     let rows = names.len().div_ceil(columns);

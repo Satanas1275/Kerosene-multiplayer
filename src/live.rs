@@ -120,9 +120,9 @@ impl Live {
             .filter(|(at, _)| status.connected && status.role == "host"
                 && at.elapsed() < std::time::Duration::from_secs(3))
             .map(|(_, line)| one_line(line)).unwrap_or_default();
-        let players = if status.connected { peers.max(1) } else { 0 };
+        let players = status.lobby_size(|| peers);
         let discord_rpc = u8::from(self.config().discord_rpc);
-        let lobby_size = if status.connected { status.players.len().max(peers + 1) } else { 0 };
+        let lobby_size = players;
         let text = format!(
             "# Kerosene Multi: what the mod is doing.  Updated by the worker; Kerosene's\n\
              # Multiplayer tab reads it and the mod itself never does.\n\
@@ -287,7 +287,7 @@ mod tests {
         assert!(text.contains("role=host\n"));
         assert!(text.contains("node=ROCKNITE EU-FR 1\n"));
         assert!(text.contains("code=ABC234\n"));
-        assert!(text.contains("players=2\n"));
+        assert!(text.contains("players=3\n"));
         assert!(text.contains("ping=48\n"));
         assert!(text.contains("note=Multi: lobby ABC234 second line\n"));
 

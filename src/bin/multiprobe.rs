@@ -307,7 +307,7 @@ fn main() {
             if status.room.is_empty() { "-" } else { status.room.as_str() },
             status.ping_ms,
             peers.len(),
-            status.players.join(",")
+            status.players.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(",")
         );
         if line != last || !peers.is_empty() {
             println!("{line}");

@@ -676,7 +676,7 @@ fn state_line() -> String {
         "in a lobby".into()
     };
     let role = if status.role == "host" { "host" } else { "client" };
-    format!("{place} as {role} - {} player(s), {} ms", shared.peers().len().max(1), status.ping_ms)
+    format!("{place} as {role} - {} player(s), {} ms", status.lobby_size(|| shared.peers().len()), status.ping_ms)
 }
 
 /// Who is in the lobby: the other players, then this one.
@@ -684,11 +684,11 @@ fn players_line() -> String {
     let Some(shared) = crate::game::shared() else {
         return "-".into();
     };
-    let peers = shared.peers();
+    let peers = shared.remote_labels(&shared.status());
     if peers.is_empty() {
         return "-".into();
     }
-    let names: Vec<&str> = peers.iter().map(|(_, p)| p.name.as_str()).collect();
+    let names: Vec<&str> = peers.iter().map(|(_, name)| name.as_str()).collect();
     clip(&names.join(", "), 72)
 }
 

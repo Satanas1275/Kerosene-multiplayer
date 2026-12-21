@@ -56,7 +56,26 @@ pub struct Peer {
     pub gun: Gun,
 }
 
-/// What the HUD says, and what `multiprobe` prints.
+/// One node roster entry. Names are not unique.
+#[derive(Debug, Clone)]
+pub struct Member {
+    pub uid: String,
+    pub name: String,
+    pub local: bool,
+}
+
+impl Status {
+    pub fn lobby_size(&self, remote: impl FnOnce() -> usize) -> usize {
+        if !self.connected {
+            0
+        } else if self.players.is_empty() {
+            remote() + 1
+        } else {
+            self.players.len()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     /// Local script-fiber measurements for the solo bot, never relayed.
@@ -73,7 +92,7 @@ pub struct Status {
     pub lobby: String,
     /// The name this player is in the lobby under.
     pub name: String,
-    pub players: Vec<String>,
+    pub players: Vec<Member>,
     pub ping_ms: u32,
     /// `"host"` on the player whose lobby it is, `"client"` on the others.
     pub role: String,
@@ -410,6 +429,18 @@ impl Shared {
         if let Ok(mut peers) = self.peers.lock() {
             peers.clear();
         }
+    }
+
+    pub fn remote_labels(&self, status: &Status) -> Vec<(String, String)> {
+        if !status.connected { return Vec::new(); }
+        let mut labels: Vec<_> = if status.players.is_empty() {
+            self.peers().into_iter().map(|(id, p)| (id, p.name)).collect()
+        } else {
+            status.players.iter().filter(|p| !p.local)
+                .map(|p| (p.uid.clone(), p.name.clone())).collect()
+        };
+        labels.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        labels
     }
 
     pub fn peers(&self) -> Vec<(String, Peer)> {

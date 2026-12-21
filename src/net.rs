@@ -14,7 +14,7 @@ use crate::entities::Seen;
 use crate::live::Live;
 use crate::netio::{self, Url};
 use crate::proto::{self, Gun, Lobby, LobbiesResponse, Message, Node, NodesResponse, Shot, State};
-use crate::share::{Command, Peer, Room, Shared};
+use crate::share::{Command, Member, Peer, Room, Shared};
 use crate::ws::{Event, Ws};
 
 /// Where the net thread writes what happened.
@@ -340,7 +340,7 @@ struct Joined {
     ws: Ws,
     lobby: String,
     code: String,
-    players: Vec<String>,
+    players: Vec<Member>,
     me: String,
     /// `"host"` when we created the lobby, `"client"` when we joined one:
     /// the host's game owns the world the others copy.
@@ -559,9 +559,8 @@ fn relay(
                 Event::Text(text) => {
                     let changed = handle(shared, &text, players, &mut ping_ms, log)?;
                     if changed {
-                        let list = players.clone();
                         shared.update(|s| {
-                            s.players = list.clone();
+                            s.players.clone_from(players);
                             s.ping_ms = ping_ms;
                         });
                     }
@@ -577,7 +576,7 @@ struct Entered {
     code: String,
     /// A public lobby's id, which is how it is rejoined.
     room: String,
-    players: Vec<String>,
+    players: Vec<Member>,
     me: String,
     created: bool,
     /// The name the lobby lists us under (the node may have made one up).
@@ -729,33 +728,57 @@ fn lobbies_gone(why: &str) -> bool {
     why.contains("lobby_not_found") || why.starts_with("no node knows lobby")
 }
 
-/// The players a lobby payload lists, and which of them is us.
-fn lobby_people(payload: &Value) -> (Vec<String>, String) {
-    let me_uid = payload.get("player_uid").and_then(Value::as_str).unwrap_or_default();
-    let mut names = Vec::new();
-    let mut me = String::new();
-    if let Some(players) = payload.get("players").and_then(Value::as_array) {
-        for player in players {
-            let uid = player.get("player_uid").and_then(Value::as_str).unwrap_or_default();
-            let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
-            let name = if name.is_empty() { short(uid) } else { name.to_string() };
-            if !me_uid.is_empty() && uid == me_uid {
-                me = name.clone();
-            }
-            names.push(name);
+// The node can send a nested player on join and a bare UID on leave.
+fn member(payload: &Value) -> Option<Member> {
+    let player = payload.get("player").unwrap_or(payload);
+    let uid = player["player_uid"].as_str().or_else(|| player.as_str())
+        .or_else(|| payload["player_uid"].as_str()).or_else(|| player["uid"].as_str())
+        .unwrap_or_default();
+    let name = player["username"].as_str().unwrap_or_default();
+    if uid.is_empty() && name.is_empty() {
+        return None;
+    }
+    let name = if name.is_empty() { short(uid) } else { name.to_owned() };
+    Some(Member { uid: uid.to_owned(), name, local: false })
+}
+
+fn record(players: &mut Vec<Member>, player: Member) {
+    if let Some(old) = players.iter_mut().find(|p| {
+        if player.uid.is_empty() { p.uid.is_empty() && p.name == player.name }
+        else { p.uid == player.uid }
+    }) {
+        old.name = player.name;
+        old.local |= player.local;
+    } else {
+        players.push(player);
+    }
+}
+
+fn lobby_people(payload: &Value) -> (Vec<Member>, String) {
+    let me = payload["player_uid"].as_str().unwrap_or_default();
+    let mut people = Vec::new();
+    if let Some(players) = payload["players"].as_array() {
+        for mut p in players.iter().filter_map(member) {
+            p.local = !me.is_empty() && p.uid == me;
+            record(&mut people, p);
         }
     }
-    if me.is_empty() {
-        me = names.first().cloned().unwrap_or_default();
+    if !people.iter().any(|p| p.local) {
+        if !me.is_empty() {
+            people.push(Member { uid: me.into(), name: short(me), local: true });
+        } else if let Some(first) = people.first_mut() {
+            first.local = true;
+        }
     }
-    (names, me)
+    let name = people.iter().find(|p| p.local).map(|p| p.name.clone()).unwrap_or_default();
+    (people, name)
 }
 
 /// One message from the node. `Ok(true)` when the player list changed.
 fn handle(
     shared: &Shared,
     text: &str,
-    players: &mut Vec<String>,
+    players: &mut Vec<Member>,
     ping_ms: &mut u32,
     log: &Log,
 ) -> Result<bool, String> {
@@ -807,6 +830,9 @@ fn handle(
             if !state.is_state() {
                 if state.t == "bye" {
                     shared.drop_peer(&from);
+                    let before = players.len();
+                    players.retain(|p| p.local || from.is_empty() || p.uid != from);
+                    return Ok(players.len() != before);
                 }
                 return Ok(false);
             }
@@ -835,24 +861,24 @@ fn handle(
             Ok(false)
         }
         "player_joined" => {
-            let player = message.payload.get("player").cloned().unwrap_or(Value::Null);
-            let uid = player.get("player_uid").and_then(Value::as_str).unwrap_or_default();
-            let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
-            let name = if name.is_empty() { short(uid) } else { name.to_string() };
-            (log)(&format!("multi: {name} joined"));
-            if !name.is_empty() && !players.contains(&name) {
-                players.push(name);
-            }
+            let Some(p) = member(&message.payload) else { return Ok(false) };
+            (log)(&format!("multi: {} joined", p.name));
+            record(players, p);
             Ok(true)
         }
         "player_left" => {
-            let player = message.payload.get("player").cloned().unwrap_or(Value::Null);
-            let uid = player.get("player_uid").and_then(Value::as_str).unwrap_or_default();
-            let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
-            let name = if name.is_empty() { short(uid) } else { name.to_string() };
-            (log)(&format!("multi: {name} left"));
-            players.retain(|p| p != &name);
-            shared.drop_peer(uid);
+            let Some(left) = member(&message.payload) else { return Ok(false) };
+            let mut matches = players.iter().enumerate().filter(|(_, p)| {
+                !p.local && if left.uid.is_empty() { p.name == left.name } else { p.uid == left.uid }
+            });
+            let Some((index, _)) = matches.next() else {
+                if !left.uid.is_empty() { shared.drop_peer(&left.uid); }
+                return Ok(false);
+            };
+            if matches.next().is_some() { return Ok(false); }
+            let p = players.remove(index);
+            shared.drop_peer(&p.uid);
+            (log)(&format!("multi: {} left", p.name));
             Ok(true)
         }
         "lobby_info" => {
@@ -1092,6 +1118,31 @@ mod tests {
             &log,
         );
         assert_eq!(err.unwrap_err(), "lobby_full: plein");
+    }
+
+    #[test]
+    fn roster_tracks_uids_through_churn_and_duplicate_names() {
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let (mut roster, _) = lobby_people(&json!({
+            "player_uid":"me", "players":[{"player_uid":"me","username":"Sam"}]
+        }));
+        let mut event = |op, payload| {
+            let text = proto::envelope(op, payload);
+            handle(&shared, &text, &mut roster, &mut 0, &log).unwrap();
+            roster.len()
+        };
+        for uid in 1..=9 {
+            let p = json!({"player":{"player_uid":uid.to_string(),"username":"Sam"}});
+            event("player_joined", p.clone());
+            assert_eq!(event("player_joined", p), uid + 1);
+        }
+        for uid in 1..=5 {
+            assert_eq!(event("player_left", json!({"player_uid":uid.to_string()})), 10 - uid);
+        }
+        assert_eq!(event("player_left", json!({"player_uid":"1"})), 5);
+        assert_eq!(event("player_left", json!({"username":"Sam"})), 5);
+        assert_eq!(event("player_left", json!({"player":{"player_uid":"6"}})), 4);
     }
 
     #[test]
