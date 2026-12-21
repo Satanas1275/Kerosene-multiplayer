@@ -91,6 +91,9 @@ pub enum Change {
 #[derive(Debug, Default)]
 pub struct Tracker {
     slots: Vec<Option<Slot>>,
+    // Scratch index, rebuilt from live slots before each snapshot. A bit
+    // represents an unclaimed slot in a block of 64, not a network id.
+    index: Vec<[u64; 64]>,
 }
 
 impl Tracker {
@@ -125,26 +128,37 @@ impl Tracker {
 
     /// One snapshot from the host: what to spawn, move and delete.
     pub fn step(&mut self, list: &[Seen]) -> Vec<Change> {
-        let mut changes = Vec::new();
-        let mut claimed = vec![false; self.slots.len()];
+        let mut changes = Vec::with_capacity(list.len());
+        self.index.clear();
+        self.index.resize(self.slots.len().div_ceil(64), [0; 64]);
+        for (i, entry) in self.slots.iter().enumerate() {
+            if let Some(slot) = entry {
+                self.index[i / 64][group(&slot.seen)] |= 1u64 << (i % 64);
+            }
+        }
+        let mut free = 0;
         for want in list {
+            let group = group(want);
             let mut best: Option<(usize, f32)> = None;
-            for (at, slot) in self.slots.iter().enumerate() {
-                let Some(slot) = slot else { continue };
-                if claimed[at] || slot.seen.k != want.k || slot.seen.m != want.m {
-                    continue;
-                }
-                let d = apart(slot.seen.p, want.p);
-                if d > MATCH_RANGE {
-                    continue;
-                }
-                if best.is_none_or(|(_, best_d)| d < best_d) {
-                    best = Some((at, d));
+            // Keep the original lowest-slot tie break, including across blocks.
+            for (block, keys) in self.index.iter().enumerate() {
+                let mut bits = keys[group];
+                while bits != 0 {
+                    let i = block * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let old = &self.slots[i].as_ref().unwrap().seen;
+                    if old.k != want.k || old.m != want.m {
+                        continue;
+                    }
+                    let d = apart(old.p, want.p);
+                    if d <= MATCH_RANGE && best.is_none_or(|(_, distance)| d < distance) {
+                        best = Some((i, d));
+                    }
                 }
             }
             match best {
                 Some((at, _)) => {
-                    claimed[at] = true;
+                    self.index[at / 64][group] &= !(1u64 << (at % 64));
                     if let Some(slot) = self.slots[at].as_mut() {
                         slot.seen = *want;
                         slot.missed = 0;
@@ -152,16 +166,26 @@ impl Tracker {
                     changes.push(Change::Moved(at));
                 }
                 None => {
-                    let at = self.free();
+                    // New slots never enter this snapshot's index, even if a
+                    // hole is reused. Two new peds cannot claim the same id.
+                    while free < self.slots.len() && self.slots[free].is_some() {
+                        free += 1;
+                    }
+                    if free == self.slots.len() {
+                        self.slots.push(None);
+                    }
+                    let at = free;
+                    free += 1;
                     self.slots[at] = Some(Slot { seen: *want, missed: 0 });
-                    claimed.push(true);
                     changes.push(Change::Born(at));
                 }
             }
         }
         for at in 0..self.slots.len() {
             let Some(slot) = self.slots[at].as_mut() else { continue };
-            if claimed.get(at).copied().unwrap_or(false) {
+            if self.index.get(at / 64).is_none_or(|keys| {
+                keys[group(&slot.seen)] & (1u64 << (at % 64)) == 0
+            }) {
                 continue;
             }
             slot.missed += 1;
@@ -173,14 +197,12 @@ impl Tracker {
         changes
     }
 
-    /// The first free slot, reusing the holes a deleted puppet left behind.
-    fn free(&mut self) -> usize {
-        if let Some(at) = self.slots.iter().position(Option::is_none) {
-            return at;
-        }
-        self.slots.push(None);
-        self.slots.len() - 1
-    }
+}
+
+// Model keys can carry significant bits in either half. Always compare
+// the full kind and key before using a candidate.
+fn group(seen: &Seen) -> usize {
+    ((seen.m ^ (seen.m >> 32) ^ u64::from(seen.k)) & 63) as usize
 }
 
 /// How far apart two positions are, in metres.
@@ -192,6 +214,35 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn births_in_reused_slots_are_not_matched_again_or_aged() {
+        let mut t = Tracker::new();
+        let ped = Seen::ped(1, [0.; 3], 0.);
+        let car = Seen::vehicle(64, [0.; 3], 0.);
+        t.step(&[ped, car]);
+        for _ in 0..MISSES {
+            t.step(&[car]);
+        }
+        assert_eq!(t.step(&[ped, ped, car]), [Change::Born(0), Change::Born(2), Change::Moved(1)]);
+        assert_eq!(t.slot(0).unwrap().missed, 0);
+        assert_eq!(t.step(&[ped, ped]), [Change::Moved(0), Change::Moved(2)]);
+    }
+
+    #[test]
+    fn collisions_across_blocks_preserve_kind_and_lowest_index() {
+        let mut t = Tracker::new();
+        let mut list: Vec<_> = (0..129).map(|i| Seen::ped(i * 64, [0.; 3], 0.)).collect();
+        list[128] = list[64];
+        t.step(&list);
+        list.reverse();
+        let changes = t.step(&list);
+        assert_eq!(changes[0], Change::Moved(64));
+        assert_eq!(changes[64], Change::Moved(128));
+        assert_eq!(changes[128], Change::Moved(0));
+        assert_eq!(t.clear().len(), 129);
+        assert_eq!(t.step(&list)[0], Change::Born(0));
+    }
 
     #[test]
     fn a_world_model_key_crosses_the_relay_as_text() {
