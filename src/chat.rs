@@ -10,6 +10,7 @@ const RATE: Duration = Duration::from_millis(650);
 struct State {
     active: bool,
     joined: bool,
+    banned: bool,
     draft: Option<String>,
     pending: VecDeque<String>,
     history: VecDeque<(Instant, String)>,
@@ -40,6 +41,7 @@ impl Chat {
         if let Ok(mut s) = self.0.lock() {
             *s = State {
                 joined: s.joined,
+                banned: s.banned,
                 active: enabled && s.joined,
                 ..State::default()
             };
@@ -54,6 +56,21 @@ impl Chat {
             }
         }
     }
+    pub fn set_banned(&self, banned: bool) -> bool {
+        let Ok(mut s) = self.0.lock() else {
+            return false;
+        };
+        let changed = s.banned != banned;
+        s.banned = banned;
+        if banned {
+            s.pending.clear();
+            s.draft = None;
+        }
+        changed
+    }
+    pub fn banned(&self) -> bool {
+        self.0.lock().is_ok_and(|s| s.banned)
+    }
     pub fn active(&self) -> bool {
         self.0.lock().is_ok_and(|s| s.active)
     }
@@ -63,6 +80,7 @@ impl Chat {
     pub fn begin(&self) {
         if let Ok(mut s) = self.0.lock()
             && s.active
+            && !s.banned
         {
             s.draft = Some(String::new())
         }
@@ -114,6 +132,9 @@ impl Chat {
         Self::append(&mut s, id, name, text)
     }
     fn append(s: &mut State, id: &str, name: &str, text: &str) -> Result<(), &'static str> {
+        if id.is_empty() && s.banned {
+            return Err("The host has blocked your text chat");
+        }
         if !s.active {
             return Err("Join a lobby and enable chat first");
         }
@@ -167,6 +188,24 @@ impl Chat {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_only_chat_survives_toggling_and_clears_queued_text() {
+        let c = Chat::default();
+        c.reset(true);
+        c.send("pending").unwrap();
+        c.set_banned(true);
+        assert!(c.take().is_none());
+        c.enable(false);
+        c.enable(true);
+        c.begin();
+        assert!(c.draft().is_none());
+        assert!(c.send("no").is_err());
+        c.receive("peer", "Alice", "yes");
+        assert_eq!(c.lines(true), vec!["Alice: yes"]);
+        c.reset(true);
+        assert!(!c.banned());
+    }
+
     #[test]
     fn live_switch_drops_drafts_and_never_joins_a_session() {
         let c = super::Chat::default();

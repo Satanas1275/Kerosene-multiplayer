@@ -7,6 +7,9 @@ pub(super) struct Routing {
     owner: String,
     star: bool,
     local_host: bool,
+    pub chat_v1: bool,
+    moderation: bool,
+    pub fetch_bans: bool,
 }
 
 impl Routing {
@@ -35,6 +38,11 @@ impl Routing {
         self.owner = owner;
         self.star = mode == HOST;
         self.local_host = local.uid == self.owner;
+        self.chat_v1 = msg.payload["chat_v1"] == true;
+        self.moderation = msg.payload["moderation_v1"] == true;
+        self.fetch_bans = changed && self.local_host && self.star && self.moderation;
+        let banned = self.chat_v1 && msg.payload["chat_banned"] == true;
+        let chat_changed = shared.chat.set_banned(banned);
         let role = if self.local_host { HOST } else { "client" };
         if changed {
             shared.set_world(None);
@@ -47,18 +55,33 @@ impl Routing {
             s.room = if public { lobby.into() } else { String::new() };
             if public {
                 s.code.clear();
-            } else if self.local_host {
+            } else if self.local_host || !msg.text("code").is_empty() {
                 s.code = msg.text("code");
             } else if was_public {
                 s.code.clear();
             }
             s.role = role.into();
+            let bans = s
+                .controls
+                .take()
+                .filter(|_| !changed)
+                .map(|c| c.bans)
+                .unwrap_or_default();
             s.controls = Some(Controls {
+                bans,
+                chat_v1: self.chat_v1,
+                moderation: self.moderation,
                 owner: self.local_host,
                 host_mode: self.star,
                 title,
             });
-            s.note = if changed && self.local_host {
+            s.note = if chat_changed {
+                if banned {
+                    "Multi: text chat blocked by host".into()
+                } else {
+                    "Multi: text chat restored".into()
+                }
+            } else if changed && self.local_host {
                 "Multi: you are the host".into()
             } else if public {
                 "Multi: public lobby".into()
@@ -67,6 +90,41 @@ impl Routing {
             };
         });
         Some(role)
+    }
+
+    pub fn receive(&self, shared: &Shared, lobby: &str, members: &[Member], msg: &Message) {
+        if msg.text("lobby_id") != lobby {
+            return;
+        }
+        if msg.op == "chat_message" && self.chat_v1 {
+            let uid = msg.text("from");
+            if let Some(p) = members.iter().find(|p| !p.local && p.uid == uid) {
+                shared.chat.receive(&uid, &p.name, &msg.text("text"));
+            }
+        } else if msg.op == "ban_list" && self.local_host && self.star && self.moderation {
+            let entries = |field: &str| {
+                let mut rows: Vec<_> = msg.payload[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(4096)
+                    .filter_map(member)
+                    .filter(|p| !p.uid.is_empty())
+                    .map(|p| (p.uid, p.name))
+                    .collect();
+                rows.sort_unstable();
+                rows
+            };
+            let bans = crate::share::BanList {
+                players: entries("players"),
+                chat: entries("chat"),
+            };
+            shared.update(|s| {
+                if let Some(c) = &mut s.controls {
+                    c.bans = Arc::new(bans);
+                }
+            });
+        }
     }
 
     pub fn request(&self, lobby: &str, members: &[Member], action: Admin) -> Option<String> {
@@ -82,6 +140,23 @@ impl Routing {
             Admin::Public(public) => {
                 payload["public"] = json!(public);
                 "update_lobby"
+            }
+            Admin::Unban(ref uid) | Admin::UnbanChat(ref uid) if self.star && self.moderation => {
+                payload["player_uid"] = json!(uid);
+                if matches!(action, Admin::Unban(_)) {
+                    "unban_player"
+                } else {
+                    "unban_chat"
+                }
+            }
+            Admin::BanChat(ref uid)
+                if self.star
+                    && self.chat_v1
+                    && self.moderation
+                    && members.iter().any(|m| !m.local && m.uid == *uid) =>
+            {
+                payload["player_uid"] = json!(uid);
+                "ban_chat"
             }
             Admin::Kick(ref uid) | Admin::Ban(ref uid)
                 if self.star
@@ -137,6 +212,7 @@ impl Routing {
                 }
             }
             "e" if host => data["r"] = json!(HOST),
+            "chat" if self.chat_v1 => return None,
             "f" | "chat" | "opus16" => (),
             _ => return None,
         }
@@ -181,11 +257,13 @@ mod tests {
             owner: "host".into(),
             star: true,
             local_host: true,
+            ..Default::default()
         };
         let client = Routing {
             owner: "host".into(),
             star: true,
             local_host: false,
+            ..Default::default()
         };
         let mut input = packet("one", json!({"t":"s","n":"spoof","r":"host","w":{"wl":5}}));
         let out = host
@@ -261,6 +339,7 @@ mod tests {
             owner: "host".into(),
             star: false,
             local_host: false,
+            ..Default::default()
         };
         assert_eq!(p2p.route(&mut msg, &roster("one"), "l"), Some(None));
     }
@@ -308,6 +387,10 @@ mod loopback {
     }
 
     fn connect(name: &str, target: Target) -> Arc<Shared> {
+        connect_as(name, target, None)
+    }
+
+    fn connect_as(name: &str, target: Target, key: Option<&str>) -> Arc<Shared> {
         let node = local_node();
         let cfg = Config {
             name: name.into(),
@@ -326,7 +409,7 @@ mod loopback {
             vehicle: None,
             gun: Default::default(),
         }));
-        let mut joined = attach(&shared, &cfg, &log, &node, &target, shared.epoch(), None).unwrap();
+        let mut joined = attach(&shared, &cfg, &log, &node, &target, shared.epoch(), key).unwrap();
         let g = shared.clone();
         let epoch = g.epoch();
         thread::spawn(move || {
@@ -339,6 +422,78 @@ mod loopback {
         });
         wait(|| shared.status().connected);
         shared
+    }
+
+    #[test]
+    #[ignore = "requires a chat_v1 node named local on MULTI_TEST_PORT"]
+    fn chat_bans_and_guest_identity_survive_reconnect() {
+        let h = connect(
+            "Owner",
+            Target::Create {
+                public: true,
+                title: String::new(),
+                legacy: false,
+            },
+        );
+        wait(|| {
+            h.status()
+                .controls
+                .is_some_and(|c| c.chat_v1 && c.moderation)
+        });
+        let since = h.status().since.unwrap();
+        let target = Target::JoinRoom {
+            id: h.status().room,
+            node: "local".into(),
+        };
+        let key = "b".repeat(64);
+        let a = connect_as("Alice", target.clone(), Some(&key));
+        let b = connect("Bob", target.clone());
+        wait(|| h.status().players.len() == 3 && b.status().controls.is_some());
+        let uid = a
+            .status()
+            .players
+            .into_iter()
+            .find(|p| p.local)
+            .unwrap()
+            .uid;
+        h.manage(since, Admin::BanChat(uid.clone()));
+        wait(|| {
+            h.status().controls.unwrap().bans.chat.len() == 1 && a.status().note.contains("blocked")
+        });
+        assert!(a.chat.send("blocked").is_err());
+        b.chat.send("read only").unwrap();
+        wait(|| a.chat.lines(true).iter().any(|s| s.contains("read only")));
+        a.bump_epoch();
+        wait(|| h.status().players.len() == 2);
+        let a = connect_as("Alice2", target.clone(), Some(&key));
+        wait(|| a.status().note.contains("blocked"));
+        assert!(a.chat.send("blocked").is_err());
+        h.manage(since, Admin::UnbanChat(uid.clone()));
+        wait(|| a.status().note.contains("restored"));
+        a.chat.send("allowed").unwrap();
+        wait(|| {
+            b.chat
+                .lines(true)
+                .iter()
+                .any(|s| s.contains("Alice2: allowed"))
+        });
+        h.manage(since, Admin::Ban(uid.clone()));
+        wait(|| {
+            h.status().controls.unwrap().bans.players.len() == 1
+                && a.status().error.contains("banned")
+        });
+        let g = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        assert!(
+            matches!(attach(&g,&Config::default(),&log,&local_node(),&target,g.epoch(),Some(&key)),Err(e) if e.starts_with("lobby_banned:"))
+        );
+        h.manage(since, Admin::Unban(uid));
+        wait(|| h.status().controls.unwrap().bans.players.is_empty());
+        let a = connect_as("Alice3", target, Some(&key));
+        wait(|| h.status().players.len() == 3);
+        a.bump_epoch();
+        b.bump_epoch();
+        h.bump_epoch();
     }
 
     #[test]
@@ -368,7 +523,11 @@ mod loopback {
         wait(|| guest.status().controls.is_some_and(|c| c.title == "Soirée"));
         host.manage(start, Admin::Public(false));
         wait(|| host.status().code.len() == 6 && guest.status().room.is_empty());
-        assert!(guest.status().code.is_empty());
+        if host.status().controls.unwrap().moderation {
+            assert_eq!(guest.status().code, host.status().code);
+        } else {
+            assert!(guest.status().code.is_empty());
+        }
         rejected(Target::JoinRoom {
             id: original.room.clone(),
             node: "local".into(),

@@ -187,6 +187,10 @@ pub(super) fn tick(chat: &crate::chat::Chat, menu: bool) -> bool {
     if opening && unsafe { state(c, id) } & PRESSED == 0 {
         return false;
     }
+    if chat.banned() {
+        unsafe { notify("The host has blocked your text chat.") };
+        return false;
+    }
     if unsafe { capture(c, 1) } & 1 == 0 {
         chat.cancel();
         return false;

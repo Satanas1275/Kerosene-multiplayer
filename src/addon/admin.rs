@@ -8,7 +8,9 @@ struct View {
     title: String,
     public: bool,
     code: String,
-    targets: Vec<(String, String)>,
+    rows: Vec<(String, Admin)>,
+    offset: usize,
+    more: bool,
 }
 
 struct Panel {
@@ -17,6 +19,7 @@ struct Panel {
     view: Option<View>,
     first: usize,
     confirm: Option<(usize, Instant)>,
+    offset: usize,
 }
 static PANEL: Mutex<Option<Panel>> = Mutex::new(None);
 
@@ -44,6 +47,7 @@ pub(super) fn build(api: &ApiV1, c: *mut c_void, parent: Menu) {
                 view: None,
                 first: 1,
                 confirm: None,
+                offset: 0,
             });
         }
     }
@@ -84,65 +88,118 @@ unsafe extern "C" fn action(user: *mut c_void) {
         submit(view.since, Admin::Public(!view.public));
         return;
     }
-    let Some((uid, name)) = view.targets.get((index - 1) / 2) else {
+    if index == 1 || index == 2 {
+        panel.offset = if index == 1 {
+            view.offset.saturating_sub(PAGE)
+        } else {
+            view.offset + PAGE
+        };
+        return;
+    }
+    let Some((label, command)) = view.rows.get(index - 3) else {
         return;
     };
-    let ban = index % 2 == 0;
     if !panel
         .confirm
         .take()
         .is_some_and(|(previous, at)| previous == token && at.elapsed().as_secs() < 5)
     {
         panel.confirm = Some((token, Instant::now()));
-        let msg = format!(
-            "Select again within 5 seconds to {} {name}",
-            if ban { "ban" } else { "kick" }
-        );
+        let msg = format!("Select again within 5 seconds to confirm: {label}");
         drop(slot);
         unsafe { notify(&msg) };
         return;
     }
-    submit(
-        view.since,
-        if ban {
-            Admin::Ban(uid.clone())
-        } else {
-            Admin::Kick(uid.clone())
-        },
-    );
+    submit(view.since, command.clone());
+}
+
+const PAGE: usize = 15;
+fn rows(
+    shared: &Shared,
+    s: &crate::share::Status,
+    ctl: &crate::share::Controls,
+    offset: usize,
+) -> (Vec<(String, Admin)>, usize, bool) {
+    if !ctl.host_mode {
+        return (vec![], 0, false);
+    }
+    let mut items = vec![];
+    for (id, name) in shared
+        .remote_labels(s)
+        .into_iter()
+        .filter(|(id, _)| !id.is_empty())
+        .take(63)
+    {
+        items.push(("Kick", Admin::Kick(id.clone()), id.clone(), name.clone()));
+        items.push(("Ban", Admin::Ban(id.clone()), id.clone(), name.clone()));
+        if ctl.chat_v1 && ctl.moderation && !ctl.bans.chat.iter().any(|(uid, _)| uid == &id) {
+            items.push(("Block chat", Admin::BanChat(id.clone()), id, name));
+        }
+    }
+    let total = items.len() + ctl.bans.chat.len() + ctl.bans.players.len();
+    let offset = offset.min(total.saturating_sub(1) / PAGE * PAGE);
+    let list = items
+        .into_iter()
+        .chain(ctl.bans.chat.iter().map(|(id, name)| {
+            (
+                "Restore chat",
+                Admin::UnbanChat(id.clone()),
+                id.clone(),
+                name.clone(),
+            )
+        }))
+        .chain(
+            ctl.bans
+                .players
+                .iter()
+                .map(|(id, name)| ("Unban", Admin::Unban(id.clone()), id.clone(), name.clone())),
+        )
+        .skip(offset)
+        .take(PAGE)
+        .map(|(verb, cmd, id, name)| {
+            let suffix: String = id
+                .chars()
+                .rev()
+                .take(6)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            (format!("{verb}  {name}  ({suffix})"), cmd)
+        })
+        .collect();
+    (list, offset, offset + PAGE < total)
 }
 
 pub(super) fn refresh(api: &ApiV1, c: *mut c_void, shared: &Shared) {
     let s = shared.status();
+    let Ok(mut slot) = PANEL.lock() else { return };
+    let Some(panel) = slot.as_mut() else { return };
+    if panel.view.as_ref().map(|v| v.since) != s.since {
+        panel.offset = 0;
+    }
     let view = s
         .controls
         .as_ref()
         .filter(|ctl| ctl.owner && s.connected)
         .and_then(|ctl| {
+            let (rows, offset, more) = rows(shared, &s, ctl, panel.offset);
+            panel.offset = offset;
             Some(View {
                 since: s.since?,
                 title: ctl.title.clone(),
                 public: !s.room.is_empty(),
                 code: s.code.clone(),
-                targets: if ctl.host_mode {
-                    shared
-                        .remote_labels(&s)
-                        .into_iter()
-                        .filter(|(id, _)| !id.is_empty())
-                        .take(63)
-                        .collect()
-                } else {
-                    vec![]
-                },
+                rows,
+                offset,
+                more,
             })
         });
-    let Ok(mut slot) = PANEL.lock() else { return };
-    let Some(panel) = slot.as_mut() else { return };
     if panel.view == view {
         return;
     }
     panel.confirm = None;
-    panel.first += 2 + panel.view.as_ref().map_or(0, |v| 2 * v.targets.len());
+    panel.first += 4 + panel.view.as_ref().map_or(0, |v| v.rows.len());
     let (page, link, first) = (panel.menu, panel.link, panel.first);
     panel.view = view;
     let Some(view) = &panel.view else {
@@ -160,7 +217,7 @@ pub(super) fn refresh(api: &ApiV1, c: *mut c_void, shared: &Shared) {
         format!("Private lobby   {}", view.code)
     });
     let public = view.public;
-    let targets = view.targets.clone();
+    let (rows, offset, more) = (view.rows.clone(), view.offset, view.more);
     drop(slot);
     unsafe {
         (api.menu_clear)(c, page);
@@ -195,38 +252,45 @@ pub(super) fn refresh(api: &ApiV1, c: *mut c_void, shared: &Shared) {
             action,
             (first + 1) as *mut c_void,
         );
-        for (i, (uid, name)) in targets.iter().enumerate() {
-            let suffix: String = uid
-                .chars()
-                .rev()
-                .take(6)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            for (j, (verb, help)) in [
-                (
-                    "Kick",
-                    c"Select twice to remove this player. They can rejoin.",
-                ),
-                (
-                    "Ban",
-                    c"Select twice to ban this ID. Anonymous IDs change on reconnect. No unban.",
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let label = cstring(&format!("{verb}  {name}  ({suffix})"));
-                (api.add_action)(
-                    c,
-                    page,
-                    label.as_ptr(),
-                    help.as_ptr(),
-                    action,
-                    (first + 2 + 2 * i + j) as *mut c_void,
-                );
-            }
+        if offset > 0 {
+            (api.add_action)(
+                c,
+                page,
+                c"Previous page".as_ptr(),
+                c"Earlier moderation actions.".as_ptr(),
+                action,
+                (first + 2) as *mut c_void,
+            );
+        }
+        for (i, (label, cmd)) in rows.iter().enumerate() {
+            let help = match cmd {
+                Admin::Kick(_) => c"Select twice to remove this player. They may rejoin.",
+                Admin::Ban(_) => c"Select twice to ban this ID from the lobby.",
+                Admin::BanChat(_) => {
+                    c"Select twice to block writing in chat. Voice and gameplay are unaffected."
+                }
+                Admin::UnbanChat(_) => c"Select twice to allow this player to write again.",
+                Admin::Unban(_) => c"Select twice to allow this ID to rejoin.",
+                _ => continue,
+            };
+            (api.add_action)(
+                c,
+                page,
+                cstring(label).as_ptr(),
+                help.as_ptr(),
+                action,
+                (first + 4 + i) as *mut c_void,
+            );
+        }
+        if more {
+            (api.add_action)(
+                c,
+                page,
+                c"Next page".as_ptr(),
+                c"More players and bans.".as_ptr(),
+                action,
+                (first + 3) as *mut c_void,
+            );
         }
     }
 }

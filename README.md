@@ -10,7 +10,8 @@ and nothing here is part of the emulator.
 There is no server of ours. The [ROCKNITE](https://online-services.rocknite-studio.com/nodes.json)
 nodes handle connections behind NAT. In host mode, clients exchange traffic
 through the host. Multi forwards movement, shots, text and voice to the other
-clients, preserving each sender's identity. Only the host supplies world data.
+clients, preserving each sender's identity. Nodes with dedicated chat deliver
+text directly. Only the host supplies world data.
 
 The creator starts as **host**. Managed nodes elect a successor on departure. Its game also
 owns the world the others copy — the clock, the sky and the wanted level — so the
@@ -115,15 +116,24 @@ nodes still use the original protocol. Managed rooms require compatible
 clients. Joining an existing managed P2P room keeps direct relays and allows
 only the owner to rename the room or change visibility.
 
-**Make private** generates a new six-character code for the owner. Share it
-with anyone who needs to join or reconnect. **Make public** invalidates
-the code. Both actions keep the same room and all current connections.
-Public listings can take a little time to refresh.
+**Make private** generates a new six-character code. Updated nodes send it
+to members of Multi rooms so they can reconnect. Treat the code as private.
+**Make public** invalidates it. Both actions keep the room and all current
+connections. Public listings may take a little time to refresh.
 
-In host mode, select **Kick** or **Ban** twice within five seconds. Check
-the ID suffix when names match. Kicked players can return manually.
-A ban applies to that player ID for the lifetime of the lobby. Anonymous
-players get a new ID on reconnect. The node has no unban command.
+In **Host controls**, select the action twice within five seconds. Check
+the ID suffix when names match. Use **Next page** to see additional actions.
+**Kick** removes a player. **Ban** blocks that ID from rejoining the room.
+**Block chat** disables writing only. The player can still read, play and
+use voice. **Restore chat** and **Unban** work even after the player leaves.
+Both lists belong to the lobby and follow the next host until the room closes.
+Only actions supported by the current node are available.
+
+For WSS connections the game keeps a random guest key per node endpoint
+in `Multi/guest-keys/`. Never share this folder or include it in releases.
+The key allows a node to recognize a guest after a reconnect or name change.
+This is a local identity, not proof of an account. A fresh installation,
+temporary client or lost key can yield a different identity.
 
 ## Giving it to someone else
 
@@ -526,7 +536,9 @@ to rebind them directly on this page. Kerosene remembers the bindings.
 Press Enter to send up to 120 characters or Esc to cancel. **Lobby chat**
 also accepts short messages on older versions. Everyone in the lobby with
 chat enabled can read them. History stays in memory until you leave.
-Messages go through the lobby relay without end-to-end encryption.
+On updated managed nodes the server checks membership, sender, text length,
+rate and chat bans before delivery. Older rooms use the original relay.
+Messages have no end-to-end encryption.
 
 ## Voice chat
 

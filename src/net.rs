@@ -425,6 +425,7 @@ fn attach(
             "client_kind": "modded",
             "modded_client": true,
             "guest_key": guest_key,
+            "chat_v1": true,
             "lobby_controls": !matches!(target, Target::Create { legacy: true, .. }),
         }),
     ))?;
@@ -579,8 +580,12 @@ fn relay(
                 json!({"lobby_id":lobby_id,"data":{"t":"opus16","audio":audio}})))?;
         }
         if let Some(text) = shared.chat.take() {
-            ws.send_text(&proto::envelope("relay",
-                json!({"lobby_id":lobby_id,"data":{"t":"chat","text":text}})))?;
+            let packet = if routing.chat_v1 {
+                proto::envelope("chat", json!({"lobby_id":lobby_id,"text":text}))
+            } else {
+                proto::envelope("relay",json!({"lobby_id":lobby_id,"data":{"t":"chat","text":text}}))
+            };
+            ws.send_text(&packet)?;
         }
         // The rounds fired since the last pass, on their own messages: a burst
         // is faster than the state rate, and a bullet that waited for the next
@@ -622,7 +627,15 @@ fn relay(
                     if msg.op == "lobby_state" {
                         if let Some(new_role) = routing.update(shared, lobby_id, players, &msg) {
                             role = new_role;
+                            if routing.fetch_bans {
+                                ws.send_text(&proto::envelope("list_bans",json!({"lobby_id":lobby_id})))?;
+                                routing.fetch_bans = false;
+                            }
                         }
+                        continue;
+                    }
+                    if msg.op == "ban_list" || msg.op == "chat_message" {
+                        routing.receive(shared, lobby_id, players, &msg);
                         continue;
                     }
                     if msg.op == "data_relay" {
@@ -702,7 +715,7 @@ fn enter_lobby(ws: &mut Ws, cfg: &Config, target: &Target, controls: bool) -> Re
 }
 
 fn create_lobby(ws: &mut Ws, mut payload: Value, public: bool, controls: bool) -> Result<Entered, String> {
-    if controls { payload["mode"] = json!("host"); }
+    if controls { payload["mode"] = json!("host"); payload["share_code"] = json!(true); }
     // `public` is what makes the service list it; without it the node makes a
     // private lobby and hands back a 6-character code.
     if public {
@@ -872,6 +885,10 @@ fn handle(
 fn dispatch(shared: &Shared, message: Message, players: &mut Vec<Member>, ping_ms: &mut u32, log: &Log) -> Result<bool, String> {
     if let Some((code, why)) = message.error() {
         (log)(&format!("multi: node error {code}: {why}"));
+        if matches!(code, "chat_banned" | "chat_unavailable" | "bad_chat" | "chat_rate" | "use_chat") {
+            shared.update(|s| s.note = format!("Multi: chat refused ({code})"));
+            return Ok(false);
+        }
         if matches!(code, "not_owner" | "not_host" | "bad_update" | "bad_target" | "ban_limit") {
             shared.update(|s| s.note = format!("Multi: lobby action refused ({code})"));
             return Ok(false);
