@@ -3488,6 +3488,25 @@ const DRIVER_SEAT: i32 = -1;
 /// the host's traffic does not fill up with protagonists.
 const DRIVER_MODEL: &str = "g_m_m_guardia_00";
 
+/// A single creation attempt per street pass, shared by peds, cars and
+/// drivers. An unloaded model never consumes the turn. Deferring a ready
+/// model must not trigger the normal multi-second retry delay.
+#[derive(Default)]
+struct StreetSpawns {
+    used: bool,
+}
+
+impl StreetSpawns {
+    fn permit(&mut self, loaded: bool, retry: &mut Instant, now: Instant, delay: Duration) -> bool {
+        if self.used {
+            return false;
+        }
+        *retry = now + delay;
+        self.used = loaded;
+        loaded
+    }
+}
+
 /// The seated driver is visual only. The host supplies the car's path.
 unsafe fn seat_driver(
     hook: &Hook,
@@ -3496,8 +3515,13 @@ unsafe fn seat_driver(
     remote: &mut Remote,
     cfg: &Config,
     now: Instant,
+    budget: &mut StreetSpawns,
 ) {
     if !cfg.drivers || now < remote.driver_retry {
+        return;
+    }
+    if budget.used {
+        remote.next_check = now;
         return;
     }
     remote.driver_retry = now + Duration::from_secs(3);
@@ -3519,6 +3543,7 @@ unsafe fn seat_driver(
     if !unsafe { stream.ready(hook, key, now) } {
         return;
     }
+    budget.used = true;
     match spawner.ped(hook, key, remote.seen.p, remote.seen.h) {
         Ok(ped) => {
             unsafe {
@@ -4083,14 +4108,15 @@ impl Neighbourhood {
         // One weapon given per pass: a give waits on the game for a few frames,
         // and a street of armed peds must not hold the fiber for seconds.
         let mut arming = 0u32;
+        let mut budget = StreetSpawns::default();
         for remote in puppets.values_mut() {
             if !remote.entity.valid() {
-                if now < remote.retry {
+                if now < remote.retry || budget.used {
                     continue;
                 }
-                remote.retry = now + Duration::from_secs(2);
                 let model = remote.seen.model();
-                if !unsafe { stream.ready(hook, model, now) } {
+                let loaded = unsafe { stream.ready(hook, model, now) };
+                if !budget.permit(loaded, &mut remote.retry, now, Duration::from_secs(2)) {
                     continue;
                 }
                 let made = if remote.seen.k == entities::VEHICLE {
@@ -4147,7 +4173,7 @@ impl Neighbourhood {
             }
             remote.next_check = now + Duration::from_millis(500);
             if remote.seen.k == entities::VEHICLE {
-                unsafe { seat_driver(hook, stream, spawner, remote, cfg, now) };
+                unsafe { seat_driver(hook, stream, spawner, remote, cfg, now, &mut budget) };
             } else {
                 // What the host's ped has left, and what it is carrying: the
                 // health is what makes a body fall here too, the weapon is
@@ -5703,6 +5729,25 @@ fn module_dir(module: Module) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn street_bursts_are_spread_across_passes_without_delaying_ready_models() {
+        let start = Instant::now();
+        let delay = Duration::from_secs(2);
+        let mut retries = [start; 25];
+        for frame in 0..24 {
+            let now = start + Duration::from_millis(frame * 16);
+            let mut budget = StreetSpawns::default();
+            let mut granted = Vec::new();
+            for (i, retry) in retries.iter_mut().enumerate() {
+                if now >= *retry && budget.permit(i != 0, retry, now, delay) {
+                    granted.push(i);
+                }
+            }
+            assert_eq!(granted, [frame as usize + 1]);
+        }
+        assert_eq!(retries[0], start + delay);
+    }
+
     #[test]
     fn notifications_only_repeat_after_a_change() {
         super::changed_note("");
