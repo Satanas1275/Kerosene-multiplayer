@@ -9,6 +9,7 @@ pub struct Config {
     pub voice_input: String,
     pub voice_output: String,
     pub voice_key: String,
+    pub voice_proximity: bool,
     pub chat: bool,
     pub discord_rpc: bool,
     /// Run at all: the switch Kerosene's Addons page turns.  Off until the
@@ -100,6 +101,7 @@ impl Default for Config {
             voice_input: String::new(),
             voice_output: String::new(),
             voice_key: "n".into(),
+            voice_proximity: false,
             enabled: false,
             // The service the game's own node list is published at.
             nodes_url: "https://online-services.rocknite-studio.com/nodes.json".into(),
@@ -142,6 +144,7 @@ impl Config {
             match key.as_str() {
                 "discord_rpc" => cfg.discord_rpc = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
                 "chat" => cfg.chat = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
+                "voice_proximity" => cfg.voice_proximity = matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true"),
                 "voice_key" => cfg.voice_key = value.to_ascii_lowercase(),
                 "voice_input" => cfg.voice_input = value.into(),
                 "voice_output" => cfg.voice_output = value.into(),
@@ -242,6 +245,8 @@ impl Config {
              # Lobby text chat. Hold F6 for recent messages.\n\
              chat={}\n\
              # Voice: 0 off, 1 push-to-talk, open for open mic. Empty devices use system defaults.\n\
+             # Local listening only. 0 hears everyone, 1 fades out between 5 and 35 metres.\n\
+             voice_proximity={}\n\
              voice_input={}\n\
              voice_output={}\n\
              voice_key={}\n\
@@ -332,6 +337,7 @@ impl Config {
 ",
             u8::from(c.discord_rpc),
             u8::from(c.chat),
+            u8::from(c.voice_proximity),
             c.voice_input,
             c.voice_output,
             c.voice_key,
@@ -429,6 +435,8 @@ mod tests {
     #[test]
     fn voice_requires_explicit_open_and_preserves_devices() {
         use crate::voice::Mode;
+        assert!(!Config::default().voice_proximity);
+        assert!(Config::parse("voice_proximity=on").voice_proximity);
         assert_eq!(Config::parse("voice=1").voice, Mode::Push);
         assert_eq!(Config::parse("voice=2").voice, Mode::Off);
         let cfg = Config::parse("voice=open\nvoice_input=USB Microphone\nvoice_output=Écouteurs");

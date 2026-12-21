@@ -9,6 +9,9 @@ static OUTPUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 unsafe extern "C" fn text_enabled(_: *mut c_void, value: i32) {
     edit_chat(|cfg| cfg.chat = value != 0);
 }
+unsafe extern "C" fn proximity(_: *mut c_void, value: i32) {
+    edit_chat(|cfg| cfg.voice_proximity = value != 0);
+}
 unsafe extern "C" fn mode(_: *mut c_void, value: i32) {
     let mode = match value {
         0 => Mode::Off,
@@ -122,6 +125,11 @@ pub(super) fn build(api: &ApiV1, c: *mut c_void, parent: Menu, cfg: &Config) {
             c"Open mic".as_ptr(),
         ];
         (api.add_list)(c,page,c"Voice chat".as_ptr(),c"Open mic broadcasts to the lobby during gameplay. Disabled also mutes incoming audio.".as_ptr(),modes.as_ptr(),3,cfg.voice as i32,mode,null_mut());
+        (api.add_toggle)(
+            c, page, c"Proximity voice".as_ptr(),
+            c"Local listening only. Full volume up to 5 m, silent beyond 35 m. Others can still hear you.".as_ptr(),
+            cfg.voice_proximity as i32, proximity, null_mut(),
+        );
         input::voice_key(page, crate::config::key_code(&cfg.voice_key));
         selector(api, c, page, true, &cfg.voice_input);
         selector(api, c, page, false, &cfg.voice_output);

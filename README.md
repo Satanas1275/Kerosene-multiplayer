@@ -548,6 +548,12 @@ playing). Your choice persists across launches. The HUD shows the mic
 or last speaker. The menu, typing and losing focus pause capture.
 Select **Push-to-talk key** to rebind it on Kerosene 0.14.
 
+**Multiplayer → Chat → Proximity voice** is off by default. When enabled,
+voices keep their individual level up to 5 metres, then fade to silence at
+35 metres. Missing or stale positions are silent in this mode. This only
+changes what you hear. Other players can still hear your microphone from
+anywhere if they leave the setting off. Saved as `voice_proximity=0` or `1`.
+
 Under **Multiplayer → Chat → Player volumes**, adjust each incoming voice
 in 5% steps. 0% mutes, 100% is the original level and 200% doubles the
 signal. Loud voices can clip at higher levels. Settings affect only your

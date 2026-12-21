@@ -463,6 +463,21 @@ impl Shared {
         }
     }
 
+    pub fn voice_source(&self, uid: &str) -> Option<(String, Option<f32>)> {
+        let (name, pos, age) = {
+            let peers = self.peers.lock().ok()?;
+            let peer = peers.get(uid)?;
+            (peer.name.clone(), peer.p, peer.seen.elapsed())
+        };
+        if age >= Duration::from_secs(5) { return None; }
+        let distance = self.local().filter(|l| age < Duration::from_secs(2)
+            && l.at.elapsed() < Duration::from_secs(2)).map(|l| {
+            let [x,y,z] = l.p;
+            ((x-pos[0]).powi(2) + (y-pos[1]).powi(2) + (z-pos[2]).powi(2)).sqrt()
+        });
+        Some((name, distance))
+    }
+
     pub fn peer_name(&self, uid: &str) -> Option<String> {
         let peers = self.peers.lock().ok()?;
         let peer = peers.get(uid)?;

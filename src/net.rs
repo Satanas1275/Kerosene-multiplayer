@@ -901,9 +901,9 @@ fn dispatch(shared: &Shared, message: Message, players: &mut Vec<Member>, ping_m
             let data = message.payload.get("data").cloned().unwrap_or(Value::Null);
             if data["t"] == "opus16" {
                 if let Some(audio) = data["audio"].as_str()
-                    && let Some(name) = shared.peer_name(&from)
+                    && let Some((name, distance)) = shared.voice_source(&from)
                 {
-                    shared.voice.receive(&from, &name, audio);
+                    shared.voice.receive_at(&from, &name, audio, distance);
                 }
                 return Ok(false);
             }

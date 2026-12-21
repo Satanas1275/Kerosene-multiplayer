@@ -42,7 +42,8 @@ struct State {
     generation: u64,
     outgoing: VecDeque<(Instant, String)>,
     volumes: HashMap<String, u16>,
-    incoming: HashMap<String, VecDeque<(Instant, Vec<u8>)>>,
+    proximity: bool,
+    incoming: HashMap<String, VecDeque<(Instant, Vec<u8>, u16)>>,
     focus: Option<Instant>,
     mic: bool,
     speaker: Option<(Instant, String, String)>,
@@ -116,11 +117,16 @@ impl Voice {
     }
     pub fn configure(&self, cfg: &crate::config::Config) {
         let key = crate::config::key_code(&cfg.voice_key) as i32;
-        if let Ok(mut s) = self.0.lock()
-            && (s.mode != cfg.voice
-                || s.input != cfg.voice_input
-                || s.output != cfg.voice_output
-                || s.key != key)
+        let Ok(mut s) = self.0.lock() else { return };
+        if s.proximity != cfg.voice_proximity {
+            s.proximity = cfg.voice_proximity;
+            s.incoming.clear();
+            s.speaker = None;
+        }
+        if s.mode != cfg.voice
+            || s.input != cfg.voice_input
+            || s.output != cfg.voice_output
+            || s.key != key
         {
             s.clear();
             s.mode = cfg.voice;
@@ -145,7 +151,11 @@ impl Voice {
         }
         None
     }
-    pub fn receive(&self, id: &str, name: &str, data: &str) {
+    #[cfg(test)]
+    fn receive(&self, id: &str, name: &str, data: &str) {
+        self.receive_at(id, name, data, None);
+    }
+    pub fn receive_at(&self, id: &str, name: &str, data: &str, distance: Option<f32>) {
         if id.is_empty() || id.len() > 128 || data.len() > 536 {
             return;
         }
@@ -154,6 +164,18 @@ impl Voice {
             || s.volumes.get(id) == Some(&0)
             || (s.incoming.len() >= 8 && !s.incoming.contains_key(id))
         {
+            return;
+        }
+        let level = if s.proximity {
+            let Some(d) = distance.filter(|v| v.is_finite() && *v >= 0.) else {
+                return;
+            };
+            (((35. - d) / 30.).clamp(0., 1.) * 1000.).round() as u16
+        } else {
+            1000
+        };
+        if level == 0 {
+            s.incoming.remove(id);
             return;
         }
         let Ok(bytes) = STANDARD.decode(data) else {
@@ -167,7 +189,7 @@ impl Voice {
             q.pop_front();
         }
         let now = Instant::now();
-        q.push_back((now, bytes));
+        q.push_back((now, bytes, level));
         s.speaker = Some((
             now,
             id.into(),
@@ -263,9 +285,11 @@ impl Voice {
             let s = &mut *s;
             let volumes = &s.volumes;
             s.incoming.retain(|id, q| {
-                while let Some((at, bytes)) = q.pop_front() {
+                while let Some((at, bytes, level)) = q.pop_front() {
                     if at.elapsed() < STALE {
-                        out.push((id.clone(), bytes, volumes.get(id).copied().unwrap_or(100)));
+                        let gain = volumes.get(id).copied().unwrap_or(100);
+                        let gain = (u32::from(gain) * u32::from(level) + 500) / 1000;
+                        out.push((id.clone(), bytes, gain as u16));
                         break;
                     }
                 }
@@ -298,6 +322,32 @@ mod tests {
         v.capture(g, "stale".into());
         assert!(v.take().is_none());
     }
+    #[test]
+    fn proximity_is_local_optional_and_combines_with_volume() {
+        let v = Voice::default();
+        v.session(true);
+        let mut cfg = crate::config::Config::parse("voice=1");
+        v.configure(&cfg);
+        let generation = v.0.lock().unwrap().active().unwrap();
+        let gain = |d| {
+            v.receive_at("x", "Alice", "YQ==", d);
+            v.packets(generation).first().map(|p| p.2)
+        };
+        assert_eq!(gain(Some(900.)), Some(100));
+        assert_eq!(gain(None), Some(100));
+        cfg.voice_proximity = true;
+        v.configure(&cfg);
+        v.set_volume("x", 150);
+        assert_eq!(gain(Some(5.)), Some(150));
+        assert_eq!(gain(Some(20.)), Some(75));
+        assert_eq!(gain(Some(35.)), None);
+        assert_eq!(gain(None), None);
+        assert_eq!(gain(Some(f32::NAN)), None);
+        cfg.voice_proximity = false;
+        v.configure(&cfg);
+        assert_eq!(gain(Some(900.)), Some(150));
+    }
+
     #[test]
     fn gains_are_local_to_each_uid_and_lobby() {
         let v = Voice::default();
