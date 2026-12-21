@@ -1460,11 +1460,10 @@ unsafe fn scan_managed(hook: &Hook, native: u64, who: Entity, third: Option<u64>
     let mut buf = Aligned([0u64; 8]);
     let at = buf.0.as_mut_ptr() as u64;
     let [a, b] = who.cells();
-    let mut cells = vec![a, b, at];
-    if let Some(arg) = third {
-        cells.push(arg);
-    }
-    unsafe { call(hook, native, &cells) };
+    match third {
+        Some(arg) => unsafe { call(hook, native, &[a, b, at, arg]) },
+        None => unsafe { call(hook, native, &[a, b, at]) },
+    };
     let array = buf.0[0];
     if array == 0 || !unsafe { readable(array, 0x30) } {
         return None;
@@ -1479,7 +1478,7 @@ unsafe fn scan_managed(hook: &Hook, native: u64, who: Entity, third: Option<u64>
     if !unsafe { readable(array + 0x28, count as usize * 16) } {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(count as usize);
     for i in 0..count {
         let a = unsafe { rd64(array + 0x28 + i * 16) };
         let b = unsafe { rd64(array + 0x28 + i * 16 + 8) };
@@ -1554,9 +1553,8 @@ unsafe fn street_entities(hook: &Hook, ped: Entity) -> Vec<Entity> {
 /// What one entity is, as it goes on the wire: its model, where it is, what it
 /// has in its hands and how much health it has left.  A vehicle has neither of
 /// the last two.
-unsafe fn seen_of(hook: &Hook, e: Entity) -> entities::Seen {
+unsafe fn seen_of(hook: &Hook, e: Entity, vehicle: bool) -> entities::Seen {
     let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &e.cells()) };
-    let vehicle = unsafe { cell(hook, id::IS_ENTITY_A_VEHICLE, &e.cells()) } & 0xFF != 0;
     let (w, hp) = if vehicle {
         (0, 0)
     } else {
@@ -1576,7 +1574,7 @@ unsafe fn seen_of(hook: &Hook, e: Entity) -> entities::Seen {
 /// Other players' peds are left out: they are drawn as their own puppets, and
 /// so is the car the local player is in -- it is not the world's to hand out.
 unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config, skip: &[Entity]) -> Vec<entities::Seen> {
-    let mut out: Vec<entities::Seen> = Vec::new();
+    let mut out = Vec::with_capacity(MAX_REMOTE);
     let here = unsafe { coords(hook, ped) };
     let own = unsafe { vehicle_in(hook, ped) };
     let radius = cfg.ent_radius.clamp(20.0, 300.0);
@@ -1615,7 +1613,7 @@ unsafe fn nearby(hook: &Hook, ped: Entity, cfg: &Config, skip: &[Entity]) -> Vec
         if a_ped && unsafe { riding(hook, e) } {
             continue;
         }
-        let seen = unsafe { seen_of(hook, e) };
+        let seen = unsafe { seen_of(hook, e, a_vehicle) };
         if seen.m == 0 || apart(here, seen.p) > radius {
             continue;
         }
@@ -3835,8 +3833,6 @@ struct Neighbourhood {
     stream: Stream,
     /// When the host last said what it has.
     heard: Option<Instant>,
-    /// Arrival time of the last host packet already applied to the tracker.
-    last_packet: Option<Instant>,
     /// When we last read our own neighbourhood.
     next_read: Instant,
     /// A client: when its own street is next swept; what the sweeps took and
@@ -3865,7 +3861,6 @@ impl Neighbourhood {
             puppets: HashMap::new(),
             stream: Stream::default(),
             heard: None,
-            last_packet: None,
             next_read: Instant::now(),
             next_sweep: Instant::now(),
             verify_by: Instant::now(),
@@ -3907,12 +3902,11 @@ impl Neighbourhood {
 
     /// A client's own street, swept of the game's random peds and traffic
     /// throughout a joined session, including packet gaps.
-    unsafe fn sweep(&mut self, hook: &Hook, shared: &Shared, ped: Entity, made: &[Entity], now: Instant) {
+    unsafe fn sweep(&mut self, hook: &Hook, shared: &Shared, ped: Entity, occupied: Option<Entity>, made: &[Entity], now: Instant) {
         // A car the player has driven is the player's, in it or out of it,
         // in a lobby or before one: a stolen car is still the street's by its
         // population type, and would go the moment the player stepped out.
-        if ped.valid()
-            && let Some(car) = unsafe { vehicle_in(hook, ped) }
+        if let Some(car) = occupied
             && !self.mine.contains(&car)
         {
             self.mine.push(car);
@@ -3983,7 +3977,7 @@ impl Neighbourhood {
         occupied: Option<Entity>,
         now: Instant,
     ) {
-        let packet = if cfg.entities { shared.client_street() } else { None };
+        let packet = if cfg.entities { shared.client_street_after(self.heard) } else { None };
         // Street snapshots expire independently of population ownership.
         // Never repopulate during a loading screen or a silent host phase.
         if shared.suppress_population(cfg.entities, cfg.local_population) {
@@ -4011,12 +4005,6 @@ impl Neighbourhood {
         match packet {
             Some((list, stamp)) => {
                 self.heard = Some(stamp);
-                // `remotes()` returns the same list every frame: stepping the
-                // tracker on it each frame marked every entity "fresh" each
-                // frame, read every speed as 0 and counted misses in frames.
-                // Step once per host packet.
-                let fresh_packet = self.last_packet != Some(stamp);
-                self.last_packet = Some(stamp);
                 let drawing = self.puppets.values().filter(|r| r.entity.valid()).count();
                 ent_line(
                     hook,
@@ -4026,8 +4014,7 @@ impl Neighbourhood {
                         drawing
                     ),
                 );
-                let changes = if fresh_packet { self.tracker.step(&list) } else { Vec::new() };
-                for change in changes {
+                for change in self.tracker.step(&list) {
                     match change {
                         entities::Change::Born(at) => {
                             let Some(slot) = self.tracker.slot(at) else { continue };
@@ -4074,12 +4061,10 @@ impl Neighbourhood {
                 }
             }
             None => {
-                // The host went quiet: take its traffic away rather than leave
-                // it standing in our world.
+                // No new packet this frame. Keep interpolating until timeout or departure.
                 let stale = self.heard.map(|at| now.duration_since(at) > HEARD_EVERY).unwrap_or(false);
                 let left = self.heard.is_some() && (!cfg.entities || !shared.is_client());
                 if stale || left {
-                    self.last_packet = None;
                     self.heard = None;
                     for change in self.tracker.clear() {
                         if let entities::Change::Died(at) = change
@@ -4524,6 +4509,7 @@ unsafe extern "system" fn script_main() {
     let mut wardrobe = unsafe { wardrobe::Wardrobe::new(hook, Instant::now()) };
     let mut check_at = Instant::now();
     let mut neighbourhood = Neighbourhood::new();
+    let mut made = Vec::new();
     let mut combat = Gunplay::new();
     let mut legs_test = LegsTest::new(Instant::now());
     let mut load = Load::new(Instant::now());
@@ -4543,6 +4529,7 @@ unsafe extern "system" fn script_main() {
                 &mut applied,
                 &mut wardrobe,
                 &mut neighbourhood,
+                &mut made,
                 &mut combat,
                 &mut legs_test,
                 dt,
@@ -4632,6 +4619,7 @@ unsafe fn tick(
     applied: &mut Applied,
     wardrobe: &mut wardrobe::Wardrobe,
     neighbourhood: &mut Neighbourhood,
+    made: &mut Vec<Entity>,
     combat: &mut Gunplay,
     legs_test: &mut LegsTest,
     dt: f32,
@@ -4681,7 +4669,8 @@ unsafe fn tick(
         unsafe { combat.fire(hook, shared, ped, gun, now) };
     }
     // The puppets this mod drew are ours, not the world's to read back.
-    let made: Vec<Entity> = puppets
+    made.clear();
+    made.extend(puppets
         .values()
         .flat_map(|puppet| {
             [
@@ -4689,13 +4678,12 @@ unsafe fn tick(
                 puppet.ride.unwrap_or_default(),
                 puppet.guide.as_ref().map(|guide| guide.ped).unwrap_or_default(),
             ]
-        })
-        .collect();
+        }));
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
-    unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
+    unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, made) };
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, occupied, now) };
-    unsafe { neighbourhood.sweep(hook, shared, ped, &made, now) };
+    unsafe { neighbourhood.sweep(hook, shared, ped, occupied, made, now) };
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
         log_line(hook, &note);

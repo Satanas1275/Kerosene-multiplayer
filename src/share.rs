@@ -338,9 +338,15 @@ impl Shared {
     /// The same list with the instant its packet arrived, so a caller can tell
     /// a new packet from the one it already applied.
     pub fn remotes_stamped(&self) -> Option<(Vec<Seen>, Instant)> {
+        self.street_after(None)
+    }
+
+    /// Avoid copying the last packet on every render frame. Check under
+    /// the same lock as the clone so that a new arrival cannot be lost.
+    fn street_after(&self, applied: Option<Instant>) -> Option<(Vec<Seen>, Instant)> {
         let slot = self.remotes.lock().ok()?;
         let (list, at) = slot.as_ref()?;
-        if at.elapsed() > REMOTES_ALIVE {
+        if applied == Some(*at) || at.elapsed() > REMOTES_ALIVE {
             return None;
         }
         Some((list.clone(), *at))
@@ -363,11 +369,14 @@ impl Shared {
 
     /// Only joined clients draw fresh street snapshots.
     pub fn client_street(&self) -> Option<(Vec<Seen>, Instant)> {
-        if self.is_client() {
-            self.remotes_stamped()
-        } else {
-            None
+        self.client_street_after(None)
+    }
+
+    pub fn client_street_after(&self, applied: Option<Instant>) -> Option<(Vec<Seen>, Instant)> {
+        if !self.is_client() {
+            return None;
         }
+        self.street_after(applied)
     }
 
     pub fn clear_remotes(&self) {
@@ -521,6 +530,20 @@ mod tests {
         s.set_remotes(vec![]);
         s.clear_remotes();
         assert!(s.client_street().is_none());
+    }
+
+    #[test]
+    fn street_snapshot_is_copied_once_but_empty_updates_still_count() {
+        let s = Shared::new();
+        s.update(|status| { status.connected = true; status.role = "client".into(); });
+        s.set_remotes(vec![crate::entities::Seen::ped(1, [0.; 3], 0.)]);
+        let (_, stamp) = s.client_street_after(None).unwrap();
+        assert!(s.client_street_after(Some(stamp)).is_none());
+        s.set_remotes(vec![]);
+        s.remotes.lock().unwrap().as_mut().unwrap().1 = stamp + std::time::Duration::from_millis(1);
+        assert!(s.client_street_after(Some(stamp)).unwrap().0.is_empty());
+        s.update(|status| status.connected = false);
+        assert!(s.client_street_after(None).is_none());
     }
 
     #[test]
