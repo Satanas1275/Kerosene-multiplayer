@@ -41,10 +41,11 @@ struct State {
     joined: bool,
     generation: u64,
     outgoing: VecDeque<(Instant, String)>,
+    volumes: HashMap<String, u16>,
     incoming: HashMap<String, VecDeque<(Instant, Vec<u8>)>>,
     focus: Option<Instant>,
     mic: bool,
-    speaker: Option<(Instant, String)>,
+    speaker: Option<(Instant, String, String)>,
     error: Option<&'static str>,
 }
 
@@ -84,7 +85,33 @@ impl Voice {
     pub fn session(&self, joined: bool) {
         if let Ok(mut s) = self.0.lock() {
             s.clear();
+            s.volumes.clear();
             s.joined = joined
+        }
+    }
+    pub fn volume(&self, id: &str) -> u16 {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|s| s.volumes.get(id).copied())
+            .unwrap_or(100)
+    }
+    pub fn set_volume(&self, id: &str, value: i32) {
+        let Ok(mut s) = self.0.lock() else { return };
+        if !s.joined || id.is_empty() {
+            return;
+        }
+        let gain = value.clamp(0, 200) as u16;
+        if gain == 100 {
+            s.volumes.remove(id);
+        } else {
+            s.volumes.insert(id.into(), gain);
+        }
+        if gain == 0 {
+            s.incoming.remove(id);
+            if s.speaker.as_ref().is_some_and(|(_, uid, _)| uid == id) {
+                s.speaker = None;
+            }
         }
     }
     pub fn configure(&self, cfg: &crate::config::Config) {
@@ -123,7 +150,10 @@ impl Voice {
             return;
         }
         let Ok(mut s) = self.0.lock() else { return };
-        if s.active().is_none() || (s.incoming.len() >= 8 && !s.incoming.contains_key(id)) {
+        if s.active().is_none()
+            || s.volumes.get(id) == Some(&0)
+            || (s.incoming.len() >= 8 && !s.incoming.contains_key(id))
+        {
             return;
         }
         let Ok(bytes) = STANDARD.decode(data) else {
@@ -140,6 +170,7 @@ impl Voice {
         q.push_back((now, bytes));
         s.speaker = Some((
             now,
+            id.into(),
             name.chars().filter(|c| !c.is_control()).take(20).collect(),
         ));
     }
@@ -160,8 +191,8 @@ impl Voice {
         }
         s.speaker
             .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_millis(450))
-            .map(|(_, n)| format!("VOICE   {n}"))
+            .filter(|(at, _, _)| at.elapsed() < Duration::from_millis(450))
+            .map(|(_, _, n)| format!("VOICE   {n}"))
     }
 }
 
@@ -182,12 +213,12 @@ mod audio {
     #[derive(Default)]
     pub(super) struct Mixer(HashMap<String, (Instant, OpusDecoder)>);
     impl Mixer {
-        pub(super) fn mix(&mut self, packets: Vec<(String, Vec<u8>)>) -> Option<Pcm> {
+        pub(super) fn mix(&mut self, packets: Vec<(String, Vec<u8>, u16)>) -> Option<Pcm> {
             self.0
                 .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(2));
             let mut samples = [0i32; FRAME];
             let mut any = false;
-            for (uid, bytes) in packets {
+            for (uid, bytes, gain) in packets {
                 if !self.0.contains_key(&uid) {
                     if self.0.len() >= 8 {
                         continue;
@@ -207,7 +238,7 @@ mod audio {
                 *at = Instant::now();
                 any = true;
                 for (dst, sample) in samples.iter_mut().zip(pcm) {
-                    *dst += i32::from(sample)
+                    *dst += i32::from(sample) * i32::from(gain) / 100
                 }
             }
             any.then(|| samples.map(|v| v.clamp(-32768, 32767) as i16))
@@ -224,15 +255,17 @@ impl Voice {
             s.enqueue(encoded);
         }
     }
-    fn packets(&self, generation: u64) -> Vec<(String, Vec<u8>)> {
+    fn packets(&self, generation: u64) -> Vec<(String, Vec<u8>, u16)> {
         let mut out = vec![];
         if let Ok(mut s) = self.0.lock()
             && s.active() == Some(generation)
         {
+            let s = &mut *s;
+            let volumes = &s.volumes;
             s.incoming.retain(|id, q| {
                 while let Some((at, bytes)) = q.pop_front() {
                     if at.elapsed() < STALE {
-                        out.push((id.clone(), bytes));
+                        out.push((id.clone(), bytes, volumes.get(id).copied().unwrap_or(100)));
                         break;
                     }
                 }
@@ -265,6 +298,44 @@ mod tests {
         v.capture(g, "stale".into());
         assert!(v.take().is_none());
     }
+    #[test]
+    fn gains_are_local_to_each_uid_and_lobby() {
+        let v = Voice::default();
+        v.session(true);
+        v.enable(true);
+        let generation = v.0.lock().unwrap().active().unwrap();
+        let pcm = std::array::from_fn(|i| ((i as f32 * 0.17).sin() * 24000.) as i16);
+        let frame = audio::encode(&mut audio::encoder().unwrap(), &pcm).unwrap();
+        let mix = || audio::Mixer::default().mix(v.packets(generation));
+        v.receive("x", "Alex", &frame);
+        let original = mix().unwrap();
+        v.receive("x", "Alex", &frame);
+        v.set_volume("x", -1);
+        assert!(v.indicator().is_none());
+        v.receive("x", "Alex", &frame);
+        assert!(mix().is_none());
+        assert_eq!(v.volume("y"), 100);
+        v.set_volume("x", 240);
+        assert_eq!(v.volume("x"), 200);
+        v.set_volume("y", 50);
+        v.receive("x", "Alex", &frame);
+        v.receive("y", "Alex", &frame);
+        assert_eq!(
+            mix().unwrap(),
+            original.map(|x| {
+                let x = i32::from(x);
+                (2 * x + x / 2).clamp(-32768, 32767) as i16
+            })
+        );
+        v.enable(false);
+        v.enable(true);
+        assert_eq!(v.volume("y"), 50);
+        v.session(false);
+        v.session(true);
+        assert_eq!(v.volume("x"), 100);
+        assert_eq!(v.volume("y"), 100);
+    }
+
     #[test]
     fn speech_roundtrip_and_lobby_isolation() {
         let v = Voice::default();

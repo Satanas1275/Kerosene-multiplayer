@@ -515,6 +515,11 @@ playing). Your choice persists across launches. The HUD shows the mic
 or last speaker. The menu, typing and losing focus pause capture.
 Select **Push-to-talk key** to rebind it on Kerosene 0.14.
 
+Under **Multiplayer → Chat → Player volumes**, adjust each incoming voice
+in 5% steps. 0% mutes, 100% is the original level and 200% doubles the
+signal. Loud voices can clip at higher levels. Settings affect only your
+playback and reset when you leave or reconnect to the lobby.
+
 **Input device** and **Output device** list Windows or Wine audio endpoints.
 Choose **System default** to follow your system settings. Restart to refresh
 the list after connecting hardware. If a selected device is unavailable,

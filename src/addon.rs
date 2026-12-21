@@ -702,6 +702,7 @@ fn refresh_rows(api: &ApiV1, context: *mut c_void) {
         && unsafe { (api.get_state)(context) } & MENU_OPEN != 0
     {
         shared.ask_lobbies();
+        chat_menu::refresh(api, context, shared);
     }
     let shown: Vec<Room> = shared.rooms().list.into_iter().take(LOBBY_ROWS).collect();
     let labels: Vec<String> = shown.iter().map(room_label).collect();

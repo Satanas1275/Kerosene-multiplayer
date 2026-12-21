@@ -125,5 +125,113 @@ pub(super) fn build(api: &ApiV1, c: *mut c_void, parent: Menu, cfg: &Config) {
         input::voice_key(page, crate::config::key_code(&cfg.voice_key));
         selector(api, c, page, true, &cfg.voice_input);
         selector(api, c, page, false, &cfg.voice_output);
+        volume_page(api, c, page);
+    }
+}
+
+#[derive(Default)]
+struct VolumePage {
+    menu: Menu,
+    since: Option<Instant>,
+    labels: Vec<(String, String)>,
+    first_token: usize,
+}
+
+static VOLUMES: Mutex<VolumePage> = Mutex::new(VolumePage {
+    menu: 0,
+    since: None,
+    labels: Vec::new(),
+    first_token: 1,
+});
+
+fn volume_page(api: &ApiV1, c: *mut c_void, parent: Menu) {
+    if (api.size as usize) < field_end(offset_of!(ApiV1, menu_clear)) {
+        return;
+    }
+    unsafe {
+        let menu = (api.menu_create)(c, c"Player volumes".as_ptr());
+        if menu == 0 {
+            return;
+        }
+        if let Ok(mut state) = VOLUMES.lock() {
+            *state = VolumePage {
+                menu,
+                ..Default::default()
+            };
+        }
+        (api.add_link)(
+            c,
+            parent,
+            c"Player volumes".as_ptr(),
+            c"Adjust incoming voices for this session.".as_ptr(),
+            menu,
+        );
+        (api.add_header)(c, menu, c"No other players".as_ptr());
+    }
+}
+
+unsafe extern "C" fn set_volume(user: *mut c_void, value: i32) {
+    let Some(shared) = crate::game::shared() else {
+        return;
+    };
+    let Ok(state) = VOLUMES.lock() else { return };
+    let index = (user as usize).wrapping_sub(state.first_token);
+    if let Some((id, _)) = state.labels.get(index)
+        && state.since == shared.status().since
+    {
+        shared.voice.set_volume(id, value);
+    }
+}
+
+pub(super) fn refresh(api: &ApiV1, c: *mut c_void, shared: &crate::share::Shared) {
+    let status = shared.status();
+    let mut labels = shared.remote_labels(&status);
+    labels.retain(|(id, _)| !id.is_empty());
+    labels.truncate(63);
+    let Ok(mut state) = VOLUMES.lock() else {
+        return;
+    };
+    if state.menu == 0 || (state.since == status.since && state.labels == labels) {
+        return;
+    }
+    // Never let an old callback change the volume of a new row occupant.
+    state.first_token = state.first_token.wrapping_add(state.labels.len() + 1);
+    state.since = status.since;
+    state.labels.clone_from(&labels);
+    let (page, first) = (state.menu, state.first_token);
+    drop(state);
+    unsafe {
+        (api.menu_clear)(c, page);
+        if labels.is_empty() {
+            (api.add_header)(c, page, c"No other players".as_ptr());
+        }
+        for (i, (id, name)) in labels.iter().enumerate() {
+            let label = if labels.iter().filter(|(_, n)| n == name).count() > 1 {
+                let suffix: String = id
+                    .chars()
+                    .rev()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("{name} ({suffix})")
+            } else {
+                name.clone()
+            };
+            (api.add_int)(
+                c,
+                page,
+                cstring(&label).as_ptr(),
+                c"0% mutes this player. 100% is the original volume.".as_ptr(),
+                shared.voice.volume(id).into(),
+                0,
+                200,
+                5,
+                c"%d%%".as_ptr(),
+                set_volume,
+                first.wrapping_add(i) as *mut c_void,
+            );
+        }
     }
 }
