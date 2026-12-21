@@ -283,13 +283,31 @@ mod loopback {
         }
     }
 
-    fn connect(name: &str, target: Target) -> Arc<Shared> {
+    fn local_node() -> Node {
         let port: u16 = std::env::var("MULTI_TEST_PORT").unwrap().parse().unwrap();
-        let node = Node {
+        Node {
             id: "local".into(),
             url: format!("ws://127.0.0.1:{port}"),
             ..Default::default()
-        };
+        }
+    }
+
+    fn rejected(target: Target) {
+        let log: Log = Arc::new(|_| {});
+        let shared = Shared::new();
+        let result = attach(
+            &shared,
+            &Config::default(),
+            &log,
+            &local_node(),
+            &target,
+            shared.epoch(),
+        );
+        assert!(matches!(result,Err(e) if e.starts_with("lobby_not_found:")));
+    }
+
+    fn connect(name: &str, target: Target) -> Arc<Shared> {
+        let node = local_node();
         let cfg = Config {
             name: name.into(),
             chat: true,
@@ -350,7 +368,12 @@ mod loopback {
         host.manage(start, Admin::Public(false));
         wait(|| host.status().code.len() == 6 && guest.status().room.is_empty());
         assert!(guest.status().code.is_empty());
-        let third = connect("Third", Target::JoinCode(host.status().code));
+        rejected(Target::JoinRoom {
+            id: original.room.clone(),
+            node: "local".into(),
+        });
+        let invitation = Target::JoinCode(host.status().code);
+        let third = connect("Third", invitation.clone());
         wait(|| host.status().players.len() == 3);
         host.manage(start, Admin::Public(true));
         wait(|| {
@@ -359,6 +382,7 @@ mod loopback {
                 s.players.len() == 3 && s.room == original.room && s.code.is_empty()
             })
         });
+        rejected(invitation);
         assert_eq!(host.status().since, Some(start));
         assert_eq!(guest.status().since, guest_since);
         let id = |name: &str| {
@@ -385,7 +409,8 @@ mod loopback {
             Target::Create {
                 public: true,
                 title: String::new(),
-                legacy: true,
+                // Against a pre-controls node, request normal hosting to test fallback.
+                legacy: std::env::var_os("MULTI_TEST_OLD_NODE").is_none(),
             },
         );
         let client = connect(
