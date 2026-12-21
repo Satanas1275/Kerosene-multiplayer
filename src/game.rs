@@ -5644,7 +5644,10 @@ pub(crate) fn status_parts(status: &Status, players: usize, max: u32) -> (u32, S
     if !status.code.is_empty() {
         parts.push(status.code.clone());
     } else if !status.room.is_empty() {
-        parts.push(short_id(&status.room));
+        let title = status.controls.as_ref().map(|c| &c.title).filter(|t| !t.is_empty());
+        parts.push(title.map_or_else(|| short_id(&status.room), |t| clip(t, 12)));
+    } else if status.controls.is_some() {
+        parts.push("private".into());
     }
     parts.push(if max == 0 {
         players.to_string()
@@ -5660,7 +5663,7 @@ pub(crate) fn status_parts(status: &Status, players: usize, max: u32) -> (u32, S
 
 /// A public lobby's id without its prefix, cut to what fits.
 fn short_id(room: &str) -> String {
-    room.strip_prefix("public::").unwrap_or(room).chars().take(8).collect()
+    room.split_once("::").map_or(room, |(_, id)| id).chars().take(8).collect()
 }
 
 /// A node id cut down to what fits on the line.

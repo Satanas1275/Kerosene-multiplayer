@@ -150,7 +150,17 @@ pub enum Command {
     Refresh,
 }
 
+/// Requests that stay on the current socket. Never bump the session epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admin {
+    Rename(String),
+    Public(bool),
+    Kick(String),
+    Ban(String),
+}
+
 pub struct Shared {
+    admin: Mutex<Vec<(Instant, Admin)>>,
     pub chat: crate::chat::Chat,
     pub voice: crate::voice::Voice,
     local: Mutex<Option<Local>>,
@@ -199,6 +209,7 @@ impl Default for Shared {
 impl Shared {
     pub fn new() -> Shared {
         Shared {
+            admin: Mutex::new(Vec::new()),
             chat: Default::default(),
             voice: Default::default(),
             local: Mutex::new(None),
@@ -215,6 +226,18 @@ impl Shared {
             fired: Mutex::new(Vec::new()),
             shots: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn manage(&self, since: Instant, action: Admin) -> bool {
+        if let Ok(mut q) = self.admin.lock() && q.len() < 16 {
+            q.push((since, action));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn take_admin(&self) -> Vec<(Instant, Admin)> {
+        self.admin.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
     }
 
     /// Queues one menu action for the net thread.

@@ -8,10 +8,11 @@ carries the mod's page, is a separate project: nothing here needs its sources,
 and nothing here is part of the emulator.
 
 There is no server of ours. The [ROCKNITE](https://online-services.rocknite-studio.com/nodes.json)
-nodes relay each player's packets to the other members of the lobby, which is
-what makes it work behind NAT without anyone hosting anything.
+nodes handle connections behind NAT. In host mode, clients exchange traffic
+through the host. Multi forwards movement, shots, text and voice to the other
+clients, preserving each sender's identity. Only the host supplies world data.
 
-Inside a lobby one player is the **host**: the one who created it. Its game also
+The creator starts as **host**. Managed nodes elect a successor on departure. Its game also
 owns the world the others copy — the clock, the sky and the wanted level — so the
 police and the time of day are the same on every screen. Each client stays the
 only authority on its own ped. The host supplies nearby street movement.
@@ -94,6 +95,9 @@ further, on its own page. The **Chat** submenu holds text and voice settings.
 | `On` | The switch. Off: nothing is sent, no ped is drawn. It is `enabled=` in the file, so it survives a restart. |
 | `Status line` | Shows or hides the lobby status and remembers it. |
 | `Name` | Your name, as the others see it. Changing it disconnects you from the lobby and dials **that same lobby** again under the new name — by its code if it is private, by its id if it is public. If the lobby no longer exists (host gone, last player left, admin deleted it), it does **not** make a new one: you stay offline until you pick a lobby. |
+| `New lobby name` | Optional name for the next rooms you create, up to 48 characters. |
+| `Legacy lobby` | Enable before creating a lobby for older Multi clients. This disables names and administration. |
+| `Host controls` | Rename, change visibility or moderate players on supported nodes. |
 | `Create a private lobby` | A lobby of your own with a 6-character code, shown at the top of the screen. |
 | `Create a public lobby` | A lobby of your own, listed for everyone: no code. |
 | `Join with a code` | Type a private lobby's 6 characters. |
@@ -103,6 +107,23 @@ further, on its own page. The **Chat** submenu holds text and voice settings.
 
 Kerosene keeps the keyboard while its menu is up, so the game does not walk,
 drive or fire behind it; the mod itself never takes the keys any more.
+
+### Host controls
+
+Multi requests host mode when the node confirms `lobby_controls`. Older
+nodes still use the original protocol. Managed rooms require compatible
+clients. Joining an existing managed P2P room keeps direct relays and allows
+only the owner to rename the room or change visibility.
+
+**Make private** generates a new six-character code for the owner. Share it
+with anyone who needs to join or reconnect. **Make public** invalidates
+the code. Both actions keep the same room and all current connections.
+Public listings can take a little time to refresh.
+
+In host mode, select **Kick** or **Ban** twice within five seconds. Check
+the ID suffix when names match. Kicked players can return manually.
+A ban applies to that player ID for the lifetime of the lobby. Anonymous
+players get a new ID on reconnect. The node has no unban command.
 
 ## Giving it to someone else
 
@@ -145,7 +166,7 @@ either file by hand does the same thing.
 | Appearance | clothing, accessories and hair on game build 1.0.2.1, sampled twice per second and sent on change and every two seconds |
 | A player in a car | the driver moves one shared vehicle and passengers reference its ID |
 | Clock, weather, wanted level | read in the host's game, in every packet, applied by the clients |
-| Host / client | the player who created the lobby owns the world; the status line says which one it is |
+| Host / client | the current host owns the world. The status line shows your role |
 | Pedestrians and vehicles near the host | its own nearby list, 24 nearest within `ent_radius`, `ent_hz` times a second, rebuilt as puppets |
 | Their gait and their drivers | host positions and headings, optional ped locomotion (`peds_walk`) and visual drivers (`drivers`) |
 | Player gunfire | crosshair impacts relayed separately. The receiving game tests the shot against local cover and applies damage |

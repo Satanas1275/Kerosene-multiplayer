@@ -19,6 +19,7 @@
 
 pub(crate) mod input;
 mod chat_menu;
+mod admin;
 pub(crate) mod widgets;
 
 use core::ffi::{CStr, c_char, c_void};
@@ -264,6 +265,11 @@ unsafe extern "C" fn on_name(_user: *mut c_void, value: *const c_char) {
         return;
     }
     if let Some(shared) = crate::game::shared() {
+        let s = shared.status();
+        if s.connected && s.controls.is_some() && s.code.is_empty() && s.room.is_empty() {
+            unsafe { notify("Changing your player name requires rejoining. Ask the host for the private code first.") };
+            return;
+        }
         shared.ask(Command::Name(name));
     }
 }
@@ -591,6 +597,8 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
         )
     };
 
+    admin::build(api, context, page);
+
     // The public list is a page of its own behind a link: the lobby actions
     // stay one press from the top, and the list can be as long as the nodes
     // make it without pushing them down.
@@ -703,7 +711,7 @@ fn state_line() -> String {
         let title = status.controls.as_ref().map(|c| c.title.as_str()).filter(|t| !t.is_empty());
         format!("public lobby {}", title.unwrap_or(&status.room))
     } else {
-        "in a lobby".into()
+        if status.controls.is_some() { "private lobby".into() } else { "in a lobby".into() }
     };
     let role = if status.role == "host" { "host" } else { "client" };
     format!("{place} as {role} - {} player(s), {} ms", status.lobby_size(|| shared.peers().len()), status.ping_ms)
@@ -733,6 +741,7 @@ fn refresh_rows(api: &ApiV1, context: *mut c_void) {
     {
         shared.ask_lobbies();
         chat_menu::refresh(api, context, shared);
+        admin::refresh(api, context, shared);
     }
     let shown: Vec<Room> = shared.rooms().list.into_iter().take(LOBBY_ROWS).collect();
     let labels: Vec<String> = shown.iter().map(room_label).collect();

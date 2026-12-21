@@ -1,6 +1,6 @@
 //! Optional node-managed lobbies. Never accept authority from relay contents.
 use super::*;
-use crate::share::Controls;
+use crate::share::{Admin, Controls, valid_title};
 
 #[derive(Default)]
 pub(super) struct Routing {
@@ -67,6 +67,37 @@ impl Routing {
             };
         });
         Some(role)
+    }
+
+    pub fn request(&self, lobby: &str, members: &[Member], action: Admin) -> Option<String> {
+        if !self.local_host {
+            return None;
+        }
+        let mut payload = json!({"lobby_id":lobby});
+        let op = match action {
+            Admin::Rename(title) if valid_title(&title) => {
+                payload["name"] = json!(title.trim());
+                "update_lobby"
+            }
+            Admin::Public(public) => {
+                payload["public"] = json!(public);
+                "update_lobby"
+            }
+            Admin::Kick(ref uid) | Admin::Ban(ref uid)
+                if self.star
+                    && !uid.is_empty()
+                    && members.iter().any(|m| !m.local && m.uid == *uid) =>
+            {
+                payload["player_uid"] = json!(uid);
+                if matches!(action, Admin::Kick(_)) {
+                    "kick_player"
+                } else {
+                    "ban_player"
+                }
+            }
+            _ => return None,
+        };
+        Some(proto::envelope(op, payload))
     }
 
     // Clients can reach only the host. The host rebroadcasts one copy with
@@ -188,6 +219,40 @@ mod tests {
         );
     }
     #[test]
+    fn management_requires_ownership_and_moderation_requires_star_mode() {
+        let mut r = Routing::default();
+        let players = roster("host");
+        assert!(r.request("l", &players, Admin::Public(true)).is_none());
+        r.local_host = true;
+        assert!(r.request("l", &players, Admin::Public(true)).is_some());
+        assert!(
+            r.request("l", &players, Admin::Kick("one".into()))
+                .is_none()
+        );
+        r.star = true;
+        assert!(
+            r.request("l", &players, Admin::Ban("host".into()))
+                .is_none()
+        );
+        assert!(
+            r.request("l", &players, Admin::Kick("gone".into()))
+                .is_none()
+        );
+        assert!(
+            r.request("l", &players, Admin::Rename("z".repeat(49)))
+                .is_none()
+        );
+        assert!(
+            r.request("l", &players, Admin::Rename("é".repeat(48)))
+                .is_some()
+        );
+        assert!(
+            r.request("l", &players, Admin::Rename("a\u{202e}b".into()))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn direct_routes_survive_legacy_and_p2p() {
         let mut msg = packet("two", json!({"t":"s","n":"old"}));
         assert_eq!(Routing::default().route(&mut msg, &[], "l"), Some(None));
@@ -259,6 +324,61 @@ mod loopback {
 
     #[test]
     #[ignore = "requires a local node named local on MULTI_TEST_PORT"]
+    fn administer_without_changing_lobby_or_socket() {
+        let host = connect(
+            "Owner",
+            Target::Create {
+                public: true,
+                title: "Demo".into(),
+                legacy: false,
+            },
+        );
+        wait(|| host.status().controls.is_some());
+        let original = host.status();
+        let start = original.since.unwrap();
+        let guest = connect(
+            "Guest",
+            Target::JoinRoom {
+                id: original.room.clone(),
+                node: "local".into(),
+            },
+        );
+        let guest_since = guest.status().since;
+        wait(|| host.status().players.len() == 2);
+        host.manage(start, Admin::Rename("Soirée".into()));
+        wait(|| guest.status().controls.is_some_and(|c| c.title == "Soirée"));
+        host.manage(start, Admin::Public(false));
+        wait(|| host.status().code.len() == 6 && guest.status().room.is_empty());
+        assert!(guest.status().code.is_empty());
+        let third = connect("Third", Target::JoinCode(host.status().code));
+        wait(|| host.status().players.len() == 3);
+        host.manage(start, Admin::Public(true));
+        wait(|| {
+            [&host, &guest, &third].iter().all(|p| {
+                let s = p.status();
+                s.players.len() == 3 && s.room == original.room && s.code.is_empty()
+            })
+        });
+        assert_eq!(host.status().since, Some(start));
+        assert_eq!(guest.status().since, guest_since);
+        let id = |name: &str| {
+            host.status()
+                .players
+                .into_iter()
+                .find(|p| p.name == name)
+                .unwrap()
+                .uid
+        };
+        host.manage(start, Admin::Kick(id("Guest")));
+        wait(|| guest.status().error.contains("kicked") && host.status().players.len() == 2);
+        host.manage(start, Admin::Ban(id("Third")));
+        wait(|| third.status().error.contains("banned") && host.status().players.len() == 1);
+        assert!(host.status().connected);
+        host.bump_epoch();
+    }
+
+    #[test]
+    #[ignore = "requires a local node named local on MULTI_TEST_PORT"]
     fn legacy_lobby_accepts_new_clients_without_managed_routing() {
         let host = connect(
             "Legacy",
@@ -304,6 +424,25 @@ mod loopback {
         let a = connect("Alice", target.clone());
         let b = connect("Bob", target);
         wait(|| [&host, &a, &b].iter().all(|p| p.peers().len() == 2));
+        let alice = a
+            .status()
+            .players
+            .into_iter()
+            .find(|p| p.local)
+            .unwrap()
+            .uid;
+        a.fire(Shot::new(42, [0.; 3], [1.; 3], 10));
+        wait(|| {
+            b.take_shots()
+                .iter()
+                .any(|(uid, s)| *uid == alice && s.w == 42)
+        });
+        assert!(a.take_shots().is_empty());
+        host.set_local_world(Some(proto::World::at(14, 32, 1, 0)));
+        wait(|| {
+            a.world().is_some_and(|w| w.tm == [14, 32])
+                && b.world().is_some_and(|w| w.tm == [14, 32])
+        });
         a.chat.send("hello Bob").unwrap();
         wait(|| b.chat.lines(true).iter().any(|s| s.contains("hello Bob")));
         host.bump_epoch();

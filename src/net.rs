@@ -518,6 +518,14 @@ fn relay(
             return Err(CHANGED.to_string());
         }
         let now = Instant::now();
+        for (since, action) in shared.take_admin() {
+            if since != joined_at { continue; }
+            if let Some(request) = routing.request(lobby_id, players, action) {
+                ws.send_text(&request)?;
+            } else {
+                shared.update(|s| s.note = "Multi: lobby or player changed".into());
+            }
+        }
         if now >= next_state {
             next_state = now + period;
             if let Some(local) = shared.local() {
@@ -850,6 +858,10 @@ fn handle(
 fn dispatch(shared: &Shared, message: Message, players: &mut Vec<Member>, ping_ms: &mut u32, log: &Log) -> Result<bool, String> {
     if let Some((code, why)) = message.error() {
         (log)(&format!("multi: node error {code}: {why}"));
+        if matches!(code, "not_owner" | "not_host" | "bad_update" | "bad_target" | "ban_limit") {
+            shared.update(|s| s.note = format!("Multi: lobby action refused ({code})"));
+            return Ok(false);
+        }
         return Err(format!("{code}: {why}"));
     }
     match message.op.as_str() {
