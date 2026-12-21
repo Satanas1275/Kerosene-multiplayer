@@ -44,6 +44,10 @@ impl Live {
         }
     }
 
+    pub(crate) fn settings_path(&self) -> Option<&std::path::Path> {
+        self.settings.file_name().map(|_| self.settings.as_path())
+    }
+
     /// The settings as last read.
     pub fn config(&self) -> Config {
         self.cfg.lock().map(|c| c.clone()).unwrap_or_default()

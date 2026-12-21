@@ -5,6 +5,7 @@
 //! the loop backs off and dials again.
 
 mod managed;
+mod guest;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -328,7 +329,18 @@ fn session(
     };
     let mut failure = String::new();
     for node in order {
-        match attach(shared, cfg, log, node, target, epoch) {
+        let key = if let Some(path) = live.settings_path()
+            && Url::parse(&node.ws_url()).is_ok_and(|url| url.scheme == "wss")
+        {
+            match guest::key(path, &node.ws_url()) {
+                Ok(key) => Some(key),
+                Err(_) => {
+                    (log)("multi: guest key unavailable, using a temporary identity");
+                    None
+                }
+            }
+        } else { None };
+        match attach(shared, cfg, log, node, target, epoch, key.as_deref()) {
             Ok(mut joined) => {
                 want.rejoin = false;
                 let result = relay(shared, cfg, live, log, &mut joined, version, epoch);
@@ -393,6 +405,7 @@ fn attach(
     node: &Node,
     target: &Target,
     epoch: u64,
+    guest_key: Option<&str>,
 ) -> Result<Joined, String> {
     let name = if node.name.is_empty() { node.id.clone() } else { node.name.clone() };
     (log)(&format!("multi: node {name} ({})", node.id));
@@ -411,6 +424,7 @@ fn attach(
             "game_id": cfg.game_id,
             "client_kind": "modded",
             "modded_client": true,
+            "guest_key": guest_key,
             "lobby_controls": !matches!(target, Target::Create { legacy: true, .. }),
         }),
     ))?;

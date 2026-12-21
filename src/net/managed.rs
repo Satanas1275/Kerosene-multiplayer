@@ -302,6 +302,7 @@ mod loopback {
             &local_node(),
             &target,
             shared.epoch(),
+            None,
         );
         assert!(matches!(result,Err(e) if e.starts_with("lobby_not_found:")));
     }
@@ -325,7 +326,7 @@ mod loopback {
             vehicle: None,
             gun: Default::default(),
         }));
-        let mut joined = attach(&shared, &cfg, &log, &node, &target, shared.epoch()).unwrap();
+        let mut joined = attach(&shared, &cfg, &log, &node, &target, shared.epoch(), None).unwrap();
         let g = shared.clone();
         let epoch = g.epoch();
         thread::spawn(move || {
