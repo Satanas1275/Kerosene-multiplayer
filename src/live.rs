@@ -127,12 +127,16 @@ impl Live {
         let players = status.lobby_size(|| peers);
         let discord_rpc = u8::from(self.config().discord_rpc);
         let lobby_size = players;
+        let (node_status, seconds_remaining) = status.countdown()
+            .map_or(("", 0), |(action, left)| (action.label(), left));
         let text = format!(
             "# Kerosene Multi: what the mod is doing.  Updated by the worker; Kerosene's\n\
              # Multiplayer tab reads it and the mod itself never does.\n\
              discord_rpc={discord_rpc}\n\
              lobby_size={lobby_size}\n\
              state={state}\n\
+             node_status={node_status}\n\
+             seconds_remaining={seconds_remaining}\n\
              role={}\n\
              node={}\n\
              node_id={}\n\

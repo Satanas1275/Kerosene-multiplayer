@@ -108,6 +108,14 @@ further, on its own page. The **Chat** submenu holds text and voice settings.
 Kerosene keeps the keyboard while its menu is up, so the game does not walk,
 drive or fire behind it; the mod itself never takes the keys any more.
 
+### Node shutdown warnings
+
+On a planned stop or restart, Multi displays the node countdown in the status
+widget and Multiplayer menu. The first update triggers one notification.
+Updates come from the node outside lobby chat, even if chat is disabled.
+External tools can read `node_status` and `seconds_remaining` in `status.ini`.
+A countdown does not guarantee that the same room survives a restart.
+
 ### Host controls
 
 Multi requests host mode when the node confirms `lobby_controls`. Older

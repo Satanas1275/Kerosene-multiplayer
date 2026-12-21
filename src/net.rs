@@ -502,6 +502,7 @@ fn relay(
     let joined_at = Instant::now();
     shared.update(|s| {
         s.connected = true;
+        s.node_notice = None;
         s.controls = None;
         s.lobby = lobby_id.to_string();
         s.code = code.to_string();
@@ -909,6 +910,28 @@ fn dispatch(shared: &Shared, message: Message, players: &mut Vec<Member>, ping_m
         return Err(format!("{code}: {why}"));
     }
     match message.op.as_str() {
+        "node_status" => {
+            use crate::share::NodeAction;
+            let action = match message.payload["status"].as_str() {
+                Some("restarting") => NodeAction::Restart,
+                Some("stopping") => NodeAction::Stop,
+                _ => return Ok(false),
+            };
+            let Some(left @ 1..=120) = message.payload["seconds_remaining"].as_u64() else {
+                return Ok(false);
+            };
+            let node = message.text("node_id");
+            shared.update(|s| {
+                if !s.connected || node.is_empty() || s.node_id != node { return; }
+                let first = s.countdown().is_none_or(|(previous, _)| previous != action);
+                s.node_notice = Some((action, left as u8, Instant::now()));
+                // Kerosene toasts only once. The HUD consumes the live countdown.
+                if first {
+                    s.note = format!("Multi: node {} in {left}s", action.label());
+                }
+            });
+            Ok(false)
+        }
         "data_relay" => {
             let from = message.text("from");
             let data = message.payload.get("data").cloned().unwrap_or(Value::Null);
@@ -1304,6 +1327,34 @@ mod tests {
         assert_eq!(shared.voice.indicator().as_deref(), Some("VOICE   Lou"));
         shared.voice.session(false);
         assert!(shared.voice.indicator().is_none());
+    }
+
+    #[test]
+    fn countdown_is_node_only_expires_and_does_not_spam_chat_or_toasts() {
+        let shared = Shared::new();
+        shared.update(|s| { s.connected = true; s.node_id = "eu".into(); });
+        shared.chat.reset(true);
+        let log: Log = Arc::new(|_| {});
+        let send = |id: &str, action: &str, left: u64| {
+            let frame = proto::envelope("node_status", json!({
+                "node_id": id, "status": action, "seconds_remaining": left
+            }));
+            handle(&shared, &frame, &mut Vec::new(), &mut 0, &log).unwrap();
+        };
+        send("other", "stopping", 4);
+        send("eu", "unknown", 4);
+        send("eu", "stopping", 121);
+        assert!(shared.status().countdown().is_none());
+        send("eu", "restarting", 10);
+        let toast = shared.status().note;
+        send("eu", "restarting", 9);
+        assert_eq!(shared.status().note, toast);
+        assert_eq!(shared.status().node_warning().as_deref(), Some("Node restarting in 9s"));
+        send("eu", "stopping", 8);
+        assert_eq!(shared.status().node_warning().as_deref(), Some("Node stopping in 8s"));
+        assert!(shared.chat.lines(true).is_empty());
+        shared.update(|s| s.node_notice.as_mut().unwrap().2 -= Duration::from_secs(4));
+        assert!(shared.status().countdown().is_none());
     }
 
     #[test]

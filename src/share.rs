@@ -87,7 +87,33 @@ pub fn valid_title(name: &str) -> bool {
         matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeAction {
+    Restart,
+    Stop,
+}
+
+impl NodeAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Restart => "restarting",
+            Self::Stop => "stopping",
+        }
+    }
+}
+
 impl Status {
+    pub fn countdown(&self) -> Option<(NodeAction, u8)> {
+        let (action, left, received) = self.node_notice?;
+        (self.connected && received.elapsed() < Duration::from_secs(3)).then_some((action, left))
+    }
+
+    pub fn node_warning(&self) -> Option<String> {
+        let (action, seconds) = self.countdown()?;
+        Some(format!("Node {} in {seconds}s", action.label()))
+    }
+
+
     pub fn lobby_size(&self, remote: impl FnOnce() -> usize) -> usize {
         if !self.connected {
             0
@@ -109,6 +135,7 @@ pub struct Status {
     pub node: String,
     /// The node's id, which a public lobby is rejoined by.
     pub node_id: String,
+    pub node_notice: Option<(NodeAction, u8, Instant)>,
     pub code: String,
     /// A public lobby's id (`public::…`); empty for a private one.
     pub room: String,

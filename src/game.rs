@@ -5640,6 +5640,9 @@ pub(crate) fn status_parts(status: &Status, players: usize, max: u32) -> (u32, S
             (ink::BAD, clip(&status.error, 40), ink::BAD)
         };
     }
+    if let Some(warning) = status.node_warning() {
+        return (ink::WARN, warning, ink::WARN);
+    }
     let mut parts: Vec<String> = Vec::new();
     if !status.code.is_empty() {
         parts.push(status.code.clone());

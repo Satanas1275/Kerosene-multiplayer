@@ -705,6 +705,9 @@ fn state_line() -> String {
     if !status.connected {
         return "connecting...".into();
     }
+    if let Some(warning) = status.node_warning() {
+        return warning;
+    }
     let place = if !status.code.is_empty() {
         format!("lobby {}", status.code)
     } else if !status.room.is_empty() {
