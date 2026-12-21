@@ -14,7 +14,7 @@ const REMOVE: u64 = 0xD91AA37E72B91618;
 pub(super) struct Wardrobe {
     base: u64,
     next: Instant,
-    ped: Entity,
+    owner: Option<(Instant, Entity)>,
     look: Option<Appearance>,
 }
 
@@ -36,7 +36,7 @@ impl Wardrobe {
                 0
             },
             next: now,
-            ped: Entity::default(),
+            owner: None,
             look: None,
         }
     }
@@ -71,22 +71,37 @@ impl Wardrobe {
         (n >= 0).then_some((out, removable))
     }
 
+    /// Only a joined lobby consumes the local appearance. A new lobby or
+    /// character needs a fresh sample even inside the old 500 ms window.
+    fn capture_due(&mut self, joined: Option<Instant>, ped: Entity, now: Instant) -> bool {
+        let owner = joined.filter(|_| ped.valid()).map(|since| (since, ped));
+        if self.owner != owner {
+            self.owner = owner;
+            self.look = None;
+            self.next = now;
+        }
+        if owner.is_none() || now < self.next {
+            return false;
+        }
+        self.next = now + Duration::from_millis(500);
+        true
+    }
+
     pub(super) unsafe fn capture(
         &mut self,
         hook: &Hook,
+        joined: Option<Instant>,
         ped: Entity,
         now: Instant,
     ) -> Option<Appearance> {
-        if self.ped != ped || now >= self.next {
-            self.next = now + Duration::from_millis(500);
+        if self.capture_due(joined, ped, now) {
             let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &ped.cells()) };
             if model != 0 {
-                let previous = self.look.filter(|l| self.ped == ped && l.model == model);
+                let previous = self.look.filter(|l| l.model == model);
                 let outfit = unsafe { self.read(hook, ped) }
                     .map(|(out, _)| out)
                     .or_else(|| previous.and_then(|l| l.outfit));
                 self.look = Some(Appearance { model, outfit });
-                self.ped = ped;
             }
         }
         self.look
@@ -143,3 +158,50 @@ impl Wardrobe {
 #[unsafe(link_section = ".rdata")]
 static KEROSENE_NOTICE: [u8; include_bytes!("../../native/LICENSE-Kerosene").len()] =
     *include_bytes!("../../native/LICENSE-Kerosene");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty(now: Instant) -> Wardrobe {
+        Wardrobe { base: 0, next: now, owner: None, look: None }
+    }
+
+    #[test]
+    fn no_idle_polls_then_immediate_capture_and_normal_cadence() {
+        let t = Instant::now();
+        let mut w = empty(t);
+        let ped = Entity { a: 1, b: 2 };
+        for ms in [0, 500, 1000, 5000] {
+            assert!(!w.capture_due(None, ped, t + Duration::from_millis(ms)));
+        }
+        let join = t + Duration::from_secs(6);
+        assert!(w.capture_due(Some(join), ped, join));
+        assert!(!w.capture_due(Some(join), ped, join + Duration::from_millis(499)));
+        assert!(w.capture_due(Some(join), ped, join + Duration::from_millis(500)));
+        w.look = Some(Appearance::default());
+        assert!(!w.capture_due(None, ped, join + Duration::from_millis(501)));
+        assert!(w.look.is_none());
+    }
+
+    #[test]
+    fn rapid_rejoin_and_ped_replacement_cannot_reuse_a_stale_outfit() {
+        let t = Instant::now();
+        let mut w = empty(t);
+        let ped = Entity { a: 1, b: 2 };
+        let other = Entity { a: 3, b: 4 };
+        assert!(w.capture_due(Some(t), ped, t));
+        w.look = Some(Appearance::default());
+        let rejoin = t + Duration::from_millis(10);
+        assert!(w.capture_due(Some(rejoin), ped, rejoin));
+        assert!(w.look.is_none());
+        w.look = Some(Appearance::default());
+        assert!(w.capture_due(Some(rejoin), other, rejoin));
+        assert!(w.look.is_none());
+        w.look = Some(Appearance::default());
+        assert!(!w.capture_due(Some(rejoin), Entity::default(), rejoin));
+        assert!(w.look.is_none());
+        assert!(w.capture_due(Some(rejoin), other, rejoin));
+        assert_eq!(w.base, 0); // Do not re-enable a fault-disabled adapter.
+    }
+}

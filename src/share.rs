@@ -32,6 +32,13 @@ pub struct Local {
     pub gun: Gun,
 }
 
+impl Local {
+    /// A join can race an in-flight game tick from a previous lobby.
+    pub(crate) fn look_since(&self, joined: Instant) -> Option<crate::appearance::Appearance> {
+        self.look.filter(|_| self.at >= joined)
+    }
+}
+
 /// Another player, as their packets describe them.
 #[derive(Debug, Clone)]
 pub struct Peer {
@@ -343,6 +350,13 @@ impl Shared {
         self.status.lock().is_ok_and(|s| s.connected && s.role == "client")
     }
 
+    /// Session identity for local replication, including a host with no guests.
+    /// The previous timestamp can still be present during retry or after leaving.
+    pub fn connected_since(&self) -> Option<Instant> {
+        let status = self.status.lock().ok()?;
+        if status.connected { status.since } else { None }
+    }
+
     pub fn suppress_population(&self, entities: bool, local_population: bool) -> bool {
         entities && !local_population && self.is_client()
     }
@@ -562,6 +576,37 @@ mod tests {
         assert_eq!(rooms.list[0].players, 2);
         assert!(rooms.error.is_empty());
         assert!(rooms.at.is_some());
+    }
+
+    #[test]
+    fn appearance_follows_the_live_session_not_the_switch_or_player_count() {
+        let shared = Shared::new();
+        let first = Instant::now();
+        let second = first + Duration::from_millis(1);
+        shared.update(|s| s.enabled = true);
+        assert_eq!(shared.connected_since(), None);
+        shared.update(|s| {
+            s.role = "host".into();
+            s.connected = true;
+            s.since = Some(first);
+        });
+        assert_eq!(shared.connected_since(), Some(first));
+        shared.update(|s| s.connected = false);
+        assert_eq!(shared.connected_since(), None);
+        shared.update(|s| {
+            s.role = "client".into();
+            s.connected = true;
+            s.since = Some(second);
+        });
+        assert_eq!(shared.connected_since(), Some(second));
+        let mut local = Local {
+            p: [0.0; 3], h: 0.0, hp: 100, alive: true, at: first,
+            look: Some(crate::appearance::Appearance { model: 7, outfit: None }),
+            vehicle: None, gun: Gun::default(),
+        };
+        assert_eq!(local.look_since(second), None);
+        local.at = second;
+        assert_eq!(local.look_since(second), local.look);
     }
 
     #[test]
