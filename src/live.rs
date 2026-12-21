@@ -5,13 +5,14 @@
 //! it is re-read here rather than trusted once at startup, and a change bumps
 //! [`Live::version`] so a live session can drop and redial with it.
 //!
-//! The status file goes the other way: what the mod is doing, rewritten once a
+//! The status file goes the other way: what the mod is doing, checked once a
 //! second for anything outside the game to read (state, node, code, players,
 //! ping, last event).
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::config::Config;
 use crate::share::Status;
@@ -21,6 +22,9 @@ pub struct Live {
     status: PathBuf,
     cfg: Mutex<Config>,
     text: Mutex<String>,
+    dirty: AtomicBool,
+    worker: OnceLock<std::thread::Thread>,
+    last_status: Mutex<Option<(String, Instant)>>,
     version: AtomicU64,
 }
 
@@ -33,6 +37,9 @@ impl Live {
             status,
             cfg: Mutex::new(cfg),
             text: Mutex::new(String::new()),
+            dirty: AtomicBool::new(false),
+            worker: OnceLock::new(),
+            last_status: Mutex::new(None),
             version: AtomicU64::new(0),
         }
     }
@@ -47,47 +54,52 @@ impl Live {
         self.version.load(Ordering::Relaxed)
     }
 
-    /// Re-reads the file. `true` when it said something new.
+    /// One worker owns disk I/O. It never holds the config lock across a
+    /// filesystem operation. A later menu edit always wins over a stale read.
     pub fn reload(&self) -> bool {
         if self.settings.as_os_str().is_empty() {
             return false;
         }
-        let Ok(text) = std::fs::read_to_string(&self.settings) else {
-            return false;
-        };
-        {
-            let Ok(mut last) = self.text.lock() else {
-                return false;
-            };
-            if *last == text {
-                return false;
+        let _ = self.worker.get_or_init(std::thread::current);
+        let Ok(mut last) = self.text.lock() else { return false };
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            let text = self.config().to_text();
+            if std::fs::write(&self.settings, &text).is_ok() {
+                *last = text;
+            } else {
+                self.dirty.store(true, Ordering::Release);
             }
-            *last = text.clone();
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(&self.settings) else { return false };
+        if text == *last {
+            return false;
         }
         let cfg = Config::parse(&text);
-        if let Ok(mut slot) = self.cfg.lock() {
-            *slot = cfg;
+        let Ok(mut slot) = self.cfg.lock() else { return false };
+        if self.dirty.load(Ordering::Acquire) {
+            return false;
         }
+        *last = text;
+        *slot = cfg;
         self.version.fetch_add(1, Ordering::Relaxed);
         true
     }
 
-    /// Writes the settings back: the page's own edits (the switch, a name)
-    /// and anything else it changed.  This copy is kept in step and the version
-    /// is left alone, so our own write is not mistaken for someone else's and
-    /// does not drop the session by itself.
+    /// Publish locally immediately. Wake the worker without blocking the
+    /// game or relay on disk writes. Own edits never force a reconnect.
     pub fn save(&self, cfg: &Config) {
-        if let Ok(mut slot) = self.cfg.lock() {
-            *slot = cfg.clone();
-        }
-        if self.settings.as_os_str().is_empty() {
+        let Ok(mut slot) = self.cfg.lock() else { return };
+        if *slot == *cfg {
             return;
         }
-        let text = cfg.to_text();
-        if let Ok(mut last) = self.text.lock() {
-            *last = text.clone();
+        slot.clone_from(cfg);
+        if !self.settings.as_os_str().is_empty() {
+            self.dirty.store(true, Ordering::Release);
+            if let Some(worker) = self.worker.get() {
+                worker.unpark();
+            }
         }
-        let _ = std::fs::write(&self.settings, text);
     }
 
     /// Writes what the mod is doing, for anything outside the game to read.
@@ -112,7 +124,7 @@ impl Live {
         let discord_rpc = u8::from(self.config().discord_rpc);
         let lobby_size = if status.connected { status.players.len().max(peers + 1) } else { 0 };
         let text = format!(
-            "# Kerosene Multi: what the mod is doing.  Rewritten once a second; Kerosene's\n\
+            "# Kerosene Multi: what the mod is doing.  Updated by the worker; Kerosene's\n\
              # Multiplayer tab reads it and the mod itself never does.\n\
              discord_rpc={discord_rpc}\n\
              lobby_size={lobby_size}\n\
@@ -134,7 +146,19 @@ impl Live {
             status.ping_ms,
             one_line(&status.note),
         );
-        let _ = std::fs::write(&self.status, text);
+        // The Linux Discord helper expires a heartbeat after five seconds,
+        // and multiprobe after eight. Refresh even an unchanged live lobby.
+        let Ok(mut cache) = self.last_status.lock() else { return };
+        if let Some((previous, at)) = cache.as_ref()
+            && previous == &text
+            && (!status.connected || at.elapsed() < Duration::from_secs(2))
+            && self.status.is_file()
+        {
+            return;
+        }
+        if std::fs::write(&self.status, &text).is_ok() {
+            *cache = Some((text, Instant::now()));
+        }
     }
 }
 
@@ -192,6 +216,45 @@ mod tests {
         assert!(text.contains("\nname=satanas\n"));
         assert!(text.contains("\nenabled=1\n"));
         assert_eq!(Config::parse(&text), cfg);
+    }
+
+    #[test]
+    fn menu_writes_coalesce_and_retry_without_reconnecting() {
+        let dir = temp("missing-parent");
+        let sub = dir.join(format!("retry-{:?}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let settings = sub.join("settings.ini");
+        let live = Live::new(settings.clone(), PathBuf::new(), Config::default());
+        let mut cfg = live.config();
+        cfg.enabled = true;
+        live.save(&cfg);
+        assert!(live.config().enabled);
+        assert!(!live.reload());
+        assert!(live.dirty.load(Ordering::Acquire));
+        std::fs::create_dir(&sub).unwrap();
+        cfg.name = "latest".into();
+        live.save(&cfg);
+        assert!(!settings.exists());
+        assert!(!live.reload());
+        assert_eq!(Config::parse(&std::fs::read_to_string(settings).unwrap()), cfg);
+        assert_eq!(live.version(), 0);
+    }
+
+    #[test]
+    fn unchanged_connected_status_keeps_a_heartbeat() {
+        let path = temp("heartbeat").join("status.ini");
+        let live = Live::new(PathBuf::new(), path.clone(), Config::default());
+        let status = Status { enabled: true, connected: true, ..Status::default() };
+        live.publish(&status, 1);
+        let first = live.last_status.lock().unwrap().as_ref().unwrap().1;
+        live.publish(&status, 1);
+        assert_eq!(first, live.last_status.lock().unwrap().as_ref().unwrap().1);
+        live.last_status.lock().unwrap().as_mut().unwrap().1 -= Duration::from_secs(3);
+        live.publish(&status, 1);
+        assert!(live.last_status.lock().unwrap().as_ref().unwrap().1 >= first);
+        std::fs::remove_file(&path).unwrap();
+        live.publish(&status, 1);
+        assert!(path.exists());
     }
 
     #[test]
