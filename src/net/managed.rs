@@ -7,9 +7,30 @@ pub(super) struct Routing {
     owner: String,
     star: bool,
     local_host: bool,
+    pub voice_v1: bool,
     pub chat_v1: bool,
     moderation: bool,
     pub fetch_bans: bool,
+}
+
+// Incoming frame: 0x06, UTF-8 UID byte count, UID, then one Opus packet.
+pub(super) fn receive_voice(shared: &Shared, frame: &[u8]) {
+    let [0x06, len @ 1..=128, rest @ ..] = frame else {
+        return;
+    };
+    let Some((uid, opus)) = rest.split_at_checked(*len as usize) else {
+        return;
+    };
+    if !(1..=400).contains(&opus.len()) {
+        return;
+    }
+    if let Ok(uid) = std::str::from_utf8(uid)
+        && let Some((name, distance)) = shared.voice_source(uid)
+    {
+        shared
+            .voice
+            .receive_opus(uid, &name, opus.to_vec(), distance);
+    }
 }
 
 impl Routing {
@@ -38,6 +59,9 @@ impl Routing {
         self.owner = owner;
         self.star = mode == HOST;
         self.local_host = local.uid == self.owner;
+        self.voice_v1 = msg.payload["voice_v1"] == true;
+        let voice_banned = self.voice_v1 && msg.payload["voice_banned"] == true;
+        let voice_changed = shared.voice.set_banned(voice_banned);
         self.chat_v1 = msg.payload["chat_v1"] == true;
         self.moderation = msg.payload["moderation_v1"] == true;
         self.fetch_bans = changed && self.local_host && self.star && self.moderation;
@@ -69,13 +93,20 @@ impl Routing {
                 .unwrap_or_default();
             s.controls = Some(Controls {
                 bans,
+                voice_v1: self.voice_v1,
                 chat_v1: self.chat_v1,
                 moderation: self.moderation,
                 owner: self.local_host,
                 host_mode: self.star,
                 title,
             });
-            s.note = if chat_changed {
+            s.note = if voice_changed {
+                if voice_banned {
+                    "Multi: host muted your microphone".into()
+                } else {
+                    "Multi: voice transmission restored".into()
+                }
+            } else if chat_changed {
                 if banned {
                     "Multi: text chat blocked by host".into()
                 } else {
@@ -118,6 +149,7 @@ impl Routing {
             let bans = crate::share::BanList {
                 players: entries("players"),
                 chat: entries("chat"),
+                voice: entries("voice"),
             };
             shared.update(|s| {
                 if let Some(c) = &mut s.controls {
@@ -140,6 +172,20 @@ impl Routing {
             Admin::Public(public) => {
                 payload["public"] = json!(public);
                 "update_lobby"
+            }
+            Admin::BanVoice(ref uid) | Admin::UnbanVoice(ref uid)
+                if self.star
+                    && self.moderation
+                    && self.voice_v1
+                    && (matches!(action, Admin::UnbanVoice(_))
+                        || members.iter().any(|m| !m.local && m.uid == *uid)) =>
+            {
+                payload["player_uid"] = json!(uid);
+                if matches!(action, Admin::BanVoice(_)) {
+                    "ban_voice"
+                } else {
+                    "unban_voice"
+                }
             }
             Admin::Unban(ref uid) | Admin::UnbanChat(ref uid) if self.star && self.moderation => {
                 payload["player_uid"] = json!(uid);
@@ -212,6 +258,7 @@ impl Routing {
                 }
             }
             "e" if host => data["r"] = json!(HOST),
+            "opus16" if self.voice_v1 => return None,
             "chat" if self.chat_v1 => return None,
             "f" | "chat" | "opus16" => (),
             _ => return None,
@@ -331,6 +378,33 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_voice_rejects_bad_frames_and_legacy_audio() {
+        let g = Shared::new();
+        g.voice.session(true);
+        g.voice.enable(true);
+        for bad in [
+            &[][..],
+            &[6, 0],
+            &[6, 2, b'x'],
+            &[6, 1, 255, 1],
+            &[6, 1, b'x', 1],
+            &[2, 1, b'x', 1],
+        ] {
+            receive_voice(&g, bad);
+        }
+        assert!(g.voice.indicator().is_none());
+        let host = Routing {
+            owner: "host".into(),
+            star: true,
+            local_host: true,
+            voice_v1: true,
+            ..Default::default()
+        };
+        let mut old = packet("one", json!({"t":"opus16","audio":"YQ=="}));
+        assert!(host.route(&mut old, &roster("host"), "l").is_none());
+    }
+
+    #[test]
     fn direct_routes_survive_legacy_and_p2p() {
         let mut msg = packet("two", json!({"t":"s","n":"old"}));
         assert_eq!(Routing::default().route(&mut msg, &[], "l"), Some(None));
@@ -422,6 +496,58 @@ mod loopback {
         });
         wait(|| shared.status().connected);
         shared
+    }
+
+    #[test]
+    #[ignore = "requires a voice_v1 node named local on MULTI_TEST_PORT"]
+    fn binary_voice_and_independent_moderation() {
+        let h = connect(
+            "Owner",
+            Target::Create {
+                public: true,
+                title: String::new(),
+                legacy: false,
+            },
+        );
+        wait(|| h.status().controls.is_some_and(|c| c.voice_v1));
+        let since = h.status().since.unwrap();
+        let target = Target::JoinRoom {
+            id: h.status().room,
+            node: "local".into(),
+        };
+        let a = connect("Alice", target.clone());
+        let b = connect("Bob", target);
+        wait(|| [&h, &a, &b].iter().all(|p| p.peers().len() == 2));
+        let uid = a
+            .status()
+            .players
+            .into_iter()
+            .find(|p| p.local)
+            .unwrap()
+            .uid;
+        a.voice.enable(true);
+        b.voice.enable(true);
+        // The host has disabled voice. The node still sends Alice directly to Bob.
+        assert!(a.voice.send_test_tone());
+        wait(|| b.voice.heard_test_tone());
+        assert_eq!(b.voice.indicator().as_deref(), Some("VOICE   Alice"));
+        assert!(!a.voice.heard_test_tone());
+        h.manage(since, Admin::BanVoice(uid.clone()));
+        wait(|| {
+            h.status().controls.unwrap().bans.voice.len() == 1 && a.status().note.contains("muted")
+        });
+        assert!(!a.voice.send_test_tone());
+        a.chat.send("still here").unwrap();
+        wait(|| b.chat.lines(true).iter().any(|s| s.contains("still here")));
+        assert!(b.voice.send_test_tone());
+        wait(|| a.voice.heard_test_tone());
+        h.manage(since, Admin::UnbanVoice(uid));
+        wait(|| a.status().note.contains("restored"));
+        assert!(a.voice.send_test_tone());
+        wait(|| b.voice.heard_test_tone());
+        a.bump_epoch();
+        b.bump_epoch();
+        h.bump_epoch();
     }
 
     #[test]
@@ -581,6 +707,10 @@ mod loopback {
             },
         );
         wait(|| host.peers().len() == 1 && client.peers().len() == 1);
+        host.voice.enable(true);
+        client.voice.enable(true);
+        assert!(client.voice.send_test_tone());
+        wait(|| host.voice.heard_test_tone());
         assert!(host.status().controls.is_none() && client.status().controls.is_none());
         host.bump_epoch();
         client.bump_epoch();

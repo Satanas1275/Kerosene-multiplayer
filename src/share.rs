@@ -67,6 +67,7 @@ pub struct Member {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Controls {
     pub chat_v1: bool,
+    pub voice_v1: bool,
     pub moderation: bool,
     pub bans: std::sync::Arc<BanList>,
     pub owner: bool,
@@ -78,6 +79,7 @@ pub struct Controls {
 pub struct BanList {
     pub players: Vec<(String, String)>,
     pub chat: Vec<(String, String)>,
+    pub voice: Vec<(String, String)>,
 }
 
 pub fn valid_title(name: &str) -> bool {
@@ -167,6 +169,8 @@ pub enum Admin {
     Kick(String),
     Ban(String),
     Unban(String),
+    BanVoice(String),
+    UnbanVoice(String),
     BanChat(String),
     UnbanChat(String),
 }

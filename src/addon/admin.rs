@@ -132,14 +132,30 @@ fn rows(
     {
         items.push(("Kick", Admin::Kick(id.clone()), id.clone(), name.clone()));
         items.push(("Ban", Admin::Ban(id.clone()), id.clone(), name.clone()));
+        if ctl.voice_v1 && ctl.moderation && !ctl.bans.voice.iter().any(|(uid, _)| uid == &id) {
+            items.push((
+                "Mute mic",
+                Admin::BanVoice(id.clone()),
+                id.clone(),
+                name.clone(),
+            ));
+        }
         if ctl.chat_v1 && ctl.moderation && !ctl.bans.chat.iter().any(|(uid, _)| uid == &id) {
             items.push(("Block chat", Admin::BanChat(id.clone()), id, name));
         }
     }
-    let total = items.len() + ctl.bans.chat.len() + ctl.bans.players.len();
+    let total = items.len() + ctl.bans.voice.len() + ctl.bans.chat.len() + ctl.bans.players.len();
     let offset = offset.min(total.saturating_sub(1) / PAGE * PAGE);
     let list = items
         .into_iter()
+        .chain(ctl.bans.voice.iter().map(|(id, name)| {
+            (
+                "Restore mic",
+                Admin::UnbanVoice(id.clone()),
+                id.clone(),
+                name.clone(),
+            )
+        }))
         .chain(ctl.bans.chat.iter().map(|(id, name)| {
             (
                 "Restore chat",
@@ -266,6 +282,8 @@ pub(super) fn refresh(api: &ApiV1, c: *mut c_void, shared: &Shared) {
             let help = match cmd {
                 Admin::Kick(_) => c"Select twice to remove this player. They may rejoin.",
                 Admin::Ban(_) => c"Select twice to ban this ID from the lobby.",
+                Admin::BanVoice(_) => c"Select twice to stop this player speaking to the lobby. They can still listen.",
+                Admin::UnbanVoice(_) => c"Select twice to allow this player to speak again.",
                 Admin::BanChat(_) => {
                     c"Select twice to block writing in chat. Voice and gameplay are unaffected."
                 }

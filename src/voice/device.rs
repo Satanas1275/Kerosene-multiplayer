@@ -254,7 +254,7 @@ pub fn run(shared: Arc<Shared>) {
             } else if !down {
                 armed = true
             }
-            let talk = mode.transmitting(permitted, armed, down);
+            let talk = !s.banned && mode.transmitting(permitted, armed, down);
             s.mic = talk && input.is_some();
             drop(s);
             if !talk {

@@ -426,6 +426,7 @@ fn attach(
             "modded_client": true,
             "guest_key": guest_key,
             "chat_v1": true,
+            "voice_v1": true,
             "lobby_controls": !matches!(target, Target::Create { legacy: true, .. }),
         }),
     ))?;
@@ -576,8 +577,17 @@ fn relay(
             }
         }
         if let Some(audio) = shared.voice.take() {
-            ws.send_text(&proto::envelope("relay",
-                json!({"lobby_id":lobby_id,"data":{"t":"opus16","audio":audio}})))?;
+            if routing.voice_v1 {
+                let mut frame=Vec::with_capacity(audio.len()+1);
+                frame.push(0x05);
+                frame.extend_from_slice(&audio);
+                ws.send_binary(&frame)?;
+            } else {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                let audio = STANDARD.encode(audio);
+                ws.send_text(&proto::envelope("relay",
+                    json!({"lobby_id":lobby_id,"data":{"t":"opus16","audio":audio}})))?;
+            }
         }
         if let Some(text) = shared.chat.take() {
             let packet = if routing.chat_v1 {
@@ -622,6 +632,9 @@ fn relay(
         if let Some(event) = ws.next(Duration::from_millis(10))? {
             match event {
                 Event::Closed => return Err("the node closed the connection".into()),
+                Event::Binary(frame) => {
+                    if routing.voice_v1 { managed::receive_voice(shared, &frame); }
+                }
                 Event::Text(text) => {
                     let mut msg = Message::parse(&text)?;
                     if msg.op == "lobby_state" {
@@ -889,7 +902,7 @@ fn dispatch(shared: &Shared, message: Message, players: &mut Vec<Member>, ping_m
             shared.update(|s| s.note = format!("Multi: chat refused ({code})"));
             return Ok(false);
         }
-        if matches!(code, "not_owner" | "not_host" | "bad_update" | "bad_target" | "ban_limit") {
+        if matches!(code, "voice_unavailable" | "not_owner" | "not_host" | "bad_update" | "bad_target" | "ban_limit") {
             shared.update(|s| s.note = format!("Multi: lobby action refused ({code})"));
             return Ok(false);
         }
@@ -1026,6 +1039,7 @@ fn wait_for(ws: &mut Ws, op: &str, within: Duration) -> Result<Message, String> 
                     return Err(format!("{code}: {why}"));
                 }
             }
+            Some(Event::Binary(_)) => continue,
             Some(Event::Closed) => return Err("the node closed the connection".into()),
             None => {}
         }

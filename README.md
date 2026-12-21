@@ -9,9 +9,8 @@ and nothing here is part of the emulator.
 
 There is no server of ours. The [ROCKNITE](https://online-services.rocknite-studio.com/nodes.json)
 nodes handle connections behind NAT. In host mode, clients exchange traffic
-through the host. Multi forwards movement, shots, text and voice to the other
-clients, preserving each sender's identity. Nodes with dedicated chat deliver
-text directly. Only the host supplies world data.
+through the host for movement and shots. Updated nodes distribute voice and
+text directly to other lobby members. Only the host supplies world data.
 
 The creator starts as **host**. Managed nodes elect a successor on departure. Its game also
 owns the world the others copy — the clock, the sky and the wanted level — so the
@@ -125,8 +124,10 @@ In **Host controls**, select the action twice within five seconds. Check
 the ID suffix when names match. Use **Next page** to see additional actions.
 **Kick** removes a player. **Ban** blocks that ID from rejoining the room.
 **Block chat** disables writing only. The player can still read, play and
-use voice. **Restore chat** and **Unban** work even after the player leaves.
-Both lists belong to the lobby and follow the next host until the room closes.
+use voice. **Mute mic** blocks voice transmission for the whole lobby,
+while preserving the right to listen and type. **Restore mic**, **Restore chat**
+and **Unban** work even after the player leaves.
+All three lists belong to the lobby and follow the next host until the room closes.
 Only actions supported by the current node are available.
 
 For WSS connections the game keeps a random guest key per node endpoint
@@ -565,6 +566,11 @@ the list after connecting hardware. If a selected device is unavailable,
 choose another one. Settings are saved in Multi/settings.ini as
 `voice=0`, `voice=1` or `voice=open`, plus `voice_input` and `voice_output`.
 `voice_key` is the initial binding and the fallback on older Kerosene.
+
+On nodes with `voice_v1`, Multi sends one 60 ms Opus packet per binary
+WebSocket message. The node distributes it even when the host has voice off.
+Use **Legacy lobby** when playing with older builds. Older nodes and legacy
+rooms use the previous JSON audio relay and lack lobby-wide voice moderation.
 
 Everyone in the lobby with voice enabled can hear you. Audio is relayed
 without end-to-end encryption. The mod does not record it to disk.

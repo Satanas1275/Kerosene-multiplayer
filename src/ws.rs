@@ -24,6 +24,7 @@ const MAX_FRAME: usize = 1 << 20;
 const POLL: Duration = Duration::from_millis(5);
 
 pub enum Event {
+    Binary(Vec<u8>),
     Text(String),
     Closed,
 }
@@ -96,7 +97,12 @@ impl Ws {
         write_frame(&mut self.stream, 0x1, text.as_bytes())
     }
 
-    /// The next text message, if one arrives within `wait`.
+    pub fn send_binary(&mut self, data: &[u8]) -> Result<(), String> {
+        if self.closed {return Err("the node closed the connection".into());}
+        write_frame(&mut self.stream, 0x2, data)
+    }
+
+    /// The next text or binary message, if one arrives within `wait`.
     pub fn next(&mut self, wait: Duration) -> Result<Option<Event>, String> {
         let deadline = Instant::now() + wait;
         loop {
@@ -144,24 +150,23 @@ impl Ws {
                     let _ = write_frame(&mut self.stream, 0x8, &[]);
                     return Ok(Some(Event::Closed));
                 }
-                0x1 | 0x2 => {
-                    self.fragments = payload;
-                    self.fragment_opcode = opcode;
-                    if fin {
-                        let text = std::mem::take(&mut self.fragments);
-                        if self.fragment_opcode == 0x1 {
-                            return Ok(Some(Event::Text(String::from_utf8_lossy(&text).into_owned())));
+                0x0..=0x2 => {
+                    if opcode == 0 {
+                        if self.fragment_opcode == 0 || self.fragments.len() + payload.len() > MAX_FRAME {
+                            return Err("invalid or oversized fragmented message".into());
                         }
+                        self.fragments.extend_from_slice(&payload);
+                    } else {
+                        if self.fragment_opcode != 0 {return Err("interleaved messages".into());}
+                        self.fragments = payload;
+                        self.fragment_opcode = opcode;
                     }
-                }
-                0x0 => {
-                    self.fragments.extend_from_slice(&payload);
                     if fin {
-                        let text = std::mem::take(&mut self.fragments);
-                        if self.fragment_opcode == 0x1 {
-                            return Ok(Some(Event::Text(String::from_utf8_lossy(&text).into_owned())));
-                        }
-                        self.fragment_opcode = 0;
+                        let bytes = std::mem::take(&mut self.fragments);
+                        let kind = std::mem::take(&mut self.fragment_opcode);
+                        return Ok(Some(if kind == 2 { Event::Binary(bytes) } else {
+                            Event::Text(String::from_utf8_lossy(&bytes).into_owned())
+                        }));
                     }
                 }
                 _ => return Err(format!("unknown WebSocket opcode {opcode}")),

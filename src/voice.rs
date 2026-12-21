@@ -40,7 +40,8 @@ struct State {
     held: Option<bool>,
     joined: bool,
     generation: u64,
-    outgoing: VecDeque<(Instant, String)>,
+    banned: bool,
+    outgoing: VecDeque<(Instant, Vec<u8>)>,
     volumes: HashMap<String, u16>,
     proximity: bool,
     incoming: HashMap<String, VecDeque<(Instant, Vec<u8>, u16)>>,
@@ -52,7 +53,10 @@ struct State {
 
 impl State {
     #[cfg(any(windows, test))]
-    fn enqueue(&mut self, encoded: String) {
+    fn enqueue(&mut self, encoded: Vec<u8>) {
+        if self.banned {
+            return;
+        }
         if self.outgoing.len() >= 3 {
             self.outgoing.pop_front();
         }
@@ -87,9 +91,23 @@ impl Voice {
         if let Ok(mut s) = self.0.lock() {
             s.clear();
             s.volumes.clear();
+            s.banned = false;
             s.joined = joined
         }
     }
+    pub fn set_banned(&self, banned: bool) -> bool {
+        let Ok(mut s) = self.0.lock() else {
+            return false;
+        };
+        let changed = s.banned != banned;
+        s.banned = banned;
+        if banned {
+            s.mic = false;
+            s.outgoing.clear();
+        }
+        changed
+    }
+
     pub fn volume(&self, id: &str) -> u16 {
         self.0
             .lock()
@@ -142,7 +160,7 @@ impl Voice {
             s.mode = if enabled { Mode::Push } else { Mode::Off }
         }
     }
-    pub fn take(&self) -> Option<String> {
+    pub fn take(&self) -> Option<Vec<u8>> {
         let mut s = self.0.lock().ok()?;
         while let Some((at, data)) = s.outgoing.pop_front() {
             if at.elapsed() < STALE {
@@ -156,7 +174,14 @@ impl Voice {
         self.receive_at(id, name, data, None);
     }
     pub fn receive_at(&self, id: &str, name: &str, data: &str, distance: Option<f32>) {
-        if id.is_empty() || id.len() > 128 || data.len() > 536 {
+        if data.len() <= 536
+            && let Ok(bytes) = STANDARD.decode(data)
+        {
+            self.receive_opus(id, name, bytes, distance);
+        }
+    }
+    pub fn receive_opus(&self, id: &str, name: &str, bytes: Vec<u8>, distance: Option<f32>) {
+        if id.is_empty() || id.len() > 128 {
             return;
         }
         let Ok(mut s) = self.0.lock() else { return };
@@ -178,9 +203,6 @@ impl Voice {
             s.incoming.remove(id);
             return;
         }
-        let Ok(bytes) = STANDARD.decode(data) else {
-            return;
-        };
         if bytes.is_empty() || bytes.len() > MAX {
             return;
         }
@@ -227,10 +249,10 @@ mod audio {
         enc.bitrate_bps = 20000;
         Some(enc)
     }
-    pub(super) fn encode(enc: &mut OpusEncoder, pcm: &Pcm) -> Option<String> {
+    pub(super) fn encode(enc: &mut OpusEncoder, pcm: &Pcm) -> Option<Vec<u8>> {
         let mut bytes = [0u8; MAX];
         let len = enc.encode_s16(pcm, FRAME, &mut bytes).ok()?;
-        Some(STANDARD.encode(&bytes[..len]))
+        Some(bytes[..len].to_vec())
     }
     #[derive(Default)]
     pub(super) struct Mixer(HashMap<String, (Instant, OpusDecoder)>);
@@ -270,7 +292,24 @@ mod audio {
 #[cfg(any(test, windows))]
 impl Voice {
     #[cfg(test)]
-    fn capture(&self, generation: u64, encoded: String) {
+    pub(crate) fn send_test_tone(&self) -> bool {
+        let pcm = std::array::from_fn(|i| ((i as f32 * 0.17).sin() * 9000.) as i16);
+        let frame = audio::encode(&mut audio::encoder().unwrap(), &pcm).unwrap();
+        let mut s = self.0.lock().unwrap();
+        s.enqueue(frame);
+        !s.outgoing.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heard_test_tone(&self) -> bool {
+        let generation = self.0.lock().unwrap().active().unwrap();
+        audio::Mixer::default()
+            .mix(self.packets(generation))
+            .is_some_and(|samples| samples.iter().any(|s| s.unsigned_abs() > 300))
+    }
+
+    #[cfg(test)]
+    fn capture(&self, generation: u64, encoded: Vec<u8>) {
         if let Ok(mut s) = self.0.lock()
             && s.active() == Some(generation)
         {
@@ -357,19 +396,19 @@ mod tests {
         let pcm = std::array::from_fn(|i| ((i as f32 * 0.17).sin() * 24000.) as i16);
         let frame = audio::encode(&mut audio::encoder().unwrap(), &pcm).unwrap();
         let mix = || audio::Mixer::default().mix(v.packets(generation));
-        v.receive("x", "Alex", &frame);
+        v.receive_opus("x", "Alex", frame.clone(), None);
         let original = mix().unwrap();
-        v.receive("x", "Alex", &frame);
+        v.receive_opus("x", "Alex", frame.clone(), None);
         v.set_volume("x", -1);
         assert!(v.indicator().is_none());
-        v.receive("x", "Alex", &frame);
+        v.receive_opus("x", "Alex", frame.clone(), None);
         assert!(mix().is_none());
         assert_eq!(v.volume("y"), 100);
         v.set_volume("x", 240);
         assert_eq!(v.volume("x"), 200);
         v.set_volume("y", 50);
-        v.receive("x", "Alex", &frame);
-        v.receive("y", "Alex", &frame);
+        v.receive_opus("x", "Alex", frame.clone(), None);
+        v.receive_opus("y", "Alex", frame.clone(), None);
         assert_eq!(
             mix().unwrap(),
             original.map(|x| {
@@ -396,13 +435,13 @@ mod tests {
         let pcm = std::array::from_fn(|i| ((i as f32 * 0.17).sin() * 9000.) as i16);
         let frame = audio::encode(&mut audio::encoder().unwrap(), &pcm).unwrap();
         v.capture(gen_id, frame.clone());
-        v.receive("x", "Alice", &v.take().unwrap());
-        v.receive("y", "Bob", &frame);
+        v.receive_opus("x", "Alice", v.take().unwrap(), None);
+        v.receive_opus("y", "Bob", frame.clone(), None);
         let packets = v.packets(gen_id);
         assert_eq!(packets.len(), 2);
         let pcm = audio::Mixer::default().mix(packets).unwrap();
         assert!(pcm.iter().any(|s| s.unsigned_abs() > 300));
-        v.receive("x", "Alice", &frame);
+        v.receive_opus("x", "Alice", frame.clone(), None);
         v.session(false);
         v.session(true);
         v.capture(gen_id, frame);

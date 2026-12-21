@@ -571,6 +571,7 @@ fn wait_for(ws: &mut Ws, op: &str, within: Duration) -> Result<Message, String> 
                     return Err(format!("{code}: {why}"));
                 }
             }
+            Some(Event::Binary(_)) => continue,
             Some(Event::Closed) => return Err("the node closed the connection".into()),
             None => {}
         }
@@ -743,6 +744,7 @@ fn run(options: &Options) -> Result<Vec<Row>, String> {
         }
         if let Some(event) = ws.next(Duration::from_millis(20))? {
             match event {
+                Event::Binary(_) => continue,
                 Event::Closed => return Err("the node closed the connection".into()),
                 Event::Text(text) => {
                     let message = Message::parse(&text)?;
