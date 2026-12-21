@@ -4639,6 +4639,7 @@ unsafe fn tick(
 ) {
     // The local player, which only we are authoritative on.
     let ped = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
+    let look = unsafe { wardrobe.capture(hook, shared.connected_since(), ped, now) };
     let mut gun = Gun::default();
     // The same player, when alive and on foot: who the legs test is laid for.
     let mut on_foot = None;
@@ -4664,7 +4665,7 @@ unsafe fn tick(
             hp,
             alive: !dead && hp > 0,
             at: now,
-            look: unsafe { wardrobe.capture(hook, ped, now) },
+            look,
             vehicle,
             gun,
         }));

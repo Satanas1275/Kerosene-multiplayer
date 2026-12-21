@@ -445,6 +445,7 @@ fn relay(
     // A round queued on the way out of a room must never reach the next one.
     shared.take_fired();
     shared.take_shots();
+    let joined_at = Instant::now();
     shared.update(|s| {
         s.connected = true;
         s.lobby = lobby_id.to_string();
@@ -462,7 +463,7 @@ fn relay(
         } else {
             "Multi: connected".to_string()
         };
-        s.since = Some(Instant::now());
+        s.since = Some(joined_at);
     });
 
     let period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
@@ -483,9 +484,10 @@ fn relay(
             if let Some(local) = shared.local() {
                 let mut packet =
                     State::alive(me, local.p, local.h, local.hp, local.alive).owned_by(role);
-                if local.look != last_look || now >= next_look {
-                    packet.look = local.look;
-                    last_look = local.look;
+                let look = local.look_since(joined_at);
+                if look != last_look || now >= next_look {
+                    packet.look = look;
+                    last_look = look;
                     next_look = now + Duration::from_secs(2);
                 }
                 // A player in a car sends the car, not just where he is in it:
