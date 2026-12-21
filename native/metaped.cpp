@@ -185,14 +185,45 @@ using RequestFn = void *(__fastcall *)(uint8_t *, const uint8_t *, uint32_t, con
                                        const Delegate *);
 uint64_t g_base = 0;
 bool g_faulted = false; // a fault switches it off for the session
-bool readable(uint64_t p, size_t n) {
+// Kerosene's MetaPed reader also reuses VirtualQuery results. Keep these
+// ranges on the stack for just one guarded component walk. Never reuse a
+// permission check across frames, game calls, characters or outfit changes.
+struct ReadRegions {
+    struct Range {
+        uint64_t begin, end;
+    };
+    Range ranges[48];
+    size_t count;
+
+    bool contains(uint64_t page) const {
+        for (size_t i = 0; i < count; ++i)
+            if (ranges[i].begin <= page && page < ranges[i].end)
+                return true;
+        return false;
+    }
+
+    void remember(const MEMORY_BASIC_INFORMATION &mi) {
+        // If full, fall back to checking the remaining pages as usual.
+        if (count < std::size(ranges)) {
+            const auto begin = reinterpret_cast<uint64_t>(mi.BaseAddress);
+            ranges[count++] = {begin, begin + mi.RegionSize};
+        }
+    }
+};
+
+bool readable(uint64_t p, size_t n, ReadRegions *seen = nullptr) {
     if (p < 0x10000 || p + n < p)
         return false;
     MEMORY_BASIC_INFORMATION mi;
-    for (uint64_t q = p & ~0xFFFull; q < p + n; q += 0x1000)
+    for (uint64_t q = p & ~0xFFFull; q < p + n; q += 0x1000) {
+        if (seen && seen->contains(q))
+            continue;
         if (!VirtualQuery(reinterpret_cast<void *>(q), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
             (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & 0xEE))
             return false;
+        if (seen)
+            seen->remember(mi);
+    }
     return true;
 }
 bool same(uint64_t rva, const uint8_t *sig, size_t n) {
@@ -248,22 +279,23 @@ uint64_t guardedMeta(uint32_t ecs) {
     }
 }
 int guardedWorn(uint64_t meta, Worn *out, uint32_t max) {
+    ReadRegions seen{};
     __try {
-        if (!readable(meta + kCountOff, 8))
+        if (!readable(meta + kCountOff, 8, &seen))
             return -1;
         const uint32_t count = *reinterpret_cast<const uint32_t *>(meta + kCountOff);
         if (count > kMaxComponents || count > max)
             return -1;
         for (uint32_t i = 0; i < count; ++i) {
             const uint64_t blockAt = meta + kBlocksOff + uint64_t(i / 3) * 8;
-            if (!readable(blockAt, 8))
+            if (!readable(blockAt, 8, &seen))
                 return -1;
             const uint64_t entry =
                 *reinterpret_cast<const uint64_t *>(blockAt) + uint64_t(i % 3) * kEntrySize;
-            if (!readable(entry, 16))
+            if (!readable(entry, 16, &seen))
                 return -1;
             const uint64_t def = *reinterpret_cast<const uint64_t *>(entry);
-            if (!readable(def + kItemOff, 8))
+            if (!readable(def + kItemOff, 8, &seen))
                 return -1;
             Worn &w = out[i];
             w = Worn{};
@@ -271,7 +303,7 @@ int guardedWorn(uint64_t meta, Worn *out, uint32_t max) {
             w.item = *reinterpret_cast<const uint32_t *>(def + kItemOff);
             w.cat = *reinterpret_cast<const uint32_t *>(def + kCatOff);
             const uint64_t rec = *reinterpret_cast<const uint64_t *>(entry + kRecordOff);
-            if (!w.item || !readable(rec, kRecordScan + 12))
+            if (!w.item || !readable(rec, kRecordScan + 12, &seen))
                 continue;
             for (uint32_t o = 0; o <= kRecordScan;
                  o += 4) { // the key, checked: its item, and the 0xFF that ends every key
