@@ -64,6 +64,18 @@ pub struct Member {
     pub local: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Controls {
+    pub owner: bool,
+    pub host_mode: bool,
+    pub title: String,
+}
+
+pub fn valid_title(name: &str) -> bool {
+    name.chars().count() <= 48 && !name.chars().any(|c| c.is_control() ||
+        matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
 impl Status {
     pub fn lobby_size(&self, remote: impl FnOnce() -> usize) -> usize {
         if !self.connected {
@@ -93,6 +105,7 @@ pub struct Status {
     /// The name this player is in the lobby under.
     pub name: String,
     pub players: Vec<Member>,
+    pub controls: Option<Controls>,
     pub ping_ms: u32,
     /// `"host"` on the player whose lobby it is, `"client"` on the others.
     pub role: String,
@@ -105,6 +118,8 @@ pub struct Status {
 /// A public lobby the service lists, as the Addons page shows it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Room {
+    pub mode: String,
+    pub title: String,
     pub id: String,
     pub node: String,
     pub class: String,
@@ -124,7 +139,7 @@ pub enum Command {
     /// Play under another name: the session drops and rejoins its lobby.
     Name(String),
     /// Leave whatever we are in and create a lobby of our own.
-    Create { public: bool },
+    Create { public: bool, title: String, legacy: bool },
     /// Leave whatever we are in and join a private lobby by its code.
     JoinCode(String),
     /// Leave whatever we are in and join a listed lobby by its id.
@@ -583,11 +598,11 @@ mod tests {
         assert!(s.take_commands().is_empty());
         s.ask(Command::Refresh);
         s.ask(Command::Refresh);
-        s.ask(Command::Create { public: true });
+        s.ask(Command::Create { public: true, title: String::new(), legacy: false });
         s.ask(Command::JoinCode("ABC234".into()));
         assert_eq!(
             s.take_commands(),
-            vec![Command::Refresh, Command::Create { public: true }, Command::JoinCode("ABC234".into())]
+            vec![Command::Refresh, Command::Create { public: true, title: String::new(), legacy: false }, Command::JoinCode("ABC234".into())]
         );
         assert!(s.take_commands().is_empty());
     }
@@ -600,7 +615,7 @@ mod tests {
         s.ask(Command::Refresh);
         assert_eq!(s.epoch(), before);
         // Leaving, creating or joining one is: the socket is dropped for it.
-        for command in [Command::Leave, Command::Create { public: true }, Command::JoinCode("ABC234".into())] {
+        for command in [Command::Leave, Command::Create { public: true, title: String::new(), legacy: false }, Command::JoinCode("ABC234".into())] {
             let epoch = s.epoch();
             s.ask(command);
             assert_ne!(s.epoch(), epoch);

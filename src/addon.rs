@@ -24,7 +24,7 @@ pub(crate) mod widgets;
 use core::ffi::{CStr, c_char, c_void};
 use std::ffi::CString;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::time::Instant;
 
 use std::sync::Mutex;
@@ -285,15 +285,36 @@ unsafe extern "C" fn on_code(_user: *mut c_void, value: *const c_char) {
     }
 }
 
+static NEXT_TITLE: Mutex<String> = Mutex::new(String::new());
+static LEGACY: AtomicBool = AtomicBool::new(false);
+
+fn start_room(shared: &crate::share::Shared, public: bool) {
+    let title = NEXT_TITLE.lock().map(|t| t.clone()).unwrap_or_default();
+    shared.ask(Command::Create { public, title, legacy: LEGACY.load(Ordering::Relaxed) });
+}
+
+unsafe extern "C" fn legacy(_: *mut c_void, value: i32) {
+    LEGACY.store(value != 0, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn next_title(_: *mut c_void, value: *const c_char) {
+    let title = unsafe { text_of(value) };
+    if !crate::share::valid_title(&title) {
+        unsafe { notify("Lobby name: up to 48 printable characters.") };
+    } else if let Ok(mut next) = NEXT_TITLE.lock() {
+        *next = title.trim().into();
+    }
+}
+
 unsafe extern "C" fn create_private(_user: *mut c_void) {
     if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Create { public: false });
+        start_room(shared, false);
     }
 }
 
 unsafe extern "C" fn create_public(_user: *mut c_void) {
     if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Create { public: true });
+        start_room(shared, true);
     }
 }
 
@@ -519,6 +540,14 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
     };
 
     let _ = unsafe { (api.add_header)(context, page, c"Lobby actions".as_ptr()) };
+    unsafe {
+        (api.add_text_input)(context, page, c"New lobby name".as_ptr(),
+            c"Optional name for lobbies you create on updated nodes.".as_ptr(),
+            c"Up to 48 characters".as_ptr(), c"".as_ptr(), next_title, core::ptr::null_mut());
+        (api.add_toggle)(context, page, c"Legacy lobby".as_ptr(),
+            c"Allow older Multi versions when creating a lobby. Disables host controls and lobby names.".as_ptr(),
+            LEGACY.load(Ordering::Relaxed) as i32, legacy, core::ptr::null_mut());
+    }
     let _ = unsafe {
         (api.add_action)(
             context,
@@ -671,7 +700,8 @@ fn state_line() -> String {
     let place = if !status.code.is_empty() {
         format!("lobby {}", status.code)
     } else if !status.room.is_empty() {
-        format!("public lobby {}", status.room)
+        let title = status.controls.as_ref().map(|c| c.title.as_str()).filter(|t| !t.is_empty());
+        format!("public lobby {}", title.unwrap_or(&status.room))
     } else {
         "in a lobby".into()
     };
@@ -736,14 +766,18 @@ fn refresh_rows(api: &ApiV1, context: *mut c_void) {
 
 /// A listed lobby on one row: its id, how full it is, and what it plays.
 fn room_label(room: &Room) -> String {
-    let id = room.id.strip_prefix("public::").unwrap_or(&room.id);
+    let id = room.id.split_once("::").map_or(room.id.as_str(), |(_, id)| id);
     let id: String = id.chars().take(8).collect();
+    let id = if room.title.is_empty() { id } else { clip(&room.title, 32) };
     let space = if room.max == 0 {
         room.players.to_string()
     } else {
         format!("{}/{}", room.players, room.max)
     };
     let mut label = format!("{id}   {space}   {}", if room.full { "full" } else { "open" });
+    if !room.mode.is_empty() {
+        label.push_str(&format!("   {}", clip(&room.mode, 8)));
+    }
     if !room.class.is_empty() {
         label.push_str("   ");
         label.push_str(&clip(&room.class, 16));

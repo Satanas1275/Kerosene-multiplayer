@@ -195,6 +195,10 @@ pub struct Lobbies {
 /// One public lobby, as the list gives it: private lobbies never appear here.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Lobby {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
     /// The lobby on **its** node; opaque, and what `join { room_id }` takes.
     pub lobby_id: String,
     /// The node that hosts it, and the one to dial.
