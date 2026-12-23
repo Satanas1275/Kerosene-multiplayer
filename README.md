@@ -319,14 +319,12 @@ clip. `SET_ENTITY_COORDS` places a ped's *centre*, so the puppets hovered their
 own height above the ground, gravity pulling them down between two packets.
 Model names become keys with the game's own hash
 (MurmurHash3_x64_128, low 64 bits), checked in [`src/model.rs`](src/model.rs)
-against the player key Kerosene verified in game. The model is requested and
-waited for before the first spawn — a script that spawns a ped whose model is
-not streamed in gets nothing — and the ped itself is created through the game's
-own async create: ViceHook's `spawnPed` looks for the calling script program on
-TLS slot 16, which this build does not use, so every call fails there (Kerosene
-hit the same wall and wrote the sequence; [`src/game.rs`](src/game.rs)'s
-`create` module is that sequence). ViceHook's `spawnPed` is still tried when
-that path is unavailable, so a build where it works needs none of it.
+against the player key Kerosene verified in game. Multi waits for the model to load before spawning a ped.
+On game build 1.0.2.1, Multi first tries the game's asynchronous creation
+sequence adapted from Kerosene (see the `create` module in
+[`src/game.rs`](src/game.rs)). If that path returns an error, Multi tries
+ViceHook's `spawnPed`. A successful spawn alone doesn't tell us which path
+created the ped.
 
 ## How it is laid out
 

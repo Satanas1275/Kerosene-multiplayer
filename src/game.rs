@@ -1754,18 +1754,14 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 // ---- The game's own ped create ---------------------------------------------
 //
-// ViceHook's `spawnPed` finds the calling script program through the game's TLS
-// block at gs:[0x58][16]. On this build the game keeps it on another slot, so
-// the call comes back FALSE every time (Kerosene ran into the same wall and
-// wrote the sequence itself, `src/spawn.cpp`). This is that sequence, for the
-// one build ViceHook supports: find the program on any TLS slot, take the ped
-// create-task token of its type table, call the game's async create native,
-// hold the task, wait for status 5, read the entity out of it and let go.
-// Nothing is hooked and nothing is allocated: the mod stays a guest.
+// Adapted from Kerosene's src/spawn.cpp for build 1.0.2.1. Find the script
+// program, look up the task token, hold the async task until status 5, then
+// read the entity and release the task. Spawner::ped tries ViceHook's
+// spawnPed if this sequence returns an error.
 mod create {
     use super::*;
 
-    /// The game's PE timestamp: the only build ViceHook supports (1.0.2.1).
+    /// PE timestamp for the build these offsets target (1.0.2.1).
     const BUILD: u32 = 1_794_606_036;
     /// The engine's strong-handle helpers (Kerosene's numbers, build 1.0.2.1).
     const PIN_RVA: u64 = 0x381_A110;
