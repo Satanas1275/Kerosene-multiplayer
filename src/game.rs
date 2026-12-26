@@ -4366,7 +4366,7 @@ unsafe fn boot(module: Module) {
     let _ = CONFIG.set(cfg.clone());
 
     log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
-    log_line(hook, &format!("settings: lobby_code={:?} sync_hz={} model={}", cfg.lobby_code, cfg.sync_hz, cfg.ped_model));
+    log_line(hook, &format!("settings: sync_hz={} model={}", cfg.sync_hz, cfg.ped_model));
     log_line(hook, &format!("legs: gait={} legs_test={}", cfg.gait, cfg.legs_test));
     if cfg.legs_test != 0
         && let Some((settings, _)) = config_files(module)
