@@ -707,11 +707,7 @@ mod loopback {
         wait(|| guest.status().controls.is_some_and(|c| c.title == "Soirée"));
         host.manage(start, Admin::Public(false));
         wait(|| host.status().code.len() == 6 && guest.status().room.is_empty());
-        if host.status().controls.unwrap().moderation {
-            assert_eq!(guest.status().code, host.status().code);
-        } else {
-            assert!(guest.status().code.is_empty());
-        }
+        assert!(guest.status().code.is_empty());
         rejected(Target::JoinRoom {
             id: original.room.clone(),
             node: "local".into(),

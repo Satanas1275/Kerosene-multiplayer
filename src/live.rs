@@ -6,7 +6,7 @@
 //! [`Live::version`] so a live session can drop and redial with it.
 //!
 //! The status file goes the other way: what the mod is doing, checked once a
-//! second for anything outside the game to read (state, node, code, players,
+//! second for anything outside the game to read (state, node, players,
 //! ping, last event).
 
 use std::path::PathBuf;
@@ -142,7 +142,6 @@ impl Live {
              node_id={}\n\
              room={}\n\
              solo_check={report}\n\
-             code={}\n\
              players={players}\n\
              ping={}\n\
              note={}\n",
@@ -150,7 +149,6 @@ impl Live {
             one_line(&status.node),
             one_line(&status.node_id),
             one_line(&status.room),
-            one_line(&status.code),
             status.ping_ms,
             one_line(&status.note),
         );
@@ -286,7 +284,7 @@ mod tests {
             code: "ABC234".into(),
             role: "host".into(),
             ping_ms: 48,
-            note: "Multi: lobby ABC234\nsecond line".into(),
+            note: "Multi: private lobby\nsecond line".into(),
             ..Status::default()
         };
         live.publish(&connected, 2);
@@ -294,10 +292,10 @@ mod tests {
         assert!(text.contains("state=connected\n"));
         assert!(text.contains("role=host\n"));
         assert!(text.contains("node=ROCKNITE EU-FR 1\n"));
-        assert!(text.contains("code=ABC234\n"));
+        assert!(!text.contains("ABC234"));
         assert!(text.contains("players=3\n"));
         assert!(text.contains("ping=48\n"));
-        assert!(text.contains("note=Multi: lobby ABC234 second line\n"));
+        assert!(text.contains("note=Multi: private lobby second line\n"));
 
         live.publish(&Status {
             room: "public::abc".into(), node_id: "eu-1".into(), code: String::new(),

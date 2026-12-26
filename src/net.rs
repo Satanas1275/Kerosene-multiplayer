@@ -374,7 +374,7 @@ fn session(
         }
     }
     match code {
-        Some(code) => Err(format!("no node knows lobby {code} ({failure})")),
+        Some(_) => Err(format!("private lobby unavailable ({failure})")),
         None => Err(failure),
     }
 }
@@ -445,8 +445,7 @@ fn attach(
     let role = if entered.created { "host" } else { "client" };
     if !entered.code.is_empty() {
         (log)(&format!(
-            "multi: {role} of lobby {} ({} players)",
-            entered.code,
+            "multi: {role} of private lobby ({} players)",
             entered.players.len().max(1)
         ));
     } else {
@@ -513,7 +512,7 @@ fn relay(
         s.role = role.to_string();
         s.error.clear();
         s.note = if !code.is_empty() {
-            format!("Multi: lobby {code}")
+            "Multi: private lobby".into()
         } else if !room.is_empty() {
             "Multi: public lobby".to_string()
         } else {
@@ -729,7 +728,7 @@ fn enter_lobby(ws: &mut Ws, cfg: &Config, target: &Target, controls: bool) -> Re
 }
 
 fn create_lobby(ws: &mut Ws, mut payload: Value, public: bool, controls: bool) -> Result<Entered, String> {
-    if controls { payload["mode"] = json!("host"); payload["share_code"] = json!(true); }
+    if controls { payload["mode"] = json!("host"); payload["share_code"] = json!(false); }
     // `public` is what makes the service list it; without it the node makes a
     // private lobby and hands back a 6-character code.
     if public {

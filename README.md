@@ -35,7 +35,7 @@ and rebindable hotkeys. Continue at step 2 below.
    Multiplayer**: that is the mod's page. The mod ships **off** (`enabled=0`),
    so nothing is dialed out until that switch is on.
 3. Create a **private lobby** from that page: it shows its 6-character code
-   (top of the screen, and `ViceHook.log`). Or create a **public** one, which
+   in the Multiplayer menu. Or create a **public** one, which
    has no code and appears in everyone's lobby list.
 4. The others join it from the same page — `Join with a code`, or `Public
    lobbies` for the listed ones.
@@ -69,7 +69,7 @@ With Kerosene 0.13.5 or later, open **Settings → HUD Widgets** to move,
 resize, fade or hide each Multi widget. The editor uses sample data so you
 can position everything before joining a lobby.
 
-- **Lobby** shows connection, code, count, role and server. Ctrl+H toggles
+- **Lobby** shows connection, visibility, count, role and server. Ctrl+H toggles
   it for this session. The Multiplayer page's **Status line** switch
   remembers the setting. Both that switch and the widget must be enabled.
 - **Players** appears while you hold the player list key (initially
@@ -98,7 +98,7 @@ further, on its own page. The **Chat** submenu holds text and voice settings.
 | `New lobby name` | Optional name for the next rooms you create, up to 48 characters. |
 | `Legacy lobby` | Enable before creating a lobby for older Multi clients. This disables names and administration. |
 | `Host controls` | Rename, change visibility or moderate players on supported nodes. |
-| `Create a private lobby` | A lobby of your own with a 6-character code, shown at the top of the screen. |
+| `Create a private lobby` | A lobby of your own with a 6-character code, shown in the Multiplayer menu. |
 | `Create a public lobby` | A lobby of your own, listed for everyone: no code. |
 | `Join with a code` | Type a private lobby's 6 characters. |
 | `Public lobbies` | A page of its own: id, players, full or open, class. `Refresh` asks the nodes again, and the list keeps itself fresh while Kerosene's menu is open (the service publishes it with a 30 s ttl). Picking a row joins it on the node that hosts it. |
@@ -123,8 +123,9 @@ nodes still use the original protocol. Managed rooms require compatible
 clients. Joining an existing managed P2P room keeps direct relays and allows
 only the owner to rename the room or change visibility.
 
-**Make private** generates a new six-character code. Updated nodes send it
-to members of Multi rooms so they can reconnect. Treat the code as private.
+**Make private** generates a new six-character code. Multi asks the node to send the new code only to the host. Existing players
+stay connected and need the code from the host to rejoin after disconnecting.
+Keep the menu off stream while sharing the code.
 **Make public** invalidates it. Both actions keep the room and all current
 connections. Public listings may take a little time to refresh.
 

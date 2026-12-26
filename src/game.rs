@@ -5641,7 +5641,7 @@ pub(crate) fn status_parts(status: &Status, players: usize, max: u32) -> (u32, S
     }
     let mut parts: Vec<String> = Vec::new();
     if !status.code.is_empty() {
-        parts.push(status.code.clone());
+        parts.push("private".into());
     } else if !status.room.is_empty() {
         let title = status.controls.as_ref().map(|c| &c.title).filter(|t| !t.is_empty());
         parts.push(title.map_or_else(|| short_id(&status.room), |t| clip(t, 12)));
