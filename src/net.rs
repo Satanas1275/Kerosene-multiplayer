@@ -490,7 +490,7 @@ fn relay(
         }
     }
     let _session = Session(shared);
-    let mut routing = managed::Routing::default();
+    let mut routing = managed::Routing::joining(players, role == HOST);
     shared.clear_peers();
     shared.set_world(None);
     shared.clear_remotes();

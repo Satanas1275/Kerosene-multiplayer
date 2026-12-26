@@ -5,6 +5,8 @@ use crate::share::{Admin, Controls, valid_title};
 #[derive(Default)]
 pub(super) struct Routing {
     owner: String,
+    initial: Vec<String>,
+    legacy_host: Option<String>,
     star: bool,
     local_host: bool,
     pub voice_v1: bool,
@@ -34,6 +36,41 @@ pub(super) fn receive_voice(shared: &Shared, frame: &[u8]) {
 }
 
 impl Routing {
+    pub fn joining(members: &[Member], creator: bool) -> Self {
+        // Old nodes do not identify the owner. Only a member already present
+        // when we joined can be the creator. A local creator never yields.
+        Self {
+            initial: members
+                .iter()
+                .filter(|m| !creator && !m.local && !m.uid.is_empty())
+                .map(|m| m.uid.clone())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn legacy(&mut self, msg: &mut Message, members: &[Member]) -> Option<Option<String>> {
+        let from = msg.text("from");
+        let data = msg.payload.get_mut("data")?;
+        if !matches!(data["t"].as_str(), Some("s" | "e")) {
+            return Some(None);
+        }
+        if !members.iter().any(|m| !m.local && m.uid == from) {
+            return None;
+        }
+        if self.legacy_host.is_none() && data["r"] == HOST && self.initial.contains(&from) {
+            self.legacy_host = Some(from.clone());
+        }
+        if self.legacy_host.as_ref() != Some(&from) {
+            if data["t"] == "e" {
+                return None;
+            }
+            data["r"] = json!("client");
+            data.as_object_mut()?.remove("w");
+        }
+        Some(None)
+    }
+
     pub fn update(
         &mut self,
         shared: &Shared,
@@ -224,13 +261,13 @@ impl Routing {
     // Clients can reach only the host. The host rebroadcasts one copy with
     // the node-authenticated sender. Never forward a wrapper twice.
     pub fn route(
-        &self,
+        &mut self,
         msg: &mut Message,
         members: &[Member],
         lobby: &str,
     ) -> Option<Option<String>> {
         if self.owner.is_empty() {
-            return Some(None);
+            return self.legacy(msg, members);
         }
         let mut from = msg.text("from");
         let direct_owner = from == self.owner;
@@ -299,14 +336,32 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn legacy_host_is_pinned_and_late_members_cannot_supply_world_state() {
+        let members = roster("one");
+        let mut guest = Routing::joining(&members[..2], false);
+        let mut creator = Routing::joining(&members, true);
+        let mut state = packet("two", json!({"t":"s","r":"host","w":{"wl":3}}));
+        assert!(guest.route(&mut state, &members, "l").is_some());
+        assert_eq!(state.payload["data"]["r"], "client");
+        assert!(state.payload["data"].get("w").is_none());
+        let mut street = packet("host", json!({"t":"e","r":"host"}));
+        assert!(creator.route(&mut street, &members, "l").is_none());
+        assert!(guest.route(&mut street, &members, "l").is_some());
+        let mut joined_later = Routing::joining(&members, false);
+        assert!(joined_later.route(&mut street, &members, "l").is_some());
+        let mut other = packet("two", json!({"t":"e","r":"host"}));
+        assert!(joined_later.route(&mut other, &members, "l").is_none());
+    }
+
+    #[test]
     fn only_the_owner_can_forward_and_clients_cannot_supply_world_state() {
-        let host = Routing {
+        let mut host = Routing {
             owner: "host".into(),
             star: true,
             local_host: true,
             ..Default::default()
         };
-        let client = Routing {
+        let mut client = Routing {
             owner: "host".into(),
             star: true,
             local_host: false,
@@ -393,7 +448,7 @@ mod tests {
             receive_voice(&g, bad);
         }
         assert!(g.voice.indicator().is_none());
-        let host = Routing {
+        let mut host = Routing {
             owner: "host".into(),
             star: true,
             local_host: true,
@@ -407,9 +462,12 @@ mod tests {
     #[test]
     fn direct_routes_survive_legacy_and_p2p() {
         let mut msg = packet("two", json!({"t":"s","n":"old"}));
-        assert_eq!(Routing::default().route(&mut msg, &[], "l"), Some(None));
+        assert_eq!(
+            Routing::default().route(&mut msg, &roster("one"), "l"),
+            Some(None)
+        );
         assert_eq!(msg.payload["data"]["n"], "old");
-        let p2p = Routing {
+        let mut p2p = Routing {
             owner: "host".into(),
             star: false,
             local_host: false,
