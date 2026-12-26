@@ -23,8 +23,8 @@ Each game keeps its own story progress.
 Close the game. Install Kerosene 0.10.0-alpha or newer with ViceHook.
 Copy `Multi.asi` directly into `%LOCALAPPDATA%\victory\mods`. On a fresh
 install also copy `Multi/settings.ini` into the corresponding subfolder.
-When upgrading, keep your settings. Update everyone in the lobby to 1.4.0
-for text and voice chat. Use Kerosene 0.13.5 or later for movable widgets
+When upgrading, keep your settings. Update everyone in the lobby to 1.5.0
+for managed lobbies, moderation and dedicated chat channels. Use Kerosene 0.13.5 or later for movable widgets
 and rebindable hotkeys. Continue at step 2 below.
 
 ## Playing
@@ -119,7 +119,12 @@ A countdown does not guarantee that the same room survives a restart.
 ### Host controls
 
 Multi requests host mode when the node confirms `lobby_controls`. Older
-nodes still use the original protocol. Managed rooms require compatible
+nodes still use the original protocol. In legacy rooms the creator ignores
+remote world updates. Joining clients accept world updates from only one
+member present when they joined. Legacy nodes cannot confirm that member's
+role. Prefer a managed lobby for private sessions.
+
+Managed rooms require compatible
 clients. Joining an existing managed P2P room keeps direct relays and allows
 only the owner to rename the room or change visibility.
 
